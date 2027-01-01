@@ -1,7 +1,13 @@
 package middleware
 
 import (
+	"slices"
+	"strings"
 	"testing"
+
+	"cscan/internal/model"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestRouteToScope(t *testing.T) {
@@ -23,7 +29,6 @@ func TestRouteToScope(t *testing.T) {
 		{"asset batchDelete → delete", "/api/v1/asset/batchDelete", "asset:delete"},
 		{"asset delete → delete", "/api/v1/asset/delete", "asset:delete"},
 		{"asset import → create", "/api/v1/asset/import", "asset:create"},
-		{"asset clear → update", "/api/v1/asset/clear", "asset:update"},
 		{"asset site list → read", "/api/v1/asset/site/list", "asset:read"},
 		{"asset icon batchDelete → delete", "/api/v1/asset/icon/batchDelete", "asset:delete"},
 		{"task create → create", "/api/v1/task/create", "task:create"},
@@ -40,6 +45,12 @@ func TestRouteToScope(t *testing.T) {
 		{"vul list → read", "/api/v1/vul/list", "vul:read"},
 		{"vul detail → read", "/api/v1/vul/detail", "vul:read"},
 		{"vul clear → update", "/api/v1/vul/clear", "vul:update"},
+		{"vul clear review", "/api/v1/vul/clear/review", "vul:update"},
+		{"jsfinder clear review", "/api/v1/jsfinder/clear/review", "jsfinder:update"},
+		{"dirscan clear review", "/api/v1/dirscan/result/clear/review", "dirscan:update"},
+		{"target delete review", "/api/v1/asset/target/delete/review", "asset:delete"},
+		{"report history", "/api/v1/report/history", "report:read"},
+		{"current certificate alerts", "/api/v1/report/cert-alerts", "report:read"},
 		{"vul batchDelete → delete", "/api/v1/vul/batchDelete", "vul:delete"},
 		{"worker ws → read", "/api/v1/worker/ws", "worker:read"},
 		{"fingerprint list → read", "/api/v1/fingerprint/list", "fingerprint:read"},
@@ -101,9 +112,14 @@ func TestValidScope(t *testing.T) {
 		{"asset:create", true},
 		{"task:delete", true},
 		{"unknown:read", false}, // 分组不存在
-		{"user:foo", false},      // 动作不存在
-		{"foo", false},          // 分组不存在
-		{"", false},              // 空串
+		{"user:foo", false},     // 动作不存在
+		{"user:", false},
+		{"user:create", false}, // 账号创建仅允许登录会话
+		{"readonly:delete", false},
+		{"dashboard:read", true},
+		{"mcp:read", false},
+		{"foo", false}, // 分组不存在
+		{"", false},    // 空串
 	}
 	for _, tc := range cases {
 		t.Run(tc.s, func(t *testing.T) {
@@ -159,21 +175,70 @@ func TestScopeAllowed(t *testing.T) {
 	}
 }
 
-// TestScopeMatrix_AllCombinationsValid 每个分组衍生的 <group>:<action> 组合都必须是合法 scope，
-// 保证前端按 ScopeGroups × ScopeActions 渲染出的矩阵不会产生服务端拒绝的 scope。
-func TestScopeMatrix_AllCombinationsValid(t *testing.T) {
-	groups := ScopeGroups()
-	actions := ScopeActions()
-	if len(groups) == 0 || len(actions) == 0 {
-		t.Fatalf("ScopeGroups=%d ScopeActions=%d，两者均不应为空", len(groups), len(actions))
+func TestScopeNamesDescribeRegisteredPermissions(t *testing.T) {
+	all := TokenScopeRoutes(&model.Role{Name: model.RoleSuperadmin})
+	for _, group := range ScopeGroups() {
+		require.NotContains(t, group.Label+group.Description, "CRUD")
+		require.NotContains(t, group.Label+group.Description, "只读")
+		seen := make(map[string]string)
+		for _, route := range all[group.Value] {
+			for _, action := range route.Actions {
+				name := group.PermissionLabel(action)
+				require.NotEmpty(t, name)
+				require.NotEqual(t, group.Label, name, "%s:%s needs a distinct name", group.Value, action)
+				require.NotContains(t, name, "·")
+				if previous, ok := seen[name]; ok {
+					require.Equal(t, previous, action, name)
+				}
+				seen[name] = action
+			}
+		}
+		for action := range permissionNames[group.Value] {
+			require.True(t, ValidScope(string(group.Value)+":"+action))
+		}
 	}
+}
 
-	for _, g := range groups {
-		for _, a := range actions {
-			scope := string(g.Value) + ":" + a
-			if !ValidScope(scope) {
-				t.Errorf("ValidScope(%q) = false，分组矩阵组合必须合法", scope)
+func TestScopeMatrixMatchesRegisteredActions(t *testing.T) {
+	all := TokenScopeRoutes(&model.Role{Name: model.RoleSuperadmin})
+	require.Len(t, all, len(ScopeGroups()))
+	require.Len(t, all[ScopeReadonly], 6)
+	for group, routes := range all {
+		require.True(t, knownGroup(string(group)), string(group))
+		require.NotEmpty(t, routes)
+		for _, route := range routes {
+			key := route.Method + " " + route.Path
+			rule, ok := consoleRules[key]
+			require.True(t, ok, key)
+			require.NotEqual(t, sessionOnly, rule.patAction, key)
+			grants := make([]string, 0, len(route.Actions))
+			for _, action := range route.Actions {
+				scope := string(group) + ":" + action
+				require.True(t, ValidScope(scope), scope)
+				grants = append(grants, scope)
+			}
+			require.True(t, registeredScopeAllowed(grants, route.Path, rule.patAction), key)
+			// Both actions must be present for a dual-check endpoint. A nil or
+			// empty legacy grant means full access, so use an unrelated sentinel.
+			for i := range grants {
+				partial := slices.Delete(slices.Clone(grants), i, i+1)
+				require.False(t, registeredScopeAllowed(append(partial, "none"), route.Path, rule.patAction), key)
 			}
 		}
 	}
+	for key, rule := range consoleRules {
+		method, path, _ := strings.Cut(key, " ")
+		group, _ := splitScope(string(RouteToScope(path)))
+		found := false
+		for _, route := range all[APIScope(group)] {
+			found = found || (route.Method == method && route.Path == path)
+		}
+		require.Equal(t, rule.patAction != sessionOnly, found, key)
+	}
+	limited := TokenScopeRoutes(&model.Role{Name: model.RoleUser, MenuPaths: []string{"/dashboard"}})
+	require.Contains(t, limited, ScopeUser)
+	require.Contains(t, limited, APIScope("dashboard"))
+	require.NotContains(t, limited, ScopeTask)
+	require.NotContains(t, limited, ScopeReadonly)
+	require.NotContains(t, limited, ScopeWorker)
 }

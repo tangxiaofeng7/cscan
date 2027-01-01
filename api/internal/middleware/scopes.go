@@ -2,6 +2,9 @@ package middleware
 
 import (
 	"strings"
+	"sync"
+
+	"cscan/internal/model"
 )
 
 // APIScope 标识一个 API 分组的访问权限，格式为 "<group>:<action>"
@@ -9,11 +12,11 @@ import (
 type APIScope string
 
 const (
-	ScopeAll         APIScope = "*"
-	ActionRead       string   = "read"
-	ActionCreate     string   = "create"
-	ActionUpdate     string   = "update"
-	ActionDelete     string   = "delete"
+	ScopeAll     APIScope = "*"
+	ActionRead   string   = "read"
+	ActionCreate string   = "create"
+	ActionUpdate string   = "update"
+	ActionDelete string   = "delete"
 )
 
 const (
@@ -49,27 +52,73 @@ type ScopeGroupMeta struct {
 // ScopeGroups 返回所有分组（不含 "*"）的元信息
 func ScopeGroups() []ScopeGroupMeta {
 	return []ScopeGroupMeta{
-		{ScopeUser, "用户管理", "用户账号、个人资料、API Token"},
-		{ScopeAsset, "资产管理", "端口、站点、域名、IP、截图、历史"},
-		{ScopeTask, "任务管理", "任务创建、暂停、恢复、停止、定时任务"},
-		{ScopeVul, "漏洞管理", "漏洞列表、详情、统计"},
-		{ScopeWorker, "Worker 管理", "Worker 注册、心跳、配置"},
-		{ScopeFingerprint, "指纹管理", "指纹 CRUD、分类、同步"},
-		{ScopePoc, "POC 管理", "自定义 POC、Nuclei 模板、AI 生成"},
-		{ScopeOnlineAPI, "在线搜索", "FOFA/Hunter/Quake API 聚合"},
-		{ScopeOrganization, "组织管理", "组织 CRUD、状态切换"},
-		{ScopeDirscan, "目录扫描", "字典管理、扫描结果"},
-		{ScopeSubdomain, "子域名字典", "子域名字典管理"},
-		{ScopeSubfinder, "Subfinder 配置", "Subfinder 子域名发现配置"},
-		{ScopeNotify, "通知配置", "通知配置、主题、高危过滤器"},
-		{ScopeReport, "报告", "报告详情、导出"},
-		{ScopeAI, "AI", "AI POC 生成"},
-		{ScopeContainer, "容器", "容器管理、日志、终端"},
-		{ScopeJSFinder, "JSFinder", "JavaScript 外链发现"},
+		{ScopeUser, "用户资料", "个人资料、新手引导、账号列表与权限清单"},
+		{"dashboard", "工作台", "概览、变化与资源使用情况"},
+		{ScopeAsset, "资产", "端口、站点、域名、IP、截图与历史记录"},
+		{"assets", "资产历史", "历史记录与版本对比"},
+		{"cert", "证书", "证书列表与详情"},
+		{ScopeTask, "任务", "任务详情、运行状态、模板与定时计划"},
+		{ScopeVul, "漏洞", "漏洞列表、详情与统计"},
+		{ScopeWorker, "扫描节点", "节点列表、运行配置与日志"},
+		{ScopeFingerprint, "指纹", "指纹规则、分类与同步"},
+		{"httpservice", "HTTP 服务", "服务映射与配置"},
+		{ScopePoc, "POC", "自定义 POC、Nuclei 模板与标签映射"},
+		{ScopeOnlineAPI, "在线搜索", "FOFA、Hunter、Quake API 聚合"},
+		{ScopeOrganization, "组织", "组织信息与启用状态"},
+		{ScopeDirscan, "目录扫描", "扫描字典与结果"},
+		{ScopeSubdomain, "子域名字典", "子域名发现使用的词表"},
+		{ScopeSubfinder, "Subfinder 配置", "子域名发现服务配置"},
+		{ScopeNotify, "通知配置", "通知配置与高危过滤器"},
+		{ScopeReport, "报告", "历史报告、定期报告与导出"},
+		{ScopeAI, "AI 配置", "模型配置与辅助生成"},
+		{ScopeContainer, "容器", "容器列表与历史日志"},
+		{ScopeJSFinder, "JSFinder", "JavaScript 外链与发现配置"},
 		{ScopeBlacklist, "黑名单", "黑名单规则配置"},
-		{ScopeWeakpass, "弱口令字典", "弱口令字典管理"},
-		{ScopeReadonly, "开放 API（只读）", "第三方系统只读查询资产/漏洞/证书"},
+		{ScopeWeakpass, "弱口令字典", "字典文件、词条与统计"},
+		{"role", "角色", "角色、菜单权限与菜单同步"},
+		{"registration", "注册设置", "注册配置查询"},
+		{"theme", "全局主题", "站点外观与主题"},
+		{"branding", "品牌设置", "站点名称与标识"},
+		{ScopeReadonly, "开放 API", "通过开放接口查询资产、漏洞和证书"},
 	}
+}
+
+// Scope names describe what a permission enables. The wire values and the
+// action combinations required by each registered route remain independent.
+var permissionNames = map[APIScope]map[string]string{
+	ScopeUser:         {ActionUpdate: "完成新手引导"},
+	ScopeAsset:        {ActionCreate: "录入与导入资产", ActionUpdate: "编辑目标与标签", ActionDelete: "移除资产与标签"},
+	ScopeTask:         {ActionCreate: "提交与运行任务", ActionUpdate: "编辑任务与调度", ActionDelete: "停止、归档与移除任务"},
+	ScopeVul:          {ActionCreate: "复核漏洞", ActionUpdate: "设置漏洞状态", ActionDelete: "清理漏洞记录"},
+	ScopeWorker:       {ActionUpdate: "配置与重启节点", ActionDelete: "清空节点日志"},
+	ScopeFingerprint:  {ActionCreate: "维护与同步指纹", ActionUpdate: "设置指纹状态", ActionDelete: "清理指纹与停止批次"},
+	"httpservice":     {ActionCreate: "保存与导入映射", ActionUpdate: "配置 HTTP 服务", ActionDelete: "移除服务映射"},
+	ScopePoc:          {ActionCreate: "维护与验证 POC", ActionUpdate: "设置模板状态", ActionDelete: "清理 POC 与模板"},
+	ScopeOnlineAPI:    {ActionRead: "搜索在线数据", ActionCreate: "配置数据源与导入结果"},
+	ScopeOrganization: {ActionCreate: "创建与保存组织", ActionUpdate: "启用或停用组织", ActionDelete: "移除组织"},
+	ScopeDirscan:      {ActionCreate: "使用与保存目录字典", ActionUpdate: "清空目录数据", ActionDelete: "移除目录字典与结果"},
+	ScopeSubdomain:    {ActionCreate: "使用与保存子域名字典", ActionUpdate: "清空子域名字典", ActionDelete: "移除子域名字典"},
+	ScopeSubfinder:    {ActionCreate: "配置发现服务"},
+	ScopeNotify:       {ActionCreate: "配置与测试通知", ActionDelete: "移除通知配置"},
+	ScopeReport:       {ActionCreate: "生成定期报告"},
+	ScopeAI:           {ActionCreate: "配置模型与生成 POC"},
+	ScopeJSFinder:     {ActionCreate: "配置外链发现", ActionUpdate: "重置外链配置", ActionDelete: "清理外链记录"},
+	ScopeBlacklist:    {ActionCreate: "配置黑名单规则"},
+	ScopeWeakpass:     {ActionCreate: "使用与导入弱口令字典", ActionUpdate: "清空弱口令字典", ActionDelete: "移除弱口令字典"},
+	"role":            {ActionCreate: "同步角色菜单"},
+	"theme":           {ActionCreate: "设置全局主题"},
+	"branding":        {ActionCreate: "设置站点品牌"},
+	ScopeReadonly:     {ActionRead: "查询开放 API"},
+}
+
+func (g ScopeGroupMeta) PermissionLabel(action string) string {
+	if name := permissionNames[g.Value][action]; name != "" {
+		return name
+	}
+	if action == ActionRead {
+		return "查看" + g.Label
+	}
+	return g.Label
 }
 
 // ScopeActions 返回所有 CRUD 动作标识
@@ -85,7 +134,7 @@ type ScopeMeta struct {
 	Description string
 }
 
-// ValidScope 判断字符串是否为合法的 scope 标识：
+// ValidScope 判断新签发的 scope 是否对应已注册的权限，不影响历史令牌的鉴权。
 //   - "*" 全量放行
 //   - "<group>"         匹配整个分组（视为该分组全部动作放行；向后兼容）
 //   - "<group>:<action>" 匹配分组下的具体动作
@@ -96,10 +145,22 @@ func ValidScope(s string) bool {
 	group, action := splitScope(s)
 	if action == "" {
 		// 纯分组：校验是否为已知分组
-		return knownGroup(group)
+		return s == group && knownGroup(group)
 	}
-	return knownGroup(group) && knownAction(action)
+	return knownAction(action) && registeredScopes()[s]
 }
+
+var registeredScopes = sync.OnceValue(func() map[string]bool {
+	valid := make(map[string]bool)
+	for group, routes := range TokenScopeRoutes(&model.Role{Name: model.RoleSuperadmin}) {
+		for _, route := range routes {
+			for _, action := range route.Actions {
+				valid[string(group)+":"+action] = true
+			}
+		}
+	}
+	return valid
+})
 
 func knownGroup(g string) bool {
 	for _, m := range ScopeGroups() {
@@ -133,8 +194,7 @@ func splitScope(s string) (group, action string) {
 func RouteToScope(path string) APIScope {
 	const prefix = "/api/v1/"
 	const openPrefix = "/api/open/v1/"
-	// 开放 API：统一归到 readonly 分组的 read 动作，
-	// 只有持有 readonly / readonly:read / "*" scope 的 PAT 才能调用。
+	// 开放 API 统一映射到 readonly:read，用于校验 PAT 的授权范围。
 	if strings.HasPrefix(path, openPrefix) {
 		return APIScope(string(ScopeReadonly) + ":" + ActionRead)
 	}
@@ -155,6 +215,9 @@ func RouteToScope(path string) APIScope {
 	}
 	if group == "" {
 		return ScopeAll
+	}
+	if group == string(ScopeTask) && (tail == "archive" || tail == "restore") {
+		return APIScope(group + ":" + ActionDelete)
 	}
 	return APIScope(group + ":" + actionOfPath(tail))
 }
@@ -263,28 +326,30 @@ func verbStartWith(seg string) (string, bool) {
 //   - 否则按路由推导 "<group>:<action>"，必须在 scopes 集合内。
 //   - 若 PAT 持有的是纯分组（无 action），视为该分组下全部动作放行。
 func ScopeAllowed(scopes []string, path string) bool {
+	return grantsScope(scopes, RouteToScope(path))
+}
+
+// A registered action can narrow the legacy path-based scope, never expand it.
+// Unknown actions and browser-only operations fail closed even with "*".
+func registeredScopeAllowed(scopes []string, path, action string) bool {
+	if !knownAction(action) {
+		return false
+	}
+	legacy := RouteToScope(path)
+	group, _ := splitScope(string(legacy))
+	return legacy != ScopeAll && grantsScope(scopes, legacy) &&
+		grantsScope(scopes, APIScope(group+":"+action))
+}
+
+func grantsScope(scopes []string, need APIScope) bool {
 	if len(scopes) == 0 {
 		return true
 	}
-	need := string(RouteToScope(path))
-	if need == string(ScopeAll) {
-		// 路径不在 /api/v1/* 下，仅全量 scope 放行
-	}
-	scopeSet := make(map[string]struct{}, len(scopes))
+	group, _ := splitScope(string(need))
 	for _, s := range scopes {
-		if s == string(ScopeAll) {
+		if s == string(ScopeAll) || s == string(need) || s == group {
 			return true
 		}
-		scopeSet[s] = struct{}{}
-	}
-	// 精确匹配 <group>:<action>
-	if _, ok := scopeSet[need]; ok {
-		return true
-	}
-	// 兼容：PAT 持有纯分组 "<group>"，则该分组下所有动作放行
-	grp, _ := splitScope(need)
-	if _, ok := scopeSet[grp]; ok {
-		return true
 	}
 	return false
 }
