@@ -153,11 +153,23 @@ type Scheduler struct {
 // TaskHandler 任务处理函数
 type TaskHandler func(ctx context.Context, task *TaskInfo) error
 
+// cronLogxLogger 把 cron 内部错误接入项目日志体系（cron.DefaultLogger 直写 stdout）
+type cronLogxLogger struct{}
+
+func (cronLogxLogger) Info(msg string, keysAndValues ...interface{}) {
+	logx.Infof("[Cron] %s %v", msg, keysAndValues)
+}
+
+func (cronLogxLogger) Error(err error, msg string, keysAndValues ...interface{}) {
+	logx.Errorf("[Cron] %s err=%v %v", msg, err, keysAndValues)
+}
+
 // NewScheduler 创建调度器
 func NewScheduler(rdb *redis.Client) *Scheduler {
 	return &Scheduler{
-		rdb:           rdb,
-		cron:          cron.New(cron.WithSeconds()),
+		rdb: rdb,
+		// Recover：单个回调 panic 不得终止整个 cron 运行循环，其余计划仍按期触发
+		cron:          cron.New(cron.WithSeconds(), cron.WithChain(cron.Recover(cronLogxLogger{}))),
 		queueKey:      "cscan:task:queue",
 		processingKey: "cscan:task:processing",
 		workerLoadKey: "cscan:worker:load",

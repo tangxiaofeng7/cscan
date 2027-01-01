@@ -186,6 +186,16 @@ func (cm *ChunkManager) GetChunkProgress(ctx context.Context, taskId string) (*C
 	if err != nil {
 		return nil, err
 	}
+	if splitResult.ChunkCount <= 0 || splitResult.ChunkCount != len(splitResult.Chunks) || splitResult.TotalTargets < 0 {
+		return nil, fmt.Errorf("分片数量不一致")
+	}
+	seen := make(map[string]bool, len(splitResult.Chunks))
+	for _, chunk := range splitResult.Chunks {
+		if chunk.ChunkId == "" || strings.TrimSpace(chunk.ChunkId) != chunk.ChunkId || seen[chunk.ChunkId] {
+			return nil, fmt.Errorf("分片编号缺失或重复")
+		}
+		seen[chunk.ChunkId] = true
+	}
 
 	progress := &ChunkProgress{
 		TaskId:       taskId,
@@ -197,11 +207,15 @@ func (cm *ChunkManager) GetChunkProgress(ctx context.Context, taskId string) (*C
 	// 获取每个分片的状态
 	for _, chunk := range splitResult.Chunks {
 		status, err := cm.getChunkStatus(ctx, chunk.ChunkId)
-		if err != nil {
-			logx.Errorf("[ChunkManager] Failed to get chunk status for %s: %v", chunk.ChunkId, err)
-			status = &ChunkStatus{
-				ChunkId: chunk.ChunkId,
-				Status:  "UNKNOWN",
+		if err != nil || !status.validForProgress(chunk.ChunkId) {
+			status = &ChunkStatus{ChunkId: chunk.ChunkId, Status: "UNKNOWN", ErrorMsg: "无法核对分片回执"}
+		} else {
+			// 不向控制台透传缓存中的底层错误正文。
+			status.ErrorMsg = ""
+			if status.Status == "FAILURE" {
+				status.ErrorMsg = "分片执行失败"
+			} else if status.Status == "PARTIAL" {
+				status.ErrorMsg = "分片仅部分完成"
 			}
 		}
 		progress.Chunks = append(progress.Chunks, *status)
@@ -218,11 +232,23 @@ func (cm *ChunkManager) GetChunkProgress(ctx context.Context, taskId string) (*C
 	}
 
 	// 计算完成百分比
-	if progress.TotalChunks > 0 {
-		progress.CompletionRate = float64(progress.CompletedChunks) / float64(progress.TotalChunks) * 100
-	}
+	progress.CompletionRate = float64(progress.CompletedChunks) / float64(progress.TotalChunks) * 100
 
 	return progress, nil
+}
+
+func (s *ChunkStatus) validForProgress(id string) bool {
+	if s == nil || s.ChunkId != id || s.Duration < 0 || s.AssetCount < 0 || s.TargetCount < 0 || s.VulCount < 0 {
+		return false
+	}
+	switch s.Status {
+	case "SUCCESS":
+		return s.ErrorMsg == ""
+	case "PENDING", "STARTED", "FAILURE", "PARTIAL", "PAUSED", "STOPPED", "REVOKED":
+		return true
+	default:
+		return false
+	}
 }
 
 // ChunkProgress 分片进度

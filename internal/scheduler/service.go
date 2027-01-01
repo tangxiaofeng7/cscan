@@ -42,8 +42,11 @@ func (s *SchedulerService) Start() {
 	// 启动调度器
 	s.scheduler.Start()
 
-	// 加载定时任务
+	// 先确定领导者角色，再加载任务：非领导者实例不触发任何计划
 	ctx := context.Background()
+	s.cronManager.StartLeadership(ctx)
+
+	// 加载定时任务
 	s.cronManager.LoadTasks(ctx)
 
 	// 启动定时任务消息订阅

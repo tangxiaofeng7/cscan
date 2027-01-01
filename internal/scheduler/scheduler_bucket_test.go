@@ -137,7 +137,7 @@ func TestPriorityBucketClampPriority(t *testing.T) {
 	// priority=-5 应被 clamp 到 P0（Background，最后弹出）
 	tasks := []*TaskInfo{
 		{TaskId: "too-high", Priority: 100, Config: "{}"}, // -> P4 Urgent
-		{TaskId: "too-low", Priority: -5, Config: "{}"},  // -> P0 Background
+		{TaskId: "too-low", Priority: -5, Config: "{}"},   // -> P0 Background
 	}
 	for _, task := range tasks {
 		if err := s.PushTask(ctx, task); err != nil {
@@ -353,13 +353,13 @@ func TestBucketPriorityFromWorker(t *testing.T) {
 		workerPriority int
 		expected       int
 	}{
-		{4, PriorityUrgent},    // worker.Urgent -> scheduler.P0
-		{3, PriorityHigh},       // worker.High -> scheduler.P1
-		{2, PriorityNormal},     // worker.Normal -> scheduler.P2
-		{1, PriorityLow},        // worker.Low -> scheduler.P3
-		{0, PriorityBackground}, // 未设置 -> scheduler.P4
+		{4, PriorityUrgent},      // worker.Urgent -> scheduler.P0
+		{3, PriorityHigh},        // worker.High -> scheduler.P1
+		{2, PriorityNormal},      // worker.Normal -> scheduler.P2
+		{1, PriorityLow},         // worker.Low -> scheduler.P3
+		{0, PriorityBackground},  // 未设置 -> scheduler.P4
 		{-1, PriorityBackground}, // 负值 -> scheduler.P4
-		{99, PriorityNormal},    // 未知正值 -> 默认 Normal
+		{99, PriorityNormal},     // 未知正值 -> 默认 Normal
 	}
 	for _, c := range cases {
 		got := BucketPriorityFromWorker(c.workerPriority)
@@ -374,8 +374,8 @@ func TestCalculatePriorityScoreMicrosecondPrecision(t *testing.T) {
 	s, _ := newTestScheduler(t, false)
 
 	// 同一秒内两个任务，时间戳微秒级不同
-	t1 := time.Date(2026, 7, 18, 15, 30, 45, 1000, time.UTC)   // 1 微秒
-	t2 := time.Date(2026, 7, 18, 15, 30, 45, 2000, time.UTC)   // 2 微秒
+	t1 := time.Date(2026, 7, 18, 15, 30, 45, 1000, time.UTC) // 1 微秒
+	t2 := time.Date(2026, 7, 18, 15, 30, 45, 2000, time.UTC) // 2 微秒
 
 	score1 := s.calculatePriorityScore(PriorityNormal, t1)
 	score2 := s.calculatePriorityScore(PriorityNormal, t2)
@@ -399,12 +399,12 @@ func TestPriorityBucketTaskInfoIntegrity(t *testing.T) {
 	ctx := context.Background()
 
 	original := &TaskInfo{
-		TaskId:      "integrity-test",
-		MainTaskId:  "main-001",
-		TaskName:    "scan-task",
-		Config:      `{"portscan":{"enable":true,"ports":"80,443"}}`,
-		Priority:    PriorityHigh,
-		Workers:     nil,
+		TaskId:     "integrity-test",
+		MainTaskId: "main-001",
+		TaskName:   "scan-task",
+		Config:     `{"portscan":{"enable":true,"ports":"80,443"}}`,
+		Priority:   PriorityHigh,
+		Workers:    nil,
 	}
 
 	if err := s.PushTask(ctx, original); err != nil {

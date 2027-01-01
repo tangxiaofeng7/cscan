@@ -6,18 +6,20 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/redis/go-redis/v9"
 )
 
-// newBenchScheduler 连接本地 Redis 构造调度器；Redis 不可用则跳过。
+// newBenchScheduler 使用独立的内存实例，不访问本机业务队列。
 func newBenchScheduler(b *testing.B) (*Scheduler, context.Context) {
 	b.Helper()
-	rdb := redis.NewClient(&redis.Options{Addr: "localhost:6379"})
+	server := miniredis.RunT(b)
+	rdb := redis.NewClient(&redis.Options{Addr: server.Addr()})
 	b.Cleanup(func() { _ = rdb.Close() })
 
 	ctx := context.Background()
 	if err := rdb.Ping(ctx).Err(); err != nil {
-		b.Skip("Redis 不可用，跳过基准测试")
+		b.Fatal(err)
 	}
 	return NewScheduler(rdb), ctx
 }
@@ -27,8 +29,8 @@ func benchTasks(prefix string, n int) []*TaskInfo {
 	tasks := make([]*TaskInfo, n)
 	for i := 0; i < n; i++ {
 		tasks[i] = &TaskInfo{
-			TaskId:      fmt.Sprintf("%s-%d", prefix, i),
-			Priority:    i % 5,
+			TaskId:   fmt.Sprintf("%s-%d", prefix, i),
+			Priority: i % 5,
 		}
 	}
 	return tasks

@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 	"github.com/robfig/cron/v3"
 	"github.com/zeromicro/go-zero/core/logx"
@@ -123,18 +125,109 @@ type CronManager struct {
 	taskSrc   CronTaskSource // MongoDB数据源
 	mu        sync.RWMutex
 	stopCh    chan struct{} // 优雅停止信号
+
+	// 多实例部署时仅领导者实例触发计划执行。默认视为领导者（单实例/测试），
+	// StartLeadership 启动后以 Redis 租约的实际结果为准
+	instanceID string
+	leader     atomic.Bool // 当前是否允许触发计划
+	leaseHeld  atomic.Bool // 是否持有 Redis 中的租约
 }
+
+const (
+	cronLeaderKey     = "cscan:cron:leader"
+	cronLeaderTTL     = 90 * time.Second // 领导者宕机后其他实例最晚在此期限内接管
+	cronLeaderTick    = 10 * time.Second // 续期/重试间隔
+	cronLeaderOpLimit = 5 * time.Second
+)
+
+// 仅当持有者仍是本实例时续期/释放，避免接管后旧领导者误操作新租约
+var cronLeaderRenewScript = redis.NewScript(`if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('EXPIRE', KEYS[1], ARGV[2]) else return 0 end`)
+var cronLeaderReleaseScript = redis.NewScript(`if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end`)
 
 // NewCronManager 创建定时任务管理器
 func NewCronManager(scheduler *Scheduler, rdb *redis.Client, taskSrc CronTaskSource) *CronManager {
-	return &CronManager{
-		scheduler: scheduler,
-		rdb:       rdb,
-		tasks:     make(map[string]*CronTask),
-		cronKey:   "cscan:cron:tasks",
-		taskSrc:   taskSrc,
-		stopCh:    make(chan struct{}),
+	m := &CronManager{
+		scheduler:  scheduler,
+		rdb:        rdb,
+		tasks:      make(map[string]*CronTask),
+		cronKey:    "cscan:cron:tasks",
+		taskSrc:    taskSrc,
+		stopCh:     make(chan struct{}),
+		instanceID: uuid.NewString(),
 	}
+	m.leader.Store(true)
+	return m
+}
+
+// StartLeadership 启动领导者租约维护。先同步尝试一次获取再启动周期循环，
+// 因此须在 LoadTasks 之前调用，保证非领导者实例在创建任何定时器前已明确自身角色
+func (m *CronManager) StartLeadership(ctx context.Context) {
+	m.refreshLeadership(ctx)
+	go func() {
+		ticker := time.NewTicker(cronLeaderTick)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-m.stopCh:
+				return
+			case <-ticker.C:
+				m.refreshLeadership(ctx)
+			}
+		}
+	}()
+}
+
+// IsLeader 当前实例是否为计划触发领导者
+func (m *CronManager) IsLeader() bool {
+	return m.leader.Load()
+}
+
+// refreshLeadership 续期或尝试获取租约。Redis 故障时保持当前角色，由 TTL 与订阅端去重兜底
+func (m *CronManager) refreshLeadership(ctx context.Context) {
+	if m.rdb == nil {
+		return
+	}
+	opCtx, cancel := context.WithTimeout(ctx, cronLeaderOpLimit)
+	defer cancel()
+	if m.leaseHeld.Load() {
+		renewed, err := cronLeaderRenewScript.Run(opCtx, m.rdb, []string{cronLeaderKey},
+			m.instanceID, int(cronLeaderTTL/time.Second)).Int64()
+		if err != nil {
+			logx.Errorf("[CronManager] Failed to renew cron leadership: %v", err)
+			return
+		}
+		if renewed != 1 {
+			m.leaseHeld.Store(false)
+			m.leader.Store(false)
+			logx.Slowf("[CronManager] Cron leadership lost, instance=%s", m.instanceID)
+		}
+		return
+	}
+	acquired, err := m.rdb.SetNX(opCtx, cronLeaderKey, m.instanceID, cronLeaderTTL).Result()
+	if err != nil {
+		logx.Errorf("[CronManager] Failed to acquire cron leadership: %v", err)
+		return
+	}
+	if acquired {
+		m.leaseHeld.Store(true)
+		m.leader.Store(true)
+		logx.Infof("[CronManager] Acquired cron leadership, instance=%s", m.instanceID)
+		return
+	}
+	m.leader.Store(false)
+}
+
+func (m *CronManager) releaseLeadership(ctx context.Context) {
+	if m.rdb == nil || !m.leaseHeld.Load() {
+		return
+	}
+	opCtx, cancel := context.WithTimeout(ctx, cronLeaderOpLimit)
+	defer cancel()
+	if _, err := cronLeaderReleaseScript.Run(opCtx, m.rdb, []string{cronLeaderKey}, m.instanceID).Result(); err != nil {
+		logx.Errorf("[CronManager] Failed to release cron leadership: %v", err)
+	}
+	m.leaseHeld.Store(false)
+	m.leader.Store(false)
 }
 
 // LoadTasks 从MongoDB加载定时任务（主存储），同步到Redis缓存
@@ -433,6 +526,12 @@ func (m *CronManager) executeTask(task *CronTask) {
 	taskId := task.Id
 	m.mu.Unlock()
 
+	// 多实例部署时仅领导者实例触发执行，避免同一计划在每个实例各发布一次
+	if !m.leader.Load() {
+		logx.Infof("[CronManager] Skipping task %s on non-leader instance %s", taskId, m.instanceID)
+		return
+	}
+
 	// === 阶段2: 无锁状态下做IO操作（读取最新配置） ===
 	latestTask := &CronTask{Id: taskId}
 	configLoaded := false
@@ -524,7 +623,8 @@ func (m *CronManager) executeTask(task *CronTask) {
 		}
 	}
 
-	// 根据 taskType 发布不同的消息
+	// 根据 taskType 发布不同的消息。runId 标识一次触发，供订阅端在多实例间去重
+	runID := uuid.NewString()
 	switch execTask.TaskType {
 	case "space_engine":
 		// 发布空间引擎执行消息
@@ -534,6 +634,7 @@ func (m *CronManager) executeTask(task *CronTask) {
 			"platform":   execTask.Platform,
 			"query":      execTask.Query,
 			"maxResults": execTask.MaxResults,
+			"runId":      runID,
 		})
 		m.rdb.Publish(ctx, "cscan:cron:execute_space", string(spaceExecData))
 	default:
@@ -549,6 +650,7 @@ func (m *CronManager) executeTask(task *CronTask) {
 			"configSource":        execTask.ConfigSource,
 			"templateId":          execTask.TemplateId,
 			"orgId":               execTask.OrgId,
+			"runId":               runID,
 		})
 		m.rdb.Publish(ctx, "cscan:cron:execute_scan", string(cronExecData))
 	}
@@ -730,6 +832,11 @@ func (m *CronManager) Stop() {
 
 	// 通知订阅者退出
 	close(m.stopCh)
+
+	// 同步释放领导者租约：其他实例在下一次续期/重试即可接管，不必等待 TTL 过期
+	releaseCtx, cancel := context.WithTimeout(context.Background(), cronLeaderOpLimit)
+	m.releaseLeadership(releaseCtx)
+	cancel()
 
 	// 停止所有任务
 	m.mu.Lock()
