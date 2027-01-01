@@ -161,7 +161,7 @@ func TestFFufFrontendParametersBugCondition(t *testing.T) {
 				t.Fatalf("Validate() rejected valid options: %v", err)
 			}
 
-			args := buildFFufArgs("https://example.test/FUZZ", "wordlist.txt", "output.json", &input.Options)
+			args := buildFFufArgs("https://example.test/FUZZ", "wordlist.txt", &input.Options)
 			if err := checkFFufExpectedBehavior(input, args); err != nil {
 				t.Error(err)
 			}
@@ -192,7 +192,7 @@ func TestFFufStatusCodesAndAutoCalibrationBugConditionProperty(t *testing.T) {
 			return false
 		}
 
-		args := buildFFufArgs("https://example.test/FUZZ", "wordlist.txt", "output.json", &input.Options)
+		args := buildFFufArgs("https://example.test/FUZZ", "wordlist.txt", &input.Options)
 		return checkFFufExpectedBehavior(input, args) == nil
 	}
 
@@ -244,11 +244,12 @@ func ffufUnrelatedArgsProjection(args []string) []string {
 	return projection
 }
 
-func expectedFFufUnrelatedArgs(baseURL, wordlistFile, outputPath string, opts *FFufOptions) []string {
+func expectedFFufUnrelatedArgs(baseURL, wordlistFile string, opts *FFufOptions) []string {
 	args := []string{
 		"-u", baseURL,
 		"-w", wordlistFile,
-		"-of", "json",
+		"-json",
+		"-noninteractive",
 		"-t", strconv.Itoa(opts.Threads),
 		"-timeout", strconv.Itoa(opts.Timeout),
 	}
@@ -264,7 +265,7 @@ func expectedFFufUnrelatedArgs(baseURL, wordlistFile, outputPath string, opts *F
 	for _, extension := range opts.Extensions {
 		args = append(args, "-e", strings.TrimPrefix(extension, "."))
 	}
-	return append(args, "-o", outputPath)
+	return args
 }
 
 // **Validates: Requirements 2.4, 3.1, 3.2, 3.4**
@@ -283,7 +284,7 @@ func TestFFufDefaultMatchCodesPreservation(t *testing.T) {
 				AutoCalibration: false,
 				StatusCodes:     tt.statusCodes,
 			}
-			args := buildFFufArgs("https://example.test/FUZZ", "wordlist.txt", "output.json", opts)
+			args := buildFFufArgs("https://example.test/FUZZ", "wordlist.txt", opts)
 
 			if got := countFFufFlag(args, "-mc"); got != 1 {
 				t.Fatalf("COUNT_FLAG(args, \"-mc\")=%d, want 1; args=%q", got, args)
@@ -303,7 +304,6 @@ func TestFFufUnrelatedArgumentsPreservation(t *testing.T) {
 	const (
 		baseURL     = "https://example.test/FUZZ"
 		wordlist    = "wordlist.txt"
-		outputPath  = "output.json"
 		defaultCode = ffufDefaultMatchCodesForExploration
 	)
 
@@ -316,16 +316,16 @@ func TestFFufUnrelatedArgumentsPreservation(t *testing.T) {
 			name: "empty optional values",
 			opts: FFufOptions{Threads: 0, Timeout: 0},
 			expected: []string{
-				"-u", baseURL, "-w", wordlist, "-of", "json", "-t", "0", "-timeout", "0",
-				"-mc", defaultCode, "-o", outputPath,
+				"-u", baseURL, "-w", wordlist, "-json", "-noninteractive", "-t", "0", "-timeout", "0",
+				"-mc", defaultCode,
 			},
 		},
 		{
 			name: "single extension",
 			opts: FFufOptions{Threads: 17, Timeout: 9, Extensions: []string{".php"}},
 			expected: []string{
-				"-u", baseURL, "-w", wordlist, "-of", "json", "-t", "17", "-timeout", "9",
-				"-mc", defaultCode, "-e", "php", "-o", outputPath,
+				"-u", baseURL, "-w", wordlist, "-json", "-noninteractive", "-t", "17", "-timeout", "9",
+				"-mc", defaultCode, "-e", "php",
 			},
 		},
 		{
@@ -340,16 +340,16 @@ func TestFFufUnrelatedArgumentsPreservation(t *testing.T) {
 				Extensions:     []string{".php", "js", "..bak"},
 			},
 			expected: []string{
-				"-u", baseURL, "-w", wordlist, "-of", "json", "-t", "31", "-timeout", "12",
+				"-u", baseURL, "-w", wordlist, "-json", "-noninteractive", "-t", "31", "-timeout", "12",
 				"-mc", defaultCode, "-r", "-recursion", "-recursion-depth", "4", "-rate", "73",
-				"-e", "php", "-e", "js", "-e", ".bak", "-o", outputPath,
+				"-e", "php", "-e", "js", "-e", ".bak",
 			},
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			args := buildFFufArgs(baseURL, wordlist, outputPath, &tt.opts)
+			args := buildFFufArgs(baseURL, wordlist, &tt.opts)
 			if !reflect.DeepEqual(args, tt.expected) {
 				t.Fatalf("buildFFufArgs()=%q, want observed pre-fix args %q", args, tt.expected)
 			}
@@ -376,14 +376,14 @@ func TestFFufUnrelatedArgumentsPreservationProperty(t *testing.T) {
 			StatusCodes:     statusCodes,
 		}
 
-		const baseURL, wordlist, outputPath = "https://property.test/FUZZ", "property.txt", "property.json"
-		args := buildFFufArgs(baseURL, wordlist, outputPath, opts)
+		const baseURL, wordlist = "https://property.test/FUZZ", "property.txt"
+		args := buildFFufArgs(baseURL, wordlist, opts)
 		if countFFufFlag(args, "-mc") != 1 {
 			return false
 		}
 
 		actualProjection := ffufUnrelatedArgsProjection(args)
-		expectedProjection := expectedFFufUnrelatedArgs(baseURL, wordlist, outputPath, opts)
+		expectedProjection := expectedFFufUnrelatedArgs(baseURL, wordlist, opts)
 		return reflect.DeepEqual(actualProjection, expectedProjection)
 	}
 

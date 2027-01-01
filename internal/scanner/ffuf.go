@@ -1,6 +1,7 @@
 package scanner
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/tls"
@@ -13,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"cscan/internal/egress"
 
 	"github.com/zeromicro/go-zero/core/logx"
 )
@@ -67,7 +70,7 @@ func (o *FFufOptions) Validate() error {
 	return nil
 }
 
-// FFufCLIResult ffuf 2.x JSON 输出中 results[] 的单条记录
+// FFufCLIResult ffuf -json 输出的单条记录（与 ffuf.Result 的 JSON 字段一致）
 type FFufCLIResult struct {
 	Url              string `json:"url"`
 	StatusCode       int    `json:"status"`
@@ -77,11 +80,6 @@ type FFufCLIResult struct {
 	ContentType      string `json:"content-type"`
 	RedirectLocation string `json:"redirectlocation"`
 	DurationNs       int64  `json:"duration"`
-}
-
-// ffufCLIOutput ffuf 2.x JSON 输出顶层包裹结构（-of json）
-type ffufCLIOutput struct {
-	Results []FFufCLIResult `json:"results"`
 }
 
 // Scan 执行目录扫描
@@ -202,17 +200,27 @@ dispatch:
 	}()
 
 	completed := 0
+	failed := 0
+	var firstErr error
 	for res := range resultChan {
 		completed++
+		// 未完成的目标也可能已经输出了部分结果，一并保留
+		if len(res.assets) > 0 {
+			allAssets = append(allAssets, res.assets...)
+			// 流式入库：每完成一个目标立即回调
+			if config.OnTargetDone != nil {
+				config.OnTargetDone(res.target, res.assets)
+				releaseRaw(res.assets)
+			}
+		}
 		if res.err != nil {
+			failed++
+			if firstErr == nil {
+				firstErr = res.err
+			}
 			logFn("WARN", "[FFuf] 扫描目标 %s 失败: %v", res.target, res.err)
 		} else {
-			allAssets = append(allAssets, res.assets...)
 			logFn("INFO", "[FFuf] 目标 %s 发现 %d 个有效路径", res.target, len(res.assets))
-			// 流式入库：每完成一个目标立即回调
-			if config.OnTargetDone != nil && len(res.assets) > 0 {
-				config.OnTargetDone(res.target, res.assets)
-			}
 		}
 		if config.OnProgress != nil {
 			progress := completed * 100 / len(targets)
@@ -222,12 +230,27 @@ dispatch:
 
 	logFn("INFO", "[FFuf] 目录扫描完成，共发现 %d 个有效路径", len(allAssets))
 	result.Assets = allAssets
+	if err := ctx.Err(); err != nil {
+		return result, err
+	}
+	if firstErr != nil {
+		return result, fmt.Errorf("ffuf failed for %d/%d targets: %w", failed, len(targets), firstErr)
+	}
 	return result, nil
+}
+
+// releaseRaw 在回调保存结果后释放请求与响应原文，避免全部目标的原文保留到阶段结束。
+func releaseRaw(assets []*Asset) {
+	for _, asset := range assets {
+		asset.RequestRaw, asset.ResponseRaw = "", ""
+	}
 }
 
 const defaultFFufMatchCodes = "200,204,301,302,307,401,403,405,500"
 
-func buildFFufArgs(baseURL, wordlistFile, outputPath string, opts *FFufOptions) []string {
+// buildFFufArgs 生成 ffuf 参数。-json 让每个结果立即以一行 JSON 写到 stdout：
+// ffuf 的 -o 输出文件只在任务结束时整体写出，进程超时被杀时拿不到任何结果。
+func buildFFufArgs(baseURL, wordlistFile string, opts *FFufOptions) []string {
 	matchCodes := defaultFFufMatchCodes
 	if len(opts.StatusCodes) > 0 {
 		statusCodes := make([]string, len(opts.StatusCodes))
@@ -240,7 +263,8 @@ func buildFFufArgs(baseURL, wordlistFile, outputPath string, opts *FFufOptions) 
 	args := []string{
 		"-u", baseURL,
 		"-w", wordlistFile,
-		"-of", "json",
+		"-json",
+		"-noninteractive",
 		"-t", fmt.Sprintf("%d", opts.Threads),
 		"-timeout", fmt.Sprintf("%d", opts.Timeout),
 		"-mc", matchCodes,
@@ -262,7 +286,26 @@ func buildFFufArgs(baseURL, wordlistFile, outputPath string, opts *FFufOptions) 
 		args = append(args, "-e", strings.TrimPrefix(ext, "."))
 	}
 
-	return append(args, "-o", outputPath)
+	return args
+}
+
+// parseFFufNDJSON 解析 ffuf -json 的逐行输出（每行一个结果对象）
+func parseFFufNDJSON(data string) []FFufCLIResult {
+	var results []FFufCLIResult
+	scanner := bufio.NewScanner(strings.NewReader(data))
+	scanner.Buffer(make([]byte, 1024*1024), 10*1024*1024)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		var fr FFufCLIResult
+		if err := json.Unmarshal([]byte(line), &fr); err != nil || fr.Url == "" {
+			continue
+		}
+		results = append(results, fr)
+	}
+	return results
 }
 
 func (s *FFufScanner) scanTarget(ctx context.Context, target, wordlistFile string, opts *FFufOptions, logFn func(level, format string, args ...interface{})) ([]*Asset, error) {
@@ -271,16 +314,7 @@ func (s *FFufScanner) scanTarget(ctx context.Context, target, wordlistFile strin
 
 	baseURL := strings.TrimSuffix(target, "/") + "/FUZZ"
 
-	// 输出到临时文件
-	tmpFile, err := os.CreateTemp("", "ffuf-*.json")
-	if err != nil {
-		return nil, fmt.Errorf("create output file: %w", err)
-	}
-	tmpPath := tmpFile.Name()
-	tmpFile.Close()
-	defer os.Remove(tmpPath)
-
-	args := buildFFufArgs(baseURL, wordlistFile, tmpPath, opts)
+	args := buildFFufArgs(baseURL, wordlistFile, opts)
 
 	logFn("INFO", "[FFuf] CLI: target=%s wordlist_configured=%t", target, wordlistFile != "")
 
@@ -293,37 +327,20 @@ func (s *FFufScanner) scanTarget(ctx context.Context, target, wordlistFile strin
 	if err != nil {
 		logFn("DEBUG", "[FFuf] execution error target=%s err=%v", target, err)
 		s.executor.LogResult("FFuf: "+target, res, err)
-		return nil, fmt.Errorf("ffuf execution: %w", err)
 	}
 
-	// 读取 JSON 输出，若为空则回退到 stdout
-	content, readErr := os.ReadFile(tmpPath)
-	if readErr != nil {
-		return nil, fmt.Errorf("read ffuf output: %w", readErr)
-	}
-
-	var parseData []byte
-	if len(content) > 0 {
-		parseData = content
-	} else if len(res.Stdout) > 0 {
-		logFn("DEBUG", "[FFuf] output file empty, falling back to stdout (%d bytes)", len(res.Stdout))
-		parseData = []byte(res.Stdout)
-	} else {
-		logFn("DEBUG", "[FFuf] no output from file or stdout")
-		return nil, nil
-	}
-
-	var wrapper ffufCLIOutput
-	if err := json.Unmarshal(parseData, &wrapper); err != nil {
-		logFn("DEBUG", "[FFuf] JSON parse error target=%s err=%v raw=%s", target, err, string(parseData))
-		return nil, fmt.Errorf("parse ffuf results: %w", err)
-	}
-	ffufResults := wrapper.Results
-
+	// 超时或取消前已经输出的结果行仍然有效
+	ffufResults := parseFFufNDJSON(res.Stdout)
 	logFn("DEBUG", "[FFuf] %s: parsed %d results", target, len(ffufResults))
 
 	results := s.convertResults(target, ffufResults)
 	s.enrichWithHTTPRequests(ctx, results, opts, logFn)
+	if err != nil {
+		if len(results) > 0 {
+			logFn("WARN", "[FFuf] %s 未完成，保留已发现的 %d 个路径", target, len(results))
+		}
+		return results, fmt.Errorf("ffuf execution: %w", err)
+	}
 	return results, nil
 }
 
@@ -390,7 +407,7 @@ func (s *FFufScanner) convertResults(target string, results []FFufCLIResult) []*
 	return assets
 }
 
-// enrichWithHTTPRequests 对扫描结果补充HTTP请求和响应原文（供AI研判使用）
+// enrichWithHTTPRequests 对扫描结果补充HTTP请求和响应原文
 func (s *FFufScanner) enrichWithHTTPRequests(ctx context.Context, assets []*Asset, opts *FFufOptions, logFn func(level, format string, args ...interface{})) {
 	if len(assets) == 0 {
 		return
@@ -455,6 +472,21 @@ func (s *FFufScanner) enrichWithHTTPRequests(ctx context.Context, assets []*Asse
 	logFn("INFO", "[FFuf] HTTP请求响应补充完成，共 %d 条", len(assets))
 }
 
+// enrichClient 是目录扫描补全请求共用的基础客户端。固定为单例，扫描出口才能在整个任务里复用同一个代理客户端；
+// 单次请求的超时由请求上下文控制。
+var enrichClient = &http.Client{
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return fmt.Errorf("stopped after 10 redirects")
+		}
+		return nil
+	},
+	Transport: &http.Transport{
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		IdleConnTimeout: 30 * time.Second,
+	},
+}
+
 // fetchHTTPRequestResponse 获取URL的HTTP请求和响应原文（跟随重定向，最多10次）
 func fetchHTTPRequestResponse(ctx context.Context, targetURL string, timeout time.Duration) (reqRaw, respRaw string) {
 	parsedURL, err := url.Parse(targetURL)
@@ -465,18 +497,9 @@ func fetchHTTPRequestResponse(ctx context.Context, targetURL string, timeout tim
 		return "", ""
 	}
 
-	client := &http.Client{
-		Timeout: timeout,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 10 {
-				return fmt.Errorf("stopped after 10 redirects")
-			}
-			return nil
-		},
-		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
-		},
-	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	client := egress.FromContext(ctx).Client(enrichClient)
 
 	req, err := http.NewRequestWithContext(ctx, "GET", targetURL, nil)
 	if err != nil {

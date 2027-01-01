@@ -16,7 +16,7 @@ func DirScanDictListHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.DirScanDictListReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -35,7 +35,7 @@ func DirScanDictSaveHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.DirScanDictSaveReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -54,7 +54,7 @@ func DirScanDictDeleteHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.DirScanDictDeleteReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 

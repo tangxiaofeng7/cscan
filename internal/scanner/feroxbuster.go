@@ -163,16 +163,26 @@ dispatch:
 	}()
 
 	completed := 0
+	failed := 0
+	var firstErr error
 	for res := range resultChan {
 		completed++
+		// 未完成的目标也可能已经输出了部分结果，一并保留
+		if len(res.assets) > 0 {
+			allAssets = append(allAssets, res.assets...)
+			if config.OnTargetDone != nil {
+				config.OnTargetDone(res.target, res.assets)
+				releaseRaw(res.assets)
+			}
+		}
 		if res.err != nil {
+			failed++
+			if firstErr == nil {
+				firstErr = res.err
+			}
 			logFn("WARN", "[Feroxbuster] 扫描目标 %s 失败: %v", res.target, res.err)
 		} else {
-			allAssets = append(allAssets, res.assets...)
 			logFn("INFO", "[Feroxbuster] 目标 %s 发现 %d 个有效路径", res.target, len(res.assets))
-			if config.OnTargetDone != nil && len(res.assets) > 0 {
-				config.OnTargetDone(res.target, res.assets)
-			}
 		}
 		if config.OnProgress != nil {
 			progress := completed * 100 / len(targets)
@@ -182,6 +192,12 @@ dispatch:
 
 	logFn("INFO", "[Feroxbuster] 目录扫描完成，共发现 %d 个有效路径", len(allAssets))
 	result.Assets = allAssets
+	if err := ctx.Err(); err != nil {
+		return result, err
+	}
+	if firstErr != nil {
+		return result, fmt.Errorf("feroxbuster failed for %d/%d targets: %w", failed, len(targets), firstErr)
+	}
 	return result, nil
 }
 
@@ -268,29 +284,29 @@ func (s *FeroxbusterScanner) scanTarget(ctx context.Context, target, wordlistFil
 	if err != nil {
 		logFn("DEBUG", "[Feroxbuster] execution error target=%s err=%v", target, err)
 		s.executor.LogResult("Feroxbuster: "+target, res, err)
-		return nil, fmt.Errorf("feroxbuster execution: %w", err)
 	}
 
-	// 读取 NDJSON 输出
-	content, readErr := os.ReadFile(tmpPath)
-	if readErr != nil {
-		return nil, fmt.Errorf("read feroxbuster output: %w", readErr)
+	// --json --silent 每得到一个结果就向 stdout 写一行，进程超时被杀前已输出的结果仍然有效；
+	// -o 文件经缓冲写入，被杀时会丢失最后一段，只在 stdout 没有结果时作为回退
+	feroxResults := parseFeroxbusterNDJSON([]byte(res.Stdout))
+	if len(feroxResults) == 0 {
+		content, readErr := os.ReadFile(tmpPath)
+		if readErr != nil {
+			logFn("DEBUG", "[Feroxbuster] read output file failed target=%s err=%v", target, readErr)
+		} else {
+			feroxResults = parseFeroxbusterNDJSON(content)
+		}
 	}
-
-	var parseData []byte
-	if len(content) > 0 {
-		parseData = content
-	} else if len(res.Stdout) > 0 {
-		parseData = []byte(res.Stdout)
-	} else {
-		return nil, nil
-	}
-
-	feroxResults := parseFeroxbusterNDJSON(parseData)
 	logFn("DEBUG", "[Feroxbuster] %s: parsed %d results", target, len(feroxResults))
 
 	results := s.convertResults(target, feroxResults)
 	s.enrichWithHTTPRequests(ctx, results, opts, logFn)
+	if err != nil {
+		if len(results) > 0 {
+			logFn("WARN", "[Feroxbuster] %s 未完成，保留已发现的 %d 个路径", target, len(results))
+		}
+		return results, fmt.Errorf("feroxbuster execution: %w", err)
+	}
 	return results, nil
 }
 

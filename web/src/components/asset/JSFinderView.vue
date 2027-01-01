@@ -3,16 +3,14 @@
     <ProTable
       ref="proTableRef"
       api="/jsfinder/list"
-      
-      
+      :global-clear-api="props.mode === 'js' ? '/jsfinder/clear/review' : ''"
+      :record-label="$t('asset.attackSurface.tabs.js')"
       rowKey="id"
       :columns="jsfinderColumns"
       :searchItems="jsfinderSearchItems"
       :extra-params="props.extraParams"
-      :transform-payload="transformListPayload"
+      :format-export-filter="formatExportFilter"
       :sync-url="props.syncUrl"
-
-      
       selection
       :searchPlaceholder="$t('jsfinder.searchPlaceholder')"
       :searchKeys="['authority', 'url', 'vulName']"
@@ -20,52 +18,8 @@
     >
       <!-- 自定义导出 -->
       <template #toolbar-left>
-        <!-- 批量AI研判按钮（仅JS模式显示） -->
-        <div v-if="props.mode === 'js'" style="display: flex; align-items: center; margin-right: 8px;">
-          <el-input-number
-            v-model="aiConcurrency"
-            :min="1"
-            :max="5"
-            :step="1"
-            :disabled="batchAnalyzing"
-            size="small"
-            style="width: 90px; margin-right: 4px;"
-            :title="$t('jsfinder.aiConcurrency')"
-          />
-          <el-button
-            type="primary"
-            :loading="batchAnalyzing && !batchTaskId"
-            :disabled="batchAnalyzing"
-            @click="handleBatchAnalyze"
-          >
-            {{ batchAnalyzing ? $t('jsfinder.aiAnalyzing') : $t('jsfinder.batchAIAnalyze') }}
-          </el-button>
-          <!-- 进度条 -->
-          <el-progress
-            v-if="batchAnalyzing && batchTaskId"
-            :percentage="batchProgressPercent"
-            :stroke-width="18"
-            style="width: 200px; margin-left: 8px;"
-            :text-inside="true"
-            :status="batchProgressStatus"
-          />
-          <span v-if="batchAnalyzing && batchTaskId" style="margin-left: 8px; font-size: 13px; color: var(--el-text-color-regular);">
-            {{ batchProcessed }}/{{ batchTotal }}
-          </span>
-          <!-- 停止按钮 -->
-          <el-button
-            v-if="batchAnalyzing && batchTaskId && batchStatus === 'running'"
-            type="danger"
-            size="small"
-            plain
-            style="margin-left: 8px;"
-            @click="handleStopBatch"
-          >
-            {{ $t('jsfinder.stopBatchAnalyze') }}
-          </el-button>
-        </div>
-        <el-dropdown @command="handleExport">
-          <el-button type="success" size="default">
+        <el-dropdown :disabled="!proTableRef?.queryReady" @command="handleExport">
+          <el-button type="success" size="default" :disabled="!proTableRef?.queryReady">
             {{ $t('common.export') }}<el-icon class="el-icon--right"><ArrowDown /></el-icon>
           </el-button>
           <template #dropdown>
@@ -78,27 +32,9 @@
         </el-dropdown>
       </template>
 
-      <template #toolbar-right>
-        <el-button plain @click="proTableRef?.loadData()">
-          <el-icon><Refresh /></el-icon>
-          {{ $t('common.refresh') }}
-        </el-button>
-        <el-button v-if="props.mode === 'js'" type="danger" plain @click="handleClear">{{ $t('asset.clearData') || '清空数据' }}</el-button>
-      </template>
-
-      
-
       <!-- 严重程度 -->
       <template #severity="{ row }">
         <el-tag :type="getSeverityType(row.severity)" size="small">{{ getSeverityLabel(row.severity) }}</el-tag>
-      </template>
-
-      <!-- AI研判状态 -->
-      <template #aiStatus="{ row }">
-        <el-tag v-if="row.aiStatus === 'completed'" :type="row.aiResult === 'risk' ? 'danger' : 'success'" size="small">
-          {{ row.aiResult === 'risk' ? $t('jsfinder.aiResultRisk') : $t('jsfinder.aiResultNoRisk') }}
-        </el-tag>
-        <el-tag v-else type="info" size="small">{{ $t('jsfinder.aiNotAnalyzed') }}</el-tag>
       </template>
 
       <!-- 风险标签 -->
@@ -120,62 +56,48 @@
         <span class="matcher-text">{{ row.matcherName || '-' }}</span>
       </template>
 
+      <template #createTime="{ row }">{{ formatResultTime(row.createTime) || '-' }}</template>
+      <template #updateTime="{ row }">{{ formatResultTime(row.updateTime) || '-' }}</template>
+
       <!-- 操作 -->
       <template #operation="{ row }">
         <el-button type="primary" link size="small" @click="showDetail(row)">{{ $t('common.detail') }}</el-button>
-        <!-- 单条AI研判按钮（仅JS模式且未完成研判时显示） -->
-        <el-button
-          v-if="props.mode === 'js' && row.aiStatus !== 'completed'"
-          type="success"
-          link
-          size="small"
-          :loading="analyzingId === row.id"
-          @click="handleSingleAnalyze(row)"
-        >{{ $t('jsfinder.aiAnalyze') }}</el-button>
       </template>
     </ProTable>
 
     <!-- 详情侧边栏 -->
-    <el-drawer v-model="detailVisible" :title="$t('jsfinder.detailTitle')" size="50%" direction="rtl">
-      <el-descriptions :column="2" border>
+    <AppDrawer v-model="detailVisible" :title="$t('jsfinder.detailTitle')" size="max(560px, 50vw)" read-only>
+      <el-alert v-if="detailError" type="warning" :closable="false"
+        :title="detailError === 'forbidden' ? t('asset.attackSurface.dataForbidden') : label('riskDetailError')">
+        <el-button link @click="showDetail(currentVul)">{{ t('asset.attackSurface.retry') }}</el-button>
+      </el-alert>
+      <RecordDescriptions>
         <el-descriptions-item :label="$t('jsfinder.vulName')" :span="2">{{ currentVul.vulName }}</el-descriptions-item>
         <el-descriptions-item :label="$t('jsfinder.severity')">
           <el-tag :type="getSeverityType(currentVul.severity)">{{ getSeverityLabel(currentVul.severity) }}</el-tag>
         </el-descriptions-item>
         <el-descriptions-item :label="$t('jsfinder.target')">{{ currentVul.authority }}</el-descriptions-item>
         <el-descriptions-item label="URL" :span="2">
-          <a :href="currentVul.url" target="_blank" rel="noopener" class="url-link">{{ currentVul.url }}</a>
+          <a :href="currentVul.url" target="_blank" rel="noopener noreferrer" class="url-link">{{ currentVul.url }}</a>
         </el-descriptions-item>
         <el-descriptions-item :label="$t('jsfinder.source')">{{ currentVul.source }}</el-descriptions-item>
-        <el-descriptions-item :label="$t('jsfinder.discoveryTime')">{{ currentVul.createTime }}</el-descriptions-item>
-        <el-descriptions-item :label="$t('common.updateTime')">{{ currentVul.updateTime }}</el-descriptions-item>
+        <el-descriptions-item :label="$t('jsfinder.discoveryTime')">{{ formatResultTime(currentVul.createTime) || '-' }}</el-descriptions-item>
+        <el-descriptions-item :label="$t('common.updateTime')">{{ formatResultTime(currentVul.updateTime) || '-' }}</el-descriptions-item>
         <el-descriptions-item :label="$t('jsfinder.verifyResult')" :span="2">
-          <pre class="result-pre">{{ currentVul.result }}</pre>
+          <pre class="result-pre">{{ formatScriptResult(currentVul) }}</pre>
         </el-descriptions-item>
-        <el-descriptions-item :label="$t('jsfinder.aiResult')" v-if="currentVul.aiStatus === 'completed'" :span="2">
-          <el-tag :type="currentVul.aiResult === 'risk' ? 'danger' : 'success'" size="small">
-            {{ currentVul.aiResult === 'risk' ? $t('jsfinder.aiResultRisk') : $t('jsfinder.aiResultNoRisk') }}
-          </el-tag>
-          <span v-if="currentVul.aiReason" style="margin-left: 12px; color: var(--el-text-color-regular);">
-            {{ currentVul.aiReason }}
-          </span>
-        </el-descriptions-item>
-        <el-descriptions-item :label="$t('jsfinder.aiAnalyzedAt')" v-if="currentVul.aiStatus === 'completed'">
-          {{ currentVul.aiAnalyzedAt }}
-        </el-descriptions-item>
-      </el-descriptions>
+      </RecordDescriptions>
 
       <!-- 匹配规则与风险内容 -->
       <template v-if="currentVul.matcherName || (currentVul.extractedResults && currentVul.extractedResults.length)">
         <el-divider content-position="left">{{ $t('jsfinder.matchRuleAndRisk') }}</el-divider>
-        <el-descriptions :column="1" border>
+        <RecordDescriptions :columns="1">
           <el-descriptions-item :label="$t('jsfinder.matcherName')" v-if="currentVul.matcherName">
             <div class="matcher-detail">
               <div class="matcher-name">
                 <el-tag type="primary" size="small" effect="dark">{{ currentVul.matcherName }}</el-tag>
               </div>
               <div v-if="getMatcherDetail(currentVul.matcherName)" class="matcher-description">
-                <span class="matcher-label">正则:</span>
                 <code class="matcher-regex">{{ getMatcherDetail(currentVul.matcherName) }}</code>
               </div>
             </div>
@@ -188,7 +110,7 @@
               </div>
             </div>
           </el-descriptions-item>
-        </el-descriptions>
+        </RecordDescriptions>
       </template>
 
       <!-- 风险标签 -->
@@ -205,36 +127,39 @@
       </template>
 
       <!-- 证据链 -->
-      <template v-if="currentVul.evidence || (currentVul.matcherName || (currentVul.extractedResults && currentVul.extractedResults.length))">
+      <template v-if="currentVul.request || currentVul.response">
         <el-divider content-position="left">{{ $t('jsfinder.evidence') }}</el-divider>
-        <el-descriptions :column="1" border>
+        <RecordDescriptions :columns="1">
           <el-descriptions-item :label="$t('jsfinder.requestContent')" v-if="currentVul.request">
             <pre class="result-pre">{{ currentVul.request }}</pre>
           </el-descriptions-item>
           <el-descriptions-item :label="$t('jsfinder.responseContent')" v-if="currentVul.response">
-            <pre class="result-pre" v-html="highlightExtracted(currentVul.response, currentVul.extractedResults)"></pre>
+            <pre class="result-pre" v-html="DOMPurify.sanitize(highlightExtracted(currentVul.response, currentVul.extractedResults))"></pre>
           </el-descriptions-item>
-        </el-descriptions>
+        </RecordDescriptions>
       </template>
-    </el-drawer>
+    </AppDrawer>
   </div>
 </template>
 
 <script setup>
-import { ref, computed, onUnmounted, onMounted } from 'vue'
+import { ref, computed } from 'vue'
+import DOMPurify from 'dompurify'
 import { useI18n } from 'vue-i18n'
-import { ElMessage, ElMessageBox } from 'element-plus'
-import { ArrowDown, Refresh } from '@element-plus/icons-vue'
-import request from '@/api/request'
-import { getJSFinderDetail, analyzeJSByAI, batchAnalyzeJSByAI, getBatchAnalyzeProgress, stopBatchAnalyze } from '@/api/jsfinder'
+import { useInventoryText } from '@/i18n/review-inventory'
+import RecordDescriptions from './RecordDescriptions.vue'
+import { feedback } from '@/utils/feedback'
+import { ArrowDown } from '@element-plus/icons-vue'
+import { getJSFinderDetail } from '@/api/jsfinder'
+import AppDrawer from '@/components/common/AppDrawer.vue'
 import ProTable from '@/components/common/ProTable.vue'
-import { fetchAllPages } from '@/utils/pagedRequest'
-
-// localStorage key for batch task persistence
-const BATCH_TASK_STORAGE_KEY = 'cscan_jsfinder_batch_task'
+import { csvErrorMessage, csvRecords, csvList, downloadInventoryCsv } from './inventoryCsv'
+import { formatResultTime, formatScriptResult } from './targetViewUtils'
+import { useInventoryDetail } from './useInventoryDetail'
 
 const { t } = useI18n()
-const emit = defineEmits(['data-changed'])
+const label = useInventoryText()
+defineEmits(['data-changed'])
 const props = defineProps({
   extraParams: {
     type: Object,
@@ -252,115 +177,21 @@ const props = defineProps({
 })
 
 const proTableRef = ref(null)
-const detailVisible = ref(false)
-const currentVul = ref({})
+const { currentDetail: currentVul, detailVisible, detailError, showDetail } = useInventoryDetail(getJSFinderDetail)
 
 const selectedRows = computed(() => proTableRef.value?.selectedRows || [])
 
-// AI研判相关状态
-const analyzingId = ref('')
-const batchAnalyzing = ref(false)
-const aiConcurrency = ref(1)
-const batchTaskId = ref('')
-const batchTotal = ref(0)
-const batchCompleted = ref(0)
-const batchRiskCount = ref(0)
-const batchNoRiskCount = ref(0)
-const batchFailedCount = ref(0)
-const batchStatus = ref('')
-let batchTimer = null
-
-// 已处理条数（成功+失败），用于进度显示
-const batchProcessed = computed(() => batchCompleted.value + batchFailedCount.value)
-
-// 进度百分比
-const batchProgressPercent = computed(() => {
-  if (batchTotal.value === 0) return 0
-  return Math.min(100, Math.round((batchProcessed.value / batchTotal.value) * 100))
-})
-
-// 进度条状态颜色
-const batchProgressStatus = computed(() => {
-  if (batchStatus.value === 'completed') return 'success'
-  if (batchStatus.value === 'failed') return 'exception'
-  return ''
-})
-
-// localStorage持久化辅助函数
-function saveBatchTaskToStorage() {
-  if (batchTaskId.value && batchStatus.value === 'running') {
-    const data = {
-      taskId: batchTaskId.value,
-      total: batchTotal.value,
-      completed: batchCompleted.value,
-      savedAt: Date.now()
-    }
-    localStorage.setItem(BATCH_TASK_STORAGE_KEY, JSON.stringify(data))
-  } else {
-    localStorage.removeItem(BATCH_TASK_STORAGE_KEY)
-  }
-}
-
-function loadBatchTaskFromStorage() {
-  try {
-    const raw = localStorage.getItem(BATCH_TASK_STORAGE_KEY)
-    if (!raw) return null
-    const data = JSON.parse(raw)
-    // 超过2小时的任务视为过期（避免显示很久以前的失败任务）
-    if (data.savedAt && Date.now() - data.savedAt > 2 * 60 * 60 * 1000) {
-      localStorage.removeItem(BATCH_TASK_STORAGE_KEY)
-      return null
-    }
-    return data
-  } catch {
-    return null
-  }
-}
-
-// 挂载时恢复未完成的批量任务
-onMounted(() => {
-  if (props.mode !== 'js') return
-  const saved = loadBatchTaskFromStorage()
-  if (saved && saved.taskId) {
-    batchTaskId.value = saved.taskId
-    batchTotal.value = saved.total || 0
-    batchCompleted.value = saved.completed || 0
-    batchStatus.value = 'running'
-    batchAnalyzing.value = true
-    // 立即查询一次当前进度，然后开始轮询
-    startBatchPolling()
-  }
-})
-
-const statLabels = computed(() => ({
-  total: t('jsfinder.total'),
-  critical: t('jsfinder.critical'),
-  high: t('jsfinder.high'),
-  medium: t('jsfinder.medium'),
-  low: t('jsfinder.low'),
-  info: t('jsfinder.info')
-}))
-
-const jsfinderColumns = computed(() => {
-  const cols = [
-    { label: t('jsfinder.vulName'), prop: 'vulName', minWidth: 200, showOverflowTooltip: true },
-    { label: t('jsfinder.severity'), prop: 'severity', slot: 'severity', width: 100 },
-  ]
-  // JS模式显示AI研判状态列
-  if (props.mode === 'js') {
-    cols.push({ label: t('jsfinder.aiStatus'), prop: 'aiStatus', slot: 'aiStatus', width: 110 })
-  }
-  cols.push(
-    { label: t('jsfinder.target'), prop: 'authority', minWidth: 150 },
-    { label: 'URL', prop: 'url', minWidth: 250, showOverflowTooltip: true },
-    { label: t('jsfinder.matcherName'), prop: 'matcherName', slot: 'matcherName', minWidth: 180, showOverflowTooltip: true },
-    { label: t('jsfinder.tags'), prop: 'tags', slot: 'tags', minWidth: 150 },
-    { label: t('jsfinder.discoveryTime'), prop: 'createTime', width: 160 },
-    { label: t('common.updateTime'), prop: 'updateTime', width: 160 },
-    { label: t('common.operation'), slot: 'operation', width: props.mode === 'js' ? 180 : 120, fixed: 'right' }
-  )
-  return cols
-})
+const jsfinderColumns = computed(() => [
+  { label: t('jsfinder.vulName'), prop: 'vulName', minWidth: 200, showOverflowTooltip: true },
+  { label: t('jsfinder.severity'), prop: 'severity', slot: 'severity', width: 100 },
+  { label: t('jsfinder.target'), prop: 'authority', minWidth: 150 },
+  { label: 'URL', prop: 'url', minWidth: 250, showOverflowTooltip: true },
+  { label: t('jsfinder.matcherName'), prop: 'matcherName', slot: 'matcherName', minWidth: 180, showOverflowTooltip: true },
+  { label: t('jsfinder.tags'), prop: 'tags', slot: 'tags', minWidth: 150 },
+  { label: t('jsfinder.discoveryTime'), prop: 'createTime', slot: 'createTime', width: 160 },
+  { label: t('common.updateTime'), prop: 'updateTime', slot: 'updateTime', width: 160 },
+  { label: t('common.operation'), slot: 'operation', width: 96, fixed: 'right', align: 'center' }
+])
 
 const jsfinderSearchItems = computed(() => {
   const items = [
@@ -379,19 +210,7 @@ const jsfinderSearchItems = computed(() => {
       ]
     },
   ]
-  // JS模式保留标签过滤，敏感信息模式移除（由后端固定过滤aiResult=risk）
   if (props.mode === 'js') {
-    // AI研判状态筛选（与列显示对齐：AI未研判/有风险/无风险）
-    items.push({
-      label: t('jsfinder.aiStatus'),
-      prop: 'aiStatus',
-      type: 'select',
-      options: [
-        { label: t('jsfinder.aiNotAnalyzed'), value: 'pending' },
-        { label: t('jsfinder.aiRisk'), value: 'risk' },
-        { label: t('jsfinder.aiNoRisk'), value: 'no_risk' }
-      ]
-    })
     items.push({
       label: t('jsfinder.riskTag'),
       prop: 'tags',
@@ -426,17 +245,6 @@ const jsfinderSearchItems = computed(() => {
   })
   return items
 })
-
-// 列表请求参数转换：将前端 aiStatus 筛选值映射到后端的 aiStatus/aiResult 参数
-// AI未研判 -> aiStatus=pending；有风险 -> aiResult=risk；无风险 -> aiResult=no_risk
-// completed（研判已完成，来自敏感信息页固定过滤）保留原样，不得覆盖已有的 aiResult
-function transformListPayload(payload) {
-  if (payload.aiStatus === 'risk' || payload.aiStatus === 'no_risk') {
-    payload.aiResult = payload.aiStatus
-    delete payload.aiStatus
-  }
-  return payload
-}
 
 function getSeverityType(severity) {
   const map = { critical: 'danger', high: 'danger', medium: 'warning', low: 'info', info: 'info', unknown: 'info' }
@@ -547,11 +355,6 @@ function getMatcherDetail(matcherName) {
   return ''
 }
 
-function truncateText(text, maxLen) {
-  if (!text) return ''
-  return text.length > maxLen ? text.substring(0, maxLen) + '...' : text
-}
-
 // 对文本中的匹配内容进行高亮处理
 // 只对 extractedResults[0]（关键词本身）进行高亮，保留上下文片段
 function highlightExtracted(text, extractedResults) {
@@ -594,130 +397,65 @@ function highlightExtracted(text, extractedResults) {
   return escaped
 }
 
-// 在片段中高亮关键词（用于匹配内容区域）
-function highlightKeyword(text, keyword) {
-  if (!text) return ''
-  // 转义 HTML 特殊字符
-  let escaped = text
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-
-  if (!keyword || !keyword.trim()) return escaped
-
-  // 转义关键词中的特殊字符
-  const escapedKeyword = keyword
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-
-  // 使用正则表达式进行大小写不敏感匹配并高亮
-  const regex = new RegExp(escapeRegexChars(escapedKeyword), 'gi')
-  escaped = escaped.replace(regex, (matchStr) => {
-    return `<mark class="highlight-inline">${matchStr}</mark>`
-  })
-
-  return escaped
-}
-
 // 转义正则表达式特殊字符
 function escapeRegexChars(str) {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
-async function showDetail(row) {
-  // 列表查询已投影排除 request/response/curl_command 大字段，需要按需回填
-  if (!row.request && !row.response && row.id) {
-    try {
-      const res = await getJSFinderDetail({
-        id: row.id
-      })
-      if (res.code === 0 && res.data) {
-        currentVul.value = res.data
-      } else {
-        currentVul.value = row
-      }
-    } catch {
-      currentVul.value = row
-    }
-  } else {
-    currentVul.value = row
-  }
-  detailVisible.value = true
+function formatExportFilter(key, value) {
+  if (key === 'sensitiveOnly' && value === true) return t('asset.attackSurface.tabs.sensitive')
 }
 
-
-
-
-
 async function handleExport(command) {
-  let data = []
-  let filename = ''
-  const fetchExportRows = () => fetchAllPages('/jsfinder/list', (page, pageSize) => transformListPayload({
-    ...(proTableRef.value?.searchForm || {}),
-    ...(props.extraParams || {}),
-    page,
-    pageSize,
-  }))
+  const table = proTableRef.value
+  if (!table?.queryReady) return
+  let data
+  let filename
 
   if (command === 'selected-url') {
     if (selectedRows.value.length === 0) {
-      ElMessage.warning(t('jsfinder.pleaseSelect'))
+      feedback.warning(t('jsfinder.pleaseSelect'))
       return
     }
     data = selectedRows.value
     filename = 'jsfinder_urls_selected.txt'
   } else if (command === 'csv') {
-    ElMessage.info(t('asset.gettingAllData'))
     try {
-      data = await fetchExportRows()
-    } catch (e) { ElMessage.error(t('asset.getDataFailed')); return }
+      data = await table.fetchAllExportRows()
+      if (data === null || table !== proTableRef.value || !table.queryReady) return
+      if (!Array.isArray(data) || data.length !== table.pagination.total) throw new Error('Incomplete export')
+    } catch (e) { feedback.error(t('asset.getDataFailed')); return }
 
-    if (data.length === 0) { ElMessage.warning(t('asset.noDataToExport')); return }
+    if (data.length === 0) { feedback.warning(t('asset.noDataToExport')); return }
 
-    const headers = ['VulName', 'Severity', 'Target', 'URL', 'MatcherName', 'ExtractedResults', 'Tags', 'CreateTime', 'UpdateTime']
-    const csvRows = [headers.join(',')]
-    for (const row of data) {
-      csvRows.push([
-        escapeCsvField(row.vulName || ''),
-        escapeCsvField(row.severity || ''),
-        escapeCsvField(row.authority || ''),
-        escapeCsvField(row.url || ''),
-        escapeCsvField(row.matcherName || ''),
-        escapeCsvField((row.extractedResults || []).join(';')),
-        escapeCsvField((row.tags || []).join(';')),
-        escapeCsvField(row.createTime || ''),
-        escapeCsvField(row.updateTime || '')
-      ].join(','))
+    try {
+      const headers = ['VulName', 'Severity', 'Target', 'URL', 'MatcherName', 'ExtractedResults', 'Tags', 'CreateTime', 'UpdateTime']
+      const rows = csvRecords(data, row => [
+        row.vulName, row.severity, row.authority, row.url, row.matcherName,
+        csvList(row.extractedResults ?? []), csvList(row.tags ?? []), formatResultTime(row.createTime), formatResultTime(row.updateTime)
+      ])
+      downloadInventoryCsv(`jsfinder_results_${new Date().toISOString().slice(0, 10)}.csv`, headers, rows)
+      feedback.success(t('asset.exportSuccess', { count: data.length }))
+    } catch (error) {
+      feedback.error(csvErrorMessage(t, error))
     }
-    const BOM = '\uFEFF'
-    const blob = new Blob([BOM + csvRows.join('\n')], { type: 'text/csv;charset=utf-8' })
-    const url = URL.createObjectURL(blob)
-    const link = document.createElement('a')
-    link.href = url
-    link.download = `jsfinder_results_${new Date().toISOString().slice(0, 10)}.csv`
-    document.body.appendChild(link); link.click(); document.body.removeChild(link)
-    URL.revokeObjectURL(url)
-    ElMessage.success(t('asset.exportSuccess', { count: data.length }))
     return
   } else {
-    ElMessage.info(t('asset.gettingAllData'))
     try {
-      data = await fetchExportRows()
-    } catch (e) { ElMessage.error(t('asset.getDataFailed')); return }
+      data = await proTableRef.value.fetchAllExportRows()
+      if (!data) return
+    } catch (e) { feedback.error(t('asset.getDataFailed')); return }
     filename = 'jsfinder_urls_all.txt'
   }
 
-  if (data.length === 0) { ElMessage.warning(t('asset.noDataToExport')); return }
+  if (data.length === 0) { feedback.warning(t('asset.noDataToExport')); return }
 
   const seen = new Set()
   const exportData = []
   for (const row of data) {
     if (row.url && !seen.has(row.url)) { seen.add(row.url); exportData.push(row.url) }
   }
-  if (exportData.length === 0) { ElMessage.warning(t('asset.noDataToExport')); return }
+  if (exportData.length === 0) { feedback.warning(t('asset.noDataToExport')); return }
 
   const blob = new Blob([exportData.join('\n')], { type: 'text/plain;charset=utf-8' })
   const url = URL.createObjectURL(blob)
@@ -725,247 +463,14 @@ async function handleExport(command) {
   link.href = url; link.download = filename
   document.body.appendChild(link); link.click(); document.body.removeChild(link)
   URL.revokeObjectURL(url)
-  ElMessage.success(t('asset.exportSuccess', { count: exportData.length }))
-}
-
-async function handleClear() {
-  try {
-    await ElMessageBox.confirm(t('jsfinder.confirmClearAll'), t('common.warning'), { type: 'error', confirmButtonText: t('jsfinder.confirmClearBtn'), cancelButtonText: t('common.cancel') || '取消' })
-    const res = await request.post('/jsfinder/clear')
-    if (res.code === 0) {
-      ElMessage.success(t('jsfinder.clearSuccess'))
-      proTableRef.value?.loadData()
-      emit('data-changed')
-    } else {
-      ElMessage.error(res.msg || t('jsfinder.clearFailed'))
-    }
-  } catch (e) {
-    if (e !== 'cancel') {
-      console.error('清空JSFinder结果失败:', e)
-      ElMessage.error(t('jsfinder.clearFailed'))
-    }
-  }
-}
-
-function escapeCsvField(field) {
-  if (field == null) return ''
-  const str = String(field)
-  if (str.includes(',') || str.includes('"') || str.includes('\n') || str.includes('\r')) {
-    return '"' + str.replace(/"/g, '""') + '"'
-  }
-  return str
+  feedback.success(t('asset.exportSuccess', { count: exportData.length }))
 }
 
 function refresh() {
-  proTableRef.value?.loadData()
+  const table = proTableRef.value
+  table?.handleSearch?.cancel?.()
+  return table?.loadData()
 }
-
-// ==================== AI研判相关逻辑 ====================
-
-// 单条研判
-async function handleSingleAnalyze(row) {
-  analyzingId.value = row.id
-  try {
-    const res = await analyzeJSByAI({ id: row.id })
-    if (res.code === 0 && res.data) {
-      // 回填到当前行
-      row.aiStatus = res.data.aiStatus
-      row.aiResult = res.data.aiResult
-      row.aiReason = res.data.aiReason
-      row.aiAnalyzedAt = res.data.aiAnalyzedAt
-      ElMessage.success(
-        res.data.aiResult === 'risk'
-          ? t('jsfinder.aiAnalyzedRisk')
-          : t('jsfinder.aiAnalyzedNoRisk')
-      )
-    } else {
-      ElMessage.error(res.msg || t('jsfinder.aiAnalyzeFailed'))
-    }
-  } catch (e) {
-    console.error('AI研判失败:', e)
-    ElMessage.error(t('jsfinder.aiAnalyzeFailed'))
-  } finally {
-    analyzingId.value = ''
-  }
-}
-
-// 批量研判
-async function handleBatchAnalyze() {
-  // 确定批量研判的范围和确认文案
-  let confirmMsg = t('jsfinder.batchAIAnalyzeConfirm')
-  const params = { concurrency: aiConcurrency.value }
-
-  const selected = selectedRows.value
-  if (selected.length > 0) {
-    // 模式1：有选中数据，研判选中的数据
-    params.ids = selected.map(row => row.id)
-    confirmMsg = t('jsfinder.batchAnalyzeSelectedConfirm', { count: selected.length })
-  } else {
-    // 模式2/3：获取当前筛选条件
-    const currentSearch = proTableRef.value?.searchForm || {}
-    const hasFilter = currentSearch.authority || currentSearch.severity || currentSearch.tags || currentSearch.matcherName || currentSearch.aiStatus
-    if (hasFilter) {
-      // 模式2：有筛选条件，研判符合条件的未研判数据
-      if (currentSearch.authority) params.query = currentSearch.authority
-      if (currentSearch.severity) params.severity = currentSearch.severity
-      if (currentSearch.tags) params.tags = currentSearch.tags
-      if (currentSearch.matcherName) params.matcherName = currentSearch.matcherName
-      if (currentSearch.aiStatus) {
-        // 筛选值与列显示对齐：pending→未研判, risk→有风险, no_risk→无风险
-        if (currentSearch.aiStatus === 'pending') {
-          params.aiStatus = 'pending'
-        } else {
-          params.aiResult = currentSearch.aiStatus // 'risk' 或 'no_risk'
-        }
-      }
-      confirmMsg = t('jsfinder.batchAnalyzeFilteredConfirm')
-    }
-    // 模式3：无选中无筛选，研判所有未研判数据，使用默认文案
-  }
-
-  try {
-    await ElMessageBox.confirm(
-      confirmMsg,
-      t('common.warning'),
-      { type: 'warning', confirmButtonText: t('common.confirm'), cancelButtonText: t('common.cancel') }
-    )
-  } catch {
-    return
-  }
-
-  batchAnalyzing.value = true
-  batchTotal.value = 0
-  batchCompleted.value = 0
-  batchRiskCount.value = 0
-  batchNoRiskCount.value = 0
-  batchFailedCount.value = 0
-  batchStatus.value = 'running'
-  try {
-    const res = await batchAnalyzeJSByAI(params)
-    if (res.code === 0) {
-      if (res.total === 0) {
-        ElMessage.info(t('jsfinder.noPendingData'))
-        batchAnalyzing.value = false
-        batchStatus.value = ''
-        return
-      }
-      batchTaskId.value = res.taskId
-      batchTotal.value = res.total
-      // 持久化任务状态
-      saveBatchTaskToStorage()
-      ElMessage.success(t('jsfinder.batchTaskStarted', { total: res.total }))
-      // 开始轮询进度
-      startBatchPolling()
-    } else {
-      ElMessage.error(res.msg || t('jsfinder.batchStartFailed'))
-      batchAnalyzing.value = false
-      batchStatus.value = ''
-    }
-  } catch (e) {
-    console.error('启动批量研判失败:', e)
-    ElMessage.error(t('jsfinder.batchStartFailed'))
-    batchAnalyzing.value = false
-    batchStatus.value = ''
-  }
-}
-
-// 轮询批量研判进度（每2秒查询一次）
-function startBatchPolling() {
-  if (batchTimer) clearInterval(batchTimer)
-  batchTimer = setInterval(async () => {
-    try {
-      const res = await getBatchAnalyzeProgress({ taskId: batchTaskId.value })
-      if (res.code !== 0) {
-        // 任务不存在（如服务重启导致内存态丢失），停止轮询避免卡死
-        clearInterval(batchTimer)
-        batchTimer = null
-        batchAnalyzing.value = false
-        batchStatus.value = ''
-        localStorage.removeItem(BATCH_TASK_STORAGE_KEY)
-        ElMessage.warning(t('jsfinder.batchTaskLost'))
-        return
-      }
-      batchCompleted.value = res.completed
-      batchTotal.value = res.total
-      batchRiskCount.value = res.riskCount || 0
-      batchNoRiskCount.value = res.noRiskCount || 0
-      batchFailedCount.value = res.failedCount || 0
-      batchStatus.value = res.status
-      // 进度变化时更新localStorage
-      saveBatchTaskToStorage()
-      if (res.status === 'completed') {
-        clearInterval(batchTimer)
-        batchTimer = null
-        batchAnalyzing.value = false
-        // 任务完成，清除持久化
-        localStorage.removeItem(BATCH_TASK_STORAGE_KEY)
-        ElMessage.success(t('jsfinder.batchAnalyzeDone', {
-          completed: res.completed, total: res.total,
-          risk: res.riskCount || 0, noRisk: res.noRiskCount || 0, failed: res.failedCount || 0
-        }))
-        proTableRef.value?.loadData()
-        emit('data-changed')
-      } else if (res.status === 'failed') {
-        clearInterval(batchTimer)
-        batchTimer = null
-        batchAnalyzing.value = false
-        // 任务失败（AI服务中断），清除持久化；未研判数据保持待研判，刷新列表
-        localStorage.removeItem(BATCH_TASK_STORAGE_KEY)
-        ElMessage.error(t('jsfinder.batchAnalyzeFailed', {
-          completed: res.completed, total: res.total,
-          risk: res.riskCount || 0, noRisk: res.noRiskCount || 0, failed: res.failedCount || 0,
-          unprocessed: res.total - res.completed - (res.failedCount || 0)
-        }))
-        proTableRef.value?.loadData()
-        emit('data-changed')
-      } else if (res.status === 'stopped') {
-        clearInterval(batchTimer)
-        batchTimer = null
-        batchAnalyzing.value = false
-        // 任务已停止，清除持久化
-        localStorage.removeItem(BATCH_TASK_STORAGE_KEY)
-        ElMessage.warning(t('jsfinder.batchAnalyzeStopped', {
-          completed: res.completed, total: res.total,
-          risk: res.riskCount || 0, noRisk: res.noRiskCount || 0, failed: res.failedCount || 0
-        }))
-        proTableRef.value?.loadData()
-        emit('data-changed')
-      }
-      // running/stopping状态继续轮询
-    } catch (e) {
-      // 忽略单次轮询错误
-    }
-  }, 2000)
-}
-
-// 停止批量研判
-async function handleStopBatch() {
-  try {
-    await ElMessageBox.confirm(
-      t('jsfinder.confirmStopBatch'),
-      t('jsfinder.stopBatchAnalyze'),
-      { confirmButtonText: t('common.confirm'), cancelButtonText: t('common.cancel'), type: 'warning' }
-    )
-  } catch {
-    return // 用户取消
-  }
-
-  try {
-    const res = await stopBatchAnalyze({ taskId: batchTaskId.value })
-    if (res.code === 0) {
-      ElMessage.info(t('jsfinder.stopSignalSent'))
-    } else {
-      ElMessage.error(res.msg || t('jsfinder.stopFailed'))
-    }
-  } catch (e) {
-    ElMessage.error(t('jsfinder.stopFailed'))
-  }
-}
-
-// 组件卸载时清理定时器
-onUnmounted(() => {
-  if (batchTimer) clearInterval(batchTimer)
-})
 
 defineExpose({ refresh })
 </script>
@@ -1094,12 +599,6 @@ defineExpose({ refresh })
       background: hsl(var(--muted) / 0.3);
       border-radius: 4px;
       font-size: 12px;
-
-      .matcher-label {
-        color: hsl(var(--muted-foreground));
-        font-weight: 500;
-        flex-shrink: 0;
-      }
 
       .matcher-regex {
         font-family: 'Consolas', 'Monaco', monospace;

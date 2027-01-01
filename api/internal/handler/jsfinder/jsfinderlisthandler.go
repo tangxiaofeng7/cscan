@@ -16,7 +16,7 @@ func JSFinderListHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.JSFinderListReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -33,16 +33,5 @@ func JSFinderListHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 
 // JSFinderClearHandler 清空 JSFinder 结果
 func JSFinderClearHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		l := logic.NewJSFinderLogic(r.Context(), svcCtx)
-		err := l.ClearJSFinderResults()
-		if err != nil {
-			response.Error(w, err)
-		} else {
-			httpx.OkJson(w, map[string]any{
-				"code": 0,
-				"msg":  "清空成功",
-			})
-		}
-	}
+	return logic.GlobalClearHandler(svcCtx, "jsfinder")
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -15,6 +16,10 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
+
+	"cscan/internal/egress"
+	"cscan/internal/model"
+	"cscan/pkg/utils"
 
 	"github.com/zeromicro/go-zero/core/logx"
 )
@@ -129,7 +134,7 @@ func resolveJSFinderOptions(in *JSFinderOptions) *JSFinderOptions {
 		MaxAPIPerTarget:   500,
 	}
 	if in == nil {
-		return opts
+		in = &JSFinderOptions{}
 	}
 	if in.Threads > 0 {
 		opts.Threads = in.Threads
@@ -151,9 +156,20 @@ func resolveJSFinderOptions(in *JSFinderOptions) *JSFinderOptions {
 	if in.MaxAPIPerTarget > 0 {
 		opts.MaxAPIPerTarget = in.MaxAPIPerTarget
 	}
+	// 高危路由与关键词为空时回退默认值：空的高危列表意味着对删除类接口发起请求，
+	// 空的鉴权关键词会把所有 2xx 响应记为未授权访问
 	opts.HighRiskRoutes = lowerSlice(in.HighRiskRoutes)
+	if len(opts.HighRiskRoutes) == 0 {
+		opts.HighRiskRoutes = lowerSlice(model.DefaultHighRiskRoutes())
+	}
 	opts.AuthRequiredKeywords = lowerSlice(in.AuthRequiredKeywords)
+	if len(opts.AuthRequiredKeywords) == 0 {
+		opts.AuthRequiredKeywords = lowerSlice(model.DefaultAuthRequiredKeywords())
+	}
 	opts.SensitiveKeywords = lowerSlice(in.SensitiveKeywords)
+	if len(opts.SensitiveKeywords) == 0 {
+		opts.SensitiveKeywords = lowerSlice(model.DefaultSensitiveKeywords())
+	}
 	opts.DomainBlacklist = lowerSlice(in.DomainBlacklist)
 	opts.OnResultFound = in.OnResultFound
 	return opts
@@ -203,7 +219,7 @@ func (s *JSFinderScanner) Scan(ctx context.Context, config *ScanConfig) (*ScanRe
 
 	logInfo("[JSFinder] 开始扫描，目标数: %d，sourcemap=%v，未授权检测=%v", len(targets), opts.EnableSourcemap, opts.EnableUnauthCheck)
 
-	client := newJSFinderHTTPClient(opts.Timeout)
+	client := egress.FromContext(ctx).Client(newJSFinderHTTPClient(opts.Timeout))
 	defer client.CloseIdleConnections()
 
 	result := &ScanResult{MainTaskId: config.MainTaskId}
@@ -247,7 +263,7 @@ func (s *JSFinderScanner) Scan(ctx context.Context, config *ScanConfig) (*ScanRe
 					config.OnProgress(int(cur*100/int32(totalTargets)), fmt.Sprintf("JSFinder %d/%d", cur, totalTargets))
 				}
 			}()
-			vuls := s.scanTarget(ctx, t, opts, client, logInfo, logWarn)
+			vuls := s.scanTargetWithTimeout(ctx, t, opts, client, logInfo, logWarn)
 			if len(vuls) > 0 {
 				mu.Lock()
 				result.JSFinderResults = append(result.JSFinderResults, vuls...)
@@ -332,19 +348,35 @@ func newJSFinderHTTPClient(timeoutSec int) *http.Client {
 	}
 }
 
-// scanTargetWithTimeout 对单个目标执行扫描（带超时控制）
+// jsFinderTargetBudget 单个目标的总时限：首页一轮、全部 JS 与全部接口探测（均并发抓取）按最坏情况计，
+// 再留一轮余量。正常目标远低于此时限；它只防止一个持续超时的目标长期占住并发位。
+func jsFinderTargetBudget(opts *JSFinderOptions) time.Duration {
+	workers := opts.Threads
+	if workers <= 0 {
+		workers = 10
+	}
+	perRequest := time.Duration(opts.Timeout) * time.Second
+	if perRequest <= 0 {
+		perRequest = 10 * time.Second
+	}
+	rounds := 2 + (opts.MaxJSPerTarget+workers-1)/workers + (opts.MaxAPIPerTarget+workers-1)/workers
+	return time.Duration(rounds) * perRequest
+}
+
+// scanTargetWithTimeout 对单个目标执行扫描（带超时控制）；超出时限时保留已得到的结果
 func (s *JSFinderScanner) scanTargetWithTimeout(
 	ctx context.Context, t *jsFinderTargetCtx, opts *JSFinderOptions,
 	client *http.Client, logInfo, logWarn func(string, ...interface{}),
 ) []*JSFinderResult {
-	targetTimeout := time.Duration(opts.Timeout) * time.Second
-	if targetTimeout <= 0 {
-		targetTimeout = 10 * time.Second
-	}
-	targetCtx, cancel := context.WithTimeout(ctx, targetTimeout)
+	budget := jsFinderTargetBudget(opts)
+	targetCtx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 
-	return s.scanTarget(targetCtx, t, opts, client, logInfo, logWarn)
+	results := s.scanTarget(targetCtx, t, opts, client, logInfo, logWarn)
+	if targetCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
+		logWarn("[JSFinder] 目标 %s 超出单目标时限 %s，保留已得到的结果", t.BaseURL, budget)
+	}
+	return results
 }
 
 // scanTarget 单目标完整流水线
@@ -424,7 +456,7 @@ func (s *JSFinderScanner) scanTarget(
 
 	allFindings = dedupFindings(allFindings)
 
-	apiURLs := collectAPIURLs(allFindings, t.BaseURL, opts.MaxAPIPerTarget)
+	apiURLs := collectAPIURLs(ctx, allFindings, t.BaseURL, opts.MaxAPIPerTarget)
 	logInfo("[JSFinder] [+] 共提取到 API: %d 个", len(apiURLs))
 
 	var unauths []*jsFinderUnauthResult
@@ -436,11 +468,29 @@ func (s *JSFinderScanner) scanTarget(
 	return buildJSFinderResults(t, jsURLs, allFindings, unauths)
 }
 
+// jsFinderResponse 一次 GET 的响应：正文、状态码与 Content-Type
+type jsFinderResponse struct {
+	Body        []byte
+	Status      int
+	ContentType string
+}
+
 // jsFinderHTTPGet 带 UA / Referer / 大小限制 的 HTTP GET
 func jsFinderHTTPGet(ctx context.Context, client *http.Client, target, ua string, maxSize int64, referer string) ([]byte, int, error) {
+	resp, err := jsFinderHTTPGetResponse(ctx, client, target, ua, maxSize, referer)
+	if err != nil {
+		if resp != nil {
+			return nil, resp.Status, err
+		}
+		return nil, 0, err
+	}
+	return resp.Body, resp.Status, nil
+}
+
+func jsFinderHTTPGetResponse(ctx context.Context, client *http.Client, target, ua string, maxSize int64, referer string) (*jsFinderResponse, error) {
 	req, err := http.NewRequestWithContext(ctx, "GET", target, nil)
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 	if ua != "" {
 		req.Header.Set("User-Agent", ua)
@@ -451,7 +501,7 @@ func jsFinderHTTPGet(ctx context.Context, client *http.Client, target, ua string
 	req.Header.Set("Accept", "*/*")
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 	defer resp.Body.Close()
 	if maxSize <= 0 {
@@ -459,9 +509,9 @@ func jsFinderHTTPGet(ctx context.Context, client *http.Client, target, ua string
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxSize))
 	if err != nil {
-		return nil, resp.StatusCode, err
+		return &jsFinderResponse{Status: resp.StatusCode, ContentType: resp.Header.Get("Content-Type")}, err
 	}
-	return body, resp.StatusCode, nil
+	return &jsFinderResponse{Body: body, Status: resp.StatusCode, ContentType: resp.Header.Get("Content-Type")}, nil
 }
 
 // extractScriptURLs 从 HTML 中提取 <script src> 链接，并解析为绝对 URL
@@ -722,8 +772,11 @@ func dedupFindings(in []*jsFinderFinding) []*jsFinderFinding {
 }
 
 // collectAPIURLs 把相对/绝对 URL findings 解析为绝对地址，限制数量
-func collectAPIURLs(findings []*jsFinderFinding, baseURL string, max int) []string {
+// 绝对地址只保留与页面同站点（同主机或同一注册域）且不解析到回环/链路本地地址的目标：
+// 否则被扫描页面可以用脚本里的 URL 让 Worker 访问任意内网或元数据服务。
+func collectAPIURLs(ctx context.Context, findings []*jsFinderFinding, baseURL string, max int) []string {
 	baseU, _ := url.Parse(baseURL)
+	scope := newHostScope(ctx, baseURL)
 	seen := make(map[string]bool)
 	out := make([]string, 0, len(findings))
 	for _, f := range findings {
@@ -745,6 +798,10 @@ func collectAPIURLs(findings []*jsFinderFinding, baseURL string, max int) []stri
 		if !strings.HasPrefix(abs, "http://") && !strings.HasPrefix(abs, "https://") {
 			continue
 		}
+		parsed, err := url.Parse(abs)
+		if err != nil || !scope.allows(parsed.Hostname()) {
+			continue
+		}
 		seen[abs] = true
 		out = append(out, abs)
 		if max > 0 && len(out) >= max {
@@ -752,6 +809,100 @@ func collectAPIURLs(findings []*jsFinderFinding, baseURL string, max int) []stri
 		}
 	}
 	return out
+}
+
+// hostScope caches the scope decision per host for one scanned page.
+type hostScope struct {
+	ctx      context.Context
+	baseHost string
+	root     string
+	checked  map[string]bool
+}
+
+func newHostScope(ctx context.Context, baseURL string) *hostScope {
+	baseHost := strings.ToLower(hostnameOfURL(baseURL))
+	return &hostScope{ctx: ctx, baseHost: baseHost, root: utils.GetRootDomain(baseHost), checked: make(map[string]bool)}
+}
+
+// allows reports whether host is the page host or sits under its registrable domain and
+// resolves only to routable addresses.
+func (s *hostScope) allows(host string) bool {
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	if host == "" || s.baseHost == "" {
+		return false
+	}
+	if ok, cached := s.checked[host]; cached {
+		return ok
+	}
+	ok := s.check(host)
+	s.checked[host] = ok
+	return ok
+}
+
+func (s *hostScope) check(host string) bool {
+	if host != s.baseHost && (s.root == "" || !strings.HasSuffix(host, "."+s.root)) {
+		return false
+	}
+	ips := []net.IP{net.ParseIP(host)}
+	if ips[0] == nil {
+		resolved, err := egress.LookupIP(s.ctx, host)
+		if err != nil || len(resolved) == 0 {
+			return false
+		}
+		ips = resolved
+	}
+	for _, ip := range ips {
+		if !isRoutableScanAddress(ip) {
+			return false
+		}
+	}
+	return true
+}
+
+// isRoutableScanAddress rejects loopback, link-local (cloud metadata) and multicast targets.
+func isRoutableScanAddress(ip net.IP) bool {
+	return !(ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() || ip.IsInterfaceLocalMulticast() || ip.IsMulticast())
+}
+
+// isHTMLContent 报告响应是否是 HTML 页面：SPA 首页与登录跳转对任何路径都返回 200，
+// Content-Type 不可信时再看正文开头。
+func isHTMLContent(contentType, body string) bool {
+	if strings.Contains(strings.ToLower(contentType), "text/html") {
+		return true
+	}
+	head := strings.ToLower(body)
+	if len(head) > 512 {
+		head = head[:512]
+	}
+	head = strings.TrimLeft(head, "\ufeff \t\r\n")
+	return strings.HasPrefix(head, "<!doctype") || strings.HasPrefix(head, "<html")
+}
+
+// looksLikeAPIPath 报告 URL 路径是否是接口形态：页面扩展名与站点根不算
+func looksLikeAPIPath(rawURL string) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	path := strings.ToLower(u.Path)
+	if path == "" || path == "/" {
+		return false
+	}
+	for _, ext := range []string{".html", ".htm", ".xhtml", ".shtml"} {
+		if strings.HasSuffix(path, ext) {
+			return false
+		}
+	}
+	return true
+}
+
+func hostnameOfURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	return u.Hostname()
 }
 
 // runUnauthChecks 对发现的 URL 列表执行未授权探测
@@ -804,12 +955,14 @@ func runUnauthChecks(
 					logInfo("[JSFinder] [!] 跳过高危路由: %s", u)
 					continue
 				}
-				body, status, err := jsFinderHTTPGet(ctx, client, u, opts.UserAgent, 256*1024, "")
+				resp, err := jsFinderHTTPGetResponse(ctx, client, u, opts.UserAgent, 256*1024, "")
 				if err != nil {
 					continue
 				}
+				body := resp.Body
+				status := resp.Status
 				// 将响应体规范化为 UTF-8，消除 GBK 页面被当 UTF-8 记录造成的乱码（mojibake）
-				bodyStr := ToUTF8(body, "")
+				bodyStr := ToUTF8(body, resp.ContentType)
 				low := strings.ToLower(bodyStr)
 				if status == 401 || status == 403 || containsKeyword(low, opts.AuthRequiredKeywords) {
 					// 限流输出：前N条正常输出，之后采样输出
@@ -832,6 +985,10 @@ func runUnauthChecks(
 					}
 					respRaw := fmt.Sprintf("HTTP/1.1 %d\r\nContent-Length: %d\r\n\r\n%s", status, len(body), respBody)
 
+					// 页面（SPA 首页、登录跳转）对任何路径都会返回 200，不算接口命中
+					if isHTMLContent(resp.ContentType, bodyStr) {
+						continue
+					}
 					if matched := firstKeywordMatch(low, opts.SensitiveKeywords); matched != "" {
 						snippet := extractSnippet(bodyStr, matched, 80)
 						mu.Lock()
@@ -842,6 +999,9 @@ func runUnauthChecks(
 						})
 						mu.Unlock()
 						logInfo("[JSFinder] [+] %s 命中敏感关键词 [%s]", u, matched)
+						continue
+					}
+					if !looksLikeAPIPath(u) || strings.TrimSpace(bodyStr) == "" {
 						continue
 					}
 					mu.Lock()
