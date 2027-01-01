@@ -7,8 +7,10 @@ import (
 
 	"cscan/internal/model"
 
+	"github.com/zeromicro/go-zero/core/logx"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
+	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
 // ScanResultService provides unified access to scan results
@@ -87,51 +89,59 @@ type ScanResultSummary struct {
 
 // ==================== Service Methods ====================
 
+// Legacy rows may omit the authority. A different recorded authority must
+// never be treated as a missing one just because host and port match.
+func storedAssetSelection(ctx context.Context, coll *mongo.Collection, authority, host string, port int) (bson.M, int64, error) {
+	filter := bson.M{"host": host, "port": port}
+	if authority != "" {
+		filter["authority"] = authority
+		total, err := coll.CountDocuments(ctx, filter)
+		if err != nil || total > 0 {
+			return filter, total, err
+		}
+	}
+	filter["authority"] = bson.M{"$in": bson.A{"", nil}}
+	total, err := coll.CountDocuments(ctx, filter)
+	return filter, total, err
+}
+
+// Offset is a document index, not a page number. Project only the fields
+// needed by the view and use _id as a tie-breaker for equal timestamps.
+func storedAssetPage[T any](ctx context.Context, coll *mongo.Collection, filter, projection bson.M, offset, limit, fallback int) ([]T, error) {
+	if limit <= 0 {
+		limit = fallback
+	}
+	opts := options.Find().SetProjection(projection).
+		SetSort(bson.D{{Key: "scan_time", Value: -1}, {Key: "_id", Value: -1}}).
+		SetSkip(int64(max(0, offset))).SetLimit(int64(min(limit, 100)))
+	cursor, err := coll.Find(ctx, filter, opts)
+	if err != nil {
+		return nil, err
+	}
+	defer cursor.Close(ctx)
+	var rows []T
+	if err := cursor.All(ctx, &rows); err != nil {
+		return nil, err
+	}
+	return rows, nil
+}
+
 // GetDirScanResults retrieves directory scan results for an asset
 // Uses authority + host + port for association
 // Falls back to host + port if authority is missing
 func (s *ScanResultService) GetDirScanResults(ctx context.Context, req *GetDirScanResultsReq) (*GetDirScanResultsResp, error) {
 	dirScanModel := model.NewDirScanResultModel(s.db)
 
-	// Build filter with primary association criteria
-	filter := bson.M{
-		"host": req.Host,
-		"port": req.Port,
-	}
-
-	// Add authority to filter if provided (primary match)
-	if req.Authority != "" {
-		filter["authority"] = req.Authority
-	}
-
-	// Count total matching results
-	total, err := dirScanModel.CountByFilter(ctx, filter)
+	filter, total, err := storedAssetSelection(ctx, dirScanModel.Collection(), req.Authority, req.Host, req.Port)
 	if err != nil {
 		return nil, err
 	}
 
-	// If no results found with authority, try fallback without authority
-	// This handles legacy data that may not have the authority field
-	if total == 0 && req.Authority != "" {
-		delete(filter, "authority")
-		total, err = dirScanModel.CountByFilter(ctx, filter)
-		if err != nil {
-			return nil, err
-		}
+	projection := bson.M{
+		"url": 1, "path": 1, "status_code": 1, "content_length": 1, "content_type": 1,
+		"title": 1, "redirect_url": 1, "scan_time": 1, "create_time": 1, "version": 1,
 	}
-
-	// Calculate page number from offset and limit
-	page := 1
-	pageSize := req.Limit
-	if req.Limit > 0 && req.Offset >= 0 {
-		page = (req.Offset / req.Limit) + 1
-	}
-	if pageSize == 0 {
-		pageSize = defaultDirPageSize
-	}
-
-	// Fetch results with pagination, sorted by scan_time descending (most recent first)
-	results, err := dirScanModel.FindByFilterWithSort(ctx, filter, page, pageSize, "scan_time", "desc")
+	results, err := storedAssetPage[model.DirScanResult](ctx, dirScanModel.Collection(), filter, projection, req.Offset, req.Limit, defaultDirPageSize)
 	if err != nil {
 		return nil, err
 	}
@@ -160,45 +170,17 @@ func (s *ScanResultService) GetDirScanResults(ctx context.Context, req *GetDirSc
 func (s *ScanResultService) GetVulnScanResults(ctx context.Context, req *GetVulnScanResultsReq) (*GetVulnScanResultsResp, error) {
 	scanResultModel := model.NewScanResultModel(s.db)
 
-	// Build filter with primary association criteria
-	filter := bson.M{
-		"host": req.Host,
-		"port": req.Port,
-	}
-
-	// Add authority to filter if provided (primary match)
-	if req.Authority != "" {
-		filter["authority"] = req.Authority
-	}
-
-	// Count total matching results
-	total, err := scanResultModel.Count(ctx, filter)
+	filter, total, err := storedAssetSelection(ctx, scanResultModel.Coll, req.Authority, req.Host, req.Port)
 	if err != nil {
 		return nil, err
 	}
 
-	// If no results found with authority, try fallback without authority
-	// This handles legacy data that may not have the authority field
-	if total == 0 && req.Authority != "" {
-		delete(filter, "authority")
-		total, err = scanResultModel.Count(ctx, filter)
-		if err != nil {
-			return nil, err
-		}
+	projection := bson.M{
+		"scan_time": 1, "completed": 1, "create_time": 1, "version": 1,
+		"findings.id": 1, "findings.title": 1, "findings.severity": 1, "findings.description": 1,
+		"findings.risk_score": 1, "findings.metadata.cve": 1, "findings.discovered": 1,
 	}
-
-	// Calculate page number from offset and limit
-	page := 1
-	pageSize := req.Limit
-	if req.Limit > 0 && req.Offset >= 0 {
-		page = (req.Offset / req.Limit) + 1
-	}
-	if pageSize == 0 {
-		pageSize = defaultVulnPageSize
-	}
-
-	// Fetch results with pagination, sorted by scan_time descending (most recent first)
-	results, err := scanResultModel.FindWithSort(ctx, filter, page, pageSize, "scan_time", -1)
+	results, err := storedAssetPage[model.ScanResult](ctx, scanResultModel.Coll, filter, projection, req.Offset, req.Limit, defaultVulnPageSize)
 	if err != nil {
 		return nil, err
 	}
@@ -236,69 +218,44 @@ func (s *ScanResultService) GetScanResultSummary(ctx context.Context, req *GetSc
 		// Fetch asset to get authority, host, port
 		asset, err := assetModel.FindById(ctx, assetId)
 		if err != nil {
-			// Skip assets that can't be fetched due to infra error
-			continue
+			return nil, err
 		}
 		if asset == nil {
 			// Skip assets that don't exist
 			continue
 		}
 
-		summary := ScanResultSummary{
-			AssetId: assetId,
+		dirFilter, dirs, err := storedAssetSelection(ctx, dirScanModel.Collection(), asset.Authority, asset.Host, asset.Port)
+		if err != nil {
+			return nil, err
+		}
+		vulnFilter, vulns, err := storedAssetSelection(ctx, scanResultModel.Coll, asset.Authority, asset.Host, asset.Port)
+		if err != nil {
+			return nil, err
 		}
 
-		// Count directory scan results
-		dirFilter := bson.M{
-			"host": asset.Host,
-			"port": asset.Port,
-		}
-		if asset.Authority != "" {
-			dirFilter["authority"] = asset.Authority
-		}
-		dirCount, err := dirScanModel.CountByFilter(ctx, dirFilter)
-		if err == nil {
-			summary.DirScanCount = dirCount
+		summary := ScanResultSummary{AssetId: assetId, DirScanCount: dirs, VulnScanCount: vulns}
+		highRiskFilter := cloneBSONFilter(vulnFilter)
+		highRiskFilter["risk_score"] = bson.M{"$gte": 7.0}
+		summary.HighRiskCount, err = scanResultModel.Count(ctx, highRiskFilter)
+		if err != nil {
+			return nil, err
 		}
 
-		// Count vulnerability scan results
-		vulnFilter := bson.M{
-			"host": asset.Host,
-			"port": asset.Port,
+		// Timestamps alone suffice. Never fetch request bodies or evidence for the summary.
+		type timestamp struct {
+			At time.Time `bson:"scan_time"`
 		}
-		if asset.Authority != "" {
-			vulnFilter["authority"] = asset.Authority
-		}
-		vulnCount, err := scanResultModel.Count(ctx, vulnFilter)
-		if err == nil {
-			summary.VulnScanCount = vulnCount
-		}
-
-		// Count high-risk vulnerabilities (risk_score >= 7.0)
-		highRiskFilter := bson.M{
-			"host":       asset.Host,
-			"port":       asset.Port,
-			"risk_score": bson.M{"$gte": 7.0},
-		}
-		if asset.Authority != "" {
-			highRiskFilter["authority"] = asset.Authority
-		}
-		highRiskCount, err := scanResultModel.Count(ctx, highRiskFilter)
-		if err == nil {
-			summary.HighRiskCount = highRiskCount
-		}
-
-		// Get most recent scan time from directory scans
-		dirResults, err := dirScanModel.FindByFilterWithSort(ctx, dirFilter, 1, 1, "scan_time", "desc")
-		if err == nil && len(dirResults) > 0 && !dirResults[0].ScanTime.IsZero() {
-			summary.LastScanTime = dirResults[0].ScanTime
-		}
-
-		// Check vulnerability scan time if it's more recent
-		vulnResults, err := scanResultModel.FindWithSort(ctx, vulnFilter, 1, 1, "scan_time", -1)
-		if err == nil && len(vulnResults) > 0 && !vulnResults[0].ScanTime.IsZero() {
-			if vulnResults[0].ScanTime.After(summary.LastScanTime) {
-				summary.LastScanTime = vulnResults[0].ScanTime
+		for _, source := range []struct {
+			coll   *mongo.Collection
+			filter bson.M
+		}{{dirScanModel.Collection(), dirFilter}, {scanResultModel.Coll, vulnFilter}} {
+			latest, err := storedAssetPage[timestamp](ctx, source.coll, source.filter, bson.M{"_id": 0, "scan_time": 1}, 0, 1, 1)
+			if err != nil {
+				return nil, err
+			}
+			if len(latest) > 0 && latest[0].At.After(summary.LastScanTime) {
+				summary.LastScanTime = latest[0].At
 			}
 		}
 
@@ -474,9 +431,10 @@ func (s *ScanResultService) SaveScanResultsWithHistory(ctx context.Context, req 
 				Changes:    changes,
 			}
 
-			// Insert history record (ignore errors to not block the main flow)
+			// History is best-effort. Driver errors may include the rejected
+			// document, so report the failure without logging its contents.
 			if err := assetHistoryModel.Insert(ctx, historyRecord); err != nil {
-				// Log error but continue
+				logx.Errorf("Asset history write failed (%T)", err)
 			}
 		}
 

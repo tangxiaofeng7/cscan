@@ -1,7 +1,5 @@
 package logic
 
-import "cscan/internal/model"
-
 import (
 	"context"
 	"fmt"
@@ -40,14 +38,13 @@ func NewAssetGroupsLogic(ctx context.Context, svcCtx *svc.ServiceContext) *Asset
 
 // AssetGroups 获取按域名分组的资产统计
 func (l *AssetGroupsLogic) AssetGroups(req *types.AssetGroupsReq) (resp *types.AssetGroupsResp, err error) {
-	req.Page, req.PageSize = model.NormalizePage(req.Page, req.PageSize)
+	req.Page, req.PageSize = normalizeListPage(req.Page, req.PageSize)
 	cacheKey := fmt.Sprintf("asset_groups:%d:%d:%s", req.Page, req.PageSize, req.Query)
 	cached, cerr := l.svcCtx.QueryCache.GetOrSetWithTTL(cacheKey, assetGroupsCacheTTL, func() (interface{}, error) {
 		return l.buildAssetGroups(req)
 	})
 	if cerr != nil {
-		l.Logger.Errorf("AssetGroups 缓存读取失败: %v", cerr)
-		return l.buildAssetGroups(req)
+		return &types.AssetGroupsResp{Code: 500, Msg: "查询资产分组失败"}, nil
 	}
 	if r, ok := cached.(*types.AssetGroupsResp); ok && r != nil {
 		return r, nil
@@ -65,7 +62,7 @@ func (l *AssetGroupsLogic) buildAssetGroups(req *types.AssetGroupsReq) (*types.A
 	assetModel := l.svcCtx.GetAssetModel()
 	rows, err := assetModel.AggregateGroupByDomain(l.ctx)
 	if err != nil {
-		l.Logger.Errorf("查询资产聚合失败: %v", err)
+		return nil, err
 	} else {
 		for _, row := range rows {
 			domain := resolveRootDomain(row.Host, row.Domain)
@@ -97,7 +94,7 @@ func (l *AssetGroupsLogic) buildAssetGroups(req *types.AssetGroupsReq) (*types.A
 	taskModel := l.svcCtx.GetMainTaskModel()
 	tasks, err := taskModel.FindRecent(l.ctx, assetGroupsRecentTaskLimit)
 	if err != nil {
-		l.Logger.Errorf("查询最近任务失败: %v", err)
+		return nil, err
 	} else {
 		domainStatusSet := make(map[string]struct{})
 		for _, task := range tasks {
@@ -159,6 +156,10 @@ func (l *AssetGroupsLogic) buildAssetGroups(req *types.AssetGroupsReq) (*types.A
 		list = append(list, *group)
 	}
 	sort.Slice(list, func(i, j int) bool {
+		if list[i].TotalServices == list[j].TotalServices {
+			// 不同页分别构建，不能依赖 map 的迭代顺序。
+			return list[i].Domain < list[j].Domain
+		}
 		return list[i].TotalServices > list[j].TotalServices
 	})
 
@@ -175,16 +176,7 @@ func (l *AssetGroupsLogic) buildAssetGroups(req *types.AssetGroupsReq) (*types.A
 
 	// 6. 分页
 	total := len(list)
-	start := (req.Page - 1) * req.PageSize
-	end := start + req.PageSize
-	if start >= total {
-		list = []types.AssetGroup{}
-	} else {
-		if end > total {
-			end = total
-		}
-		list = list[start:end]
-	}
+	list = pageSlice(list, req.Page, req.PageSize)
 
 	return &types.AssetGroupsResp{
 		Code:  0,

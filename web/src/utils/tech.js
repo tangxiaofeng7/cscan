@@ -18,5 +18,10 @@ export function getTechName(tech) {
 export function techIconUrl(tech) {
   const name = getTechName(tech)
   if (!name) return ''
-  return `/api/v1/tech/icon?name=${encodeURIComponent(name)}`
+  try {
+    return `/api/v1/tech/icon?name=${encodeURIComponent(name)}`
+  } catch {
+    // 缺失配对的 UTF-16 代理项无法编码，仍允许标签显示文本。
+    return ''
+  }
 }

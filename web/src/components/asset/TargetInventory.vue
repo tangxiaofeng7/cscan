@@ -4,6 +4,7 @@
     <div class="filter-bar">
       <el-input
         v-model="filters.query"
+        :aria-label="$t('asset.targetView.filterValue')"
         :placeholder="$t('asset.targetView.filterValue')"
         clearable
         class="filter-input"
@@ -17,6 +18,7 @@
 
       <el-select
         v-model="filters.ports"
+        :aria-label="$t('asset.targetView.subPorts')"
         multiple
         collapse-tags
         clearable
@@ -30,6 +32,7 @@
 
       <el-select
         v-model="filters.statusCodes"
+        :aria-label="$t('asset.targetView.subStatusCode')"
         multiple
         collapse-tags
         clearable
@@ -43,6 +46,7 @@
 
       <el-select
         v-model="filters.technologies"
+        :aria-label="$t('asset.targetView.subTechnologies')"
         multiple
         collapse-tags
         clearable
@@ -56,6 +60,7 @@
 
       <el-select
         v-model="filters.labels"
+        :aria-label="$t('asset.targetView.labels')"
         multiple
         collapse-tags
         clearable
@@ -68,12 +73,6 @@
       </el-select>
 
       <el-button link @click="handleReset">{{ $t('asset.targetView.filterReset') }}</el-button>
-
-      <el-button link :class="{ 'is-loading': refreshing }" @click="handleManualRefresh">
-        <el-icon v-if="refreshing" class="is-loading"><Loading /></el-icon>
-        <el-icon v-else><Refresh /></el-icon>
-        {{ $t('common.refresh') }}
-      </el-button>
     </div>
 
     <!-- Sub tabs -->
@@ -159,7 +158,7 @@
                     loading="lazy"
                     @error="$event.target.style.display = 'none'"
                   >
-                  <a class="service-host" :href="serviceUrl(row)" target="_blank" rel="noopener" @click.stop>{{ row.host }}</a>
+                  <a class="service-host" :href="serviceUrl(row)" target="_blank" rel="noopener noreferrer" @click.stop>{{ row.host }}</a>
                   <span class="service-separator">:</span>
                   <span class="service-port">{{ row.port }}</span>
                   <span
@@ -239,7 +238,7 @@
 
           <el-table-column :label="$t('asset.targetView.colTimeCol')" width="140">
             <template #default="{ row }">
-              <span class="muted">{{ formatRelativeTime(row.updateTime || row.createTime) }}</span>
+              <span class="muted">{{ formatRelativeTime(row.updateTime || row.createTime, $i18n.locale) }}</span>
             </template>
           </el-table-column>
 
@@ -448,8 +447,9 @@
 
 <script setup>
 import { ref, reactive, computed, onMounted, onUnmounted, watch } from 'vue'
+import { usePageRefresh } from '@/composables/usePageRefresh'
 import { useI18n } from 'vue-i18n'
-import { Search, Picture, Connection, OfficeBuilding, Briefcase, Refresh, Loading } from '@element-plus/icons-vue'
+import { Search, Picture, Connection, OfficeBuilding, Briefcase } from '@element-plus/icons-vue'
 import { getAssetTargetAssets, getAssetTargetGroups, getAssetTargetCerts, getAssetFilterOptions, getAssetMedia, getDomainList } from '@/api/asset'
 import { formatRelativeTime, getStatusCodeClass, getStatusCodeText } from './targetViewUtils'
 import { getScreenshotDataUrl } from '@/utils/screenshot'
@@ -461,7 +461,7 @@ const props = defineProps({
   targetId: { type: String, required: true },
 })
 
-const emit = defineEmits(['view-asset'])
+defineEmits(['view-asset'])
 
 const activeTab = ref('services')
 const filters = reactive({ query: '', ports: [], statusCodes: [], technologies: [], labels: [] })
@@ -489,7 +489,6 @@ const subdomainsTotal = ref(0)
 const subdomainsPage = ref(1)
 const subdomainsPageSize = 10
 
-const refreshing = ref(false)
 let filterDebounce = null
 
 // host → cert 摘要（Services 列证书徽章用）
@@ -673,29 +672,21 @@ function handleTabChange() {
   else fetchGroups()
 }
 
-// 手动刷新：重新拉取过滤选项与当前各视图数据（不重置分页）
-async function handleManualRefresh() {
-  refreshing.value = true
-  try {
-    fetchFilterOptions()
-    await Promise.all([fetchServices(), fetchCerts(), fetchSubdomains()])
-    if (activeTab.value !== 'services' && activeTab.value !== 'tls' && activeTab.value !== 'subdomain') {
-      await fetchGroups()
-    }
-  } finally {
-    refreshing.value = false
-  }
-}
+usePageRefresh(() => {
+  clearTimeout(filterDebounce)
+  servicesMediaCache.clear()
+  const reads = [fetchFilterOptions(), fetchServices(), fetchCerts(), fetchSubdomains()]
+  if (!['services', 'tls', 'subdomain'].includes(activeTab.value)) reads.push(fetchGroups())
+  return Promise.all(reads)
+})
 
-// 供详情页气泡下钻调用：切换到指定子 Tab 并拉取数据；
-// refresh 供详情页头部刷新按钮联动
+// 供详情页气泡下钻调用，切换到指定子 Tab 并拉取数据。
 defineExpose({
   activateTab(name) {
     if (!name) return
     activeTab.value = name
     handleTabChange()
   },
-  refresh: handleManualRefresh,
 })
 
 function handleServicesPage(p) {

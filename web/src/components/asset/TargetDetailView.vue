@@ -6,7 +6,7 @@
         <el-button link class="back-button" @click="handleBack">
           <el-icon><ArrowLeft /></el-icon>
         </el-button>
-        <TargetSwitcher :target-id="targetId" @select="handleSwitchTarget" />
+        <TargetSwitcher :key="targetId" :target-id="targetId" :target-name="meta?.targetValue" @select="handleSwitchTarget" />
         <span
           v-if="meta?.colorTag"
           class="color-dot"
@@ -16,7 +16,7 @@
         <span v-if="meta?.internalNetworkId" class="internal-badge">
           {{ $t('asset.targetView.internalBadge') }}
         </span>
-        <TargetStatusBadge :status="meta?.scanStatus || ''" />
+        <TargetStatusBadge :status="meta?.relatedTaskStatus || ''" />
         <div v-if="meta?.labels && meta.labels.length" class="header-labels">
           <el-tag v-for="label in meta.labels.slice(0, 5)" :key="label" size="small" class="header-label-tag">
             {{ label }}
@@ -28,13 +28,8 @@
       </div>
       <div class="header-right">
         <span v-if="lastScanTime" class="last-scan-time">
-          {{ formatRelativeTime(lastScanTime) }}
+          {{ formatRelativeTime(lastScanTime, $i18n.locale) }}
         </span>
-        <el-tooltip :content="$t('common.refresh')" placement="top">
-          <el-button circle :loading="refreshing" @click="handleRefresh">
-            <el-icon><Refresh /></el-icon>
-          </el-button>
-        </el-tooltip>
         <el-tooltip :content="$t('asset.targetView.settings')" placement="top">
           <el-button circle @click="settingsOpen = true">
             <el-icon><Setting /></el-icon>
@@ -121,12 +116,12 @@
             </el-table-column>
             <el-table-column :label="$t('asset.targetView.colUrl')" min-width="220">
               <template #default="{ row }">
-                <a :href="row.url" target="_blank" rel="noopener" class="vuln-url">{{ row.url }}</a>
+                <a :href="row.url" target="_blank" rel="noopener noreferrer" class="vuln-url">{{ row.url }}</a>
               </template>
             </el-table-column>
             <el-table-column :label="$t('asset.targetView.colTime')" width="140">
               <template #default="{ row }">
-                <span class="muted">{{ formatRelativeTime(row.createTime) }}</span>
+                <span class="muted">{{ formatRelativeTime(row.createTime, $i18n.locale) }}</span>
               </template>
             </el-table-column>
           </el-table>
@@ -156,8 +151,9 @@
 
 <script setup>
 import { ref, reactive, computed, onMounted, watch, nextTick } from 'vue'
+import { usePageRefresh } from '@/composables/usePageRefresh'
 import { useRouter } from 'vue-router'
-import { ArrowLeft, Setting, EditPen, Refresh } from '@element-plus/icons-vue'
+import { ArrowLeft, Setting, EditPen } from '@element-plus/icons-vue'
 import TargetStatusBadge from './TargetStatusBadge.vue'
 import TargetSwitcher from './TargetSwitcher.vue'
 import TargetSettingsDrawer from './TargetSettingsDrawer.vue'
@@ -197,7 +193,6 @@ const exposure = reactive({
   screenshots: 0,
 })
 const settingsOpen = ref(false)
-const refreshing = ref(false)
 
 // 资产详情抽屉（Inventory 服务行点击打开）
 const assetSheetOpen = ref(false)
@@ -296,18 +291,7 @@ function severityTagType(severity) {
   return 'info'
 }
 
-// 手动刷新：详情统计 + 目标清单一起刷新
-async function handleRefresh() {
-  refreshing.value = true
-  try {
-    await Promise.all([
-      fetchMeta(),
-      Promise.resolve(inventoryRef.value?.refresh()),
-    ])
-  } finally {
-    refreshing.value = false
-  }
-}
+usePageRefresh(fetchMeta)
 
 watch(() => props.targetId, () => {
   fetchMeta()

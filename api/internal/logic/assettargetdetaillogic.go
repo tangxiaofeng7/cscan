@@ -23,6 +23,7 @@ type AssetTargetDetailLogic struct {
 	logx.Logger
 	ctx    context.Context
 	svcCtx *svc.ServiceContext
+	failed map[string]bool
 }
 
 func NewAssetTargetDetailLogic(ctx context.Context, svcCtx *svc.ServiceContext) *AssetTargetDetailLogic {
@@ -41,13 +42,13 @@ func (l *AssetTargetDetailLogic) AssetTargetDetail(req *types.AssetTargetDetailR
 	}
 	tType, tValue, err := model.DecodeTargetID(targetId)
 	if err != nil {
-		return nil, err
+		return nil, xerr.NewParamError("分组编号无效")
 	}
 
 	metaModel := l.svcCtx.GetAssetTargetMetaModel()
 	meta, err := metaModel.FindByID(l.ctx, targetId)
 	if err != nil {
-		l.Logger.Errorf("[AssetTargetDetail] FindByID fail: %v", err)
+		return nil, err
 	}
 
 	metaPersisted := meta != nil
@@ -58,17 +59,17 @@ func (l *AssetTargetDetailLogic) AssetTargetDetail(req *types.AssetTargetDetailR
 		}
 	}
 
-	exposure := l.computeExposure(tType, tValue)
-	risk := l.computeRisk(tType, tValue)
-
-	if metaPersisted && model.NeedsRefresh(meta, assetTargetDetailDenormMaxAge) {
-		l.writebackDenormalized(meta, exposure, risk)
+	states, err := metaModel.LatestTargetStates(l.ctx, []string{targetId})
+	if err != nil {
+		return nil, err
 	}
-
+	meta.RelatedTaskStatus = states[targetId]
+	exposure, risk := l.refreshSnapshot(meta, metaPersisted)
 	return &types.AssetTargetDetailResp{
 		Code: 0,
 		Msg:  "success",
 		Data: types.AssetTargetDetailData{
+			Missing:  !metaPersisted,
 			Meta:     metaToItem(*meta),
 			Exposure: exposure,
 			Risk:     risk,
@@ -76,52 +77,11 @@ func (l *AssetTargetDetailLogic) AssetTargetDetail(req *types.AssetTargetDetailR
 	}, nil
 }
 
-// writebackDenormalized 把 detail 已算好的 exposure/risk 快照写回 meta 集合，
-// 同时覆盖入参 meta 的内联字段，让本次响应 Meta 与 Exposure/Risk 数据一致。
-func (l *AssetTargetDetailLogic) writebackDenormalized(meta *model.AssetTargetMeta, exp types.AssetTargetExposureStats, risk types.AssetTargetRiskStats) {
-	expSnap := model.ExposureSnapshot{
-		Subdomains:  exp.Subdomains,
-		Ips:         exp.Ips,
-		Ports:       exp.Ports,
-		Sites:       exp.Sites,
-		Icons:       exp.Icons,
-		Apps:        exp.Apps,
-		Dirs:        exp.Dirs,
-		Js:          exp.Js,
-		Screenshots: exp.Screenshots,
-	}
-	riskSnap := model.RiskSnapshot{
-		SensitiveInfo: risk.SensitiveInfo,
-		SensitiveDir:  risk.SensitiveDir,
-		VulnHigh:      risk.VulnHigh,
-		VulnTotal:     risk.VulnTotal,
-	}
-	totalSvc := l.computeTotalAssetServices(model.AssetTargetType(meta.TargetType), meta.TargetValue)
-	if err := l.svcCtx.GetAssetTargetMetaModel().UpdateDenormalizedWithServices(l.ctx, meta.Id, expSnap, riskSnap, totalSvc); err != nil {
-		l.Logger.Errorf("[AssetTargetDetail] UpdateDenormalizedWithServices id=%s fail: %v", meta.Id, err)
-	}
-	meta.ExposureSubdomains = expSnap.Subdomains
-	meta.ExposureIps = expSnap.Ips
-	meta.ExposurePorts = expSnap.Ports
-	meta.ExposureSites = expSnap.Sites
-	meta.ExposureIcons = expSnap.Icons
-	meta.ExposureApps = expSnap.Apps
-	meta.ExposureDirs = expSnap.Dirs
-	meta.ExposureJs = expSnap.Js
-	meta.ExposureScreenshots = expSnap.Screenshots
-	meta.RiskSensitiveInfo = riskSnap.SensitiveInfo
-	meta.RiskSensitiveDir = riskSnap.SensitiveDir
-	meta.RiskVulnHigh = riskSnap.VulnHigh
-	meta.RiskVulnTotal = riskSnap.VulnTotal
-	meta.TotalAssetServices = totalSvc
-	meta.RiskUpdatedAt = time.Now()
-}
-
 // computeExposure 通过 AggregateGroupByDomain 一次扫描 owning ws 的 asset 集合，
 // 按根域名/IP 归并到该目标，再累加 asset 的字段维度。
 // 各字段统计口径与目标详情 Inventory 各子 Tab 保持一致，保证气泡数与点进去的列表总数对得上：
 //   - 子域名(Subdomains): 归属该目标的非IP主机（按distinct host去重，同一host多端口只计一次）
-//   - IP(Ips): 资产解析到的 distinct IPv4（与 Inventory IP Tab 的 ip.ipv4.ip 分组一致）
+//   - IP(Ips): 与 IP 列表共用去重后的地址集合。
 //   - 端口(Ports): distinct端口数（与端口管理页及 Ports Tab 一致，均限 port>0）
 //   - 站点(Sites): Web服务资产数（is_http/service=http,https/有title/有screenshot，限 port>0，
 //     与 Services Tab 同基准——端口 0 的子域名占位记录不计入）
@@ -132,7 +92,7 @@ func (l *AssetTargetDetailLogic) computeExposure(tType model.AssetTargetType, tV
 	assetModel := l.svcCtx.GetAssetModel()
 	rows, err := assetModel.AggregateGroupByDomain(l.ctx)
 	if err != nil {
-		l.Logger.Errorf("[AssetTargetDetail] AggregateGroupByDomain fail: %v", err)
+		l.markFailure("exposure", err)
 		return stats
 	}
 
@@ -154,49 +114,41 @@ func (l *AssetTargetDetailLogic) computeExposure(tType model.AssetTargetType, tV
 		}
 	}
 
-	// IP(Ips)：资产解析到的 distinct IPv4（与 Inventory IP Tab 的分组键一致；
-	// 旧口径只统计 host 本身是 IP 的资产，域名目标解析出的 IP 永远为 0，与 IP Tab 对不上）
-	ipVals, _ := assetModel.Distinct(l.ctx, "ip.ipv4.ip", bson.M{
-		"host": hostFilter,
-	})
-	stats.Ips = countNonEmpty(ipVals)
+	ipCount, err := assetModel.DistinctIPCount(l.ctx, bson.M{"host": hostFilter})
+	l.markFailure("exposure", err)
+	stats.Ips = int(ipCount)
 
 	// 端口(Ports)：distinct端口数（与端口管理页一致：$group by port）
-	portVals, _ := assetModel.Distinct(l.ctx, "port", bson.M{
+	portVals, err := assetModel.Distinct(l.ctx, "port", bson.M{
 		"port": bson.M{"$gt": 0},
 		"host": hostFilter,
 	})
+	l.markFailure("exposure", err)
 	stats.Ports = countNonEmpty(portVals)
 
 	// 站点(Sites)：Web服务资产数（限 port>0，与 Services Tab 同基准，
 	// 端口 0 的子域名占位记录不会出现在任何服务列表里，不应计入站点数）
-	webFilter := bson.M{
-		"$or": bson.A{
-			bson.M{"is_http": true},
-			bson.M{"service": bson.M{"$in": bson.A{"http", "https"}}},
-			bson.M{"title": bson.M{"$exists": true, "$ne": ""}},
-			bson.M{"screenshot": bson.M{"$exists": true, "$ne": ""}},
-		},
-		"port": bson.M{"$gt": 0},
-		"host":  hostFilter,
-	}
-	siteCount, _ := assetModel.Count(l.ctx, webFilter)
+	webFilter := siteRecordFilter(bson.M{"host": hostFilter})
+	siteCount, err := assetModel.Count(l.ctx, webFilter)
+	l.markFailure("exposure", err)
 	stats.Sites = int(siteCount)
 
 	// Icon/App 用 Distinct 按值去重，与 IconList/AppList 页面聚合逻辑一致
-	iconVals, _ := assetModel.Distinct(l.ctx, "icon_hash", bson.M{
+	iconVals, err := assetModel.Distinct(l.ctx, "icon_hash", bson.M{
 		"host":      hostFilter,
 		"icon_hash": bson.M{"$ne": ""},
 	})
+	l.markFailure("exposure", err)
 	stats.Icons = countNonEmpty(iconVals)
 
-	appVals, _ := assetModel.Distinct(l.ctx, "app", bson.M{
+	appVals, err := assetModel.Distinct(l.ctx, "app", bson.M{
 		"host": hostFilter,
 		"app":  bson.M{"$ne": nil},
 	})
+	l.markFailure("exposure", err)
 	stats.Apps = countNonEmpty(appVals)
 
-	screenshotCount, _ := assetModel.Count(l.ctx, bson.M{
+	screenshotCount, err := assetModel.Count(l.ctx, bson.M{
 		"$and": bson.A{
 			bson.M{"screenshot": bson.M{"$exists": true}},
 			bson.M{"screenshot": bson.M{"$ne": ""}},
@@ -204,23 +156,26 @@ func (l *AssetTargetDetailLogic) computeExposure(tType model.AssetTargetType, tV
 		},
 		"host": hostFilter,
 	})
+	l.markFailure("exposure", err)
 	stats.Screenshots = int(screenshotCount)
 
 	// 目录扫描(Dirs)：dirscan_result 集合按 host 过滤
 	dirModel := l.svcCtx.GetDirScanResultModel()
 	if dirModel != nil {
-		dirCount, _ := dirModel.CountByFilter(l.ctx, bson.M{
+		dirCount, err := dirModel.CountByFilter(l.ctx, bson.M{
 			"host": hostFilter,
 		})
+		l.markFailure("exposure", err)
 		stats.Dirs = int(dirCount)
 	}
 
 	// JS信息(Js)：jsfinder 集合按 host 过滤
 	jsModel := l.svcCtx.GetJSFinderResultModel()
 	if jsModel != nil {
-		jsCount, _ := jsModel.Count(l.ctx, bson.M{
+		jsCount, err := jsModel.Count(l.ctx, bson.M{
 			"host": hostFilter,
 		})
+		l.markFailure("exposure", err)
 		stats.Js = int(jsCount)
 	}
 
@@ -229,8 +184,7 @@ func (l *AssetTargetDetailLogic) computeExposure(tType model.AssetTargetType, tV
 
 // computeRisk 统计 vul 中命中该目标的漏洞计数。
 // 高危=severity in {critical,high} 或 cvss>=7；is_risk=true 计入风险层。
-// SensitiveInfo/SensitiveDir 来自 risk_source="auto:info-leak" 分桶 + DirScanResult 旁路补 SensitiveDir。
-// SensitiveInfoItems/SensitiveDirItems/SensitivePathItems 各返回 top-N 命中条目供前端展开。
+// 敏感信息与目录按已归类的风险记录分桶，分别返回前 N 条。
 func (l *AssetTargetDetailLogic) computeRisk(tType model.AssetTargetType, tValue string) types.AssetTargetRiskStats {
 	var stats types.AssetTargetRiskStats
 	vulModel := l.svcCtx.GetVulModel()
@@ -238,7 +192,7 @@ func (l *AssetTargetDetailLogic) computeRisk(tType model.AssetTargetType, tValue
 	hostFilter := hostFilterForTarget(tType, tValue)
 	total, err := vulModel.Count(l.ctx, bson.M{"host": hostFilter})
 	if err != nil {
-		l.Logger.Errorf("[AssetTargetDetail] vul Count fail: %v", err)
+		l.markFailure("risk", err)
 		return stats
 	}
 	stats.VulnTotal = int(total)
@@ -246,13 +200,10 @@ func (l *AssetTargetDetailLogic) computeRisk(tType model.AssetTargetType, tValue
 	// SensitiveInfo / SensitiveDir：基于 risk_source=auto:info-leak + 关键字分桶
 	stats.SensitiveInfo = l.countRiskByKeyword(vulModel, hostFilter, sensitiveInfoKeywords)
 	stats.SensitiveDir = l.countRiskByKeyword(vulModel, hostFilter, sensitiveDirKeywords)
-	// 旁路补充：dirscan_result 集合中按 host 后缀命中且 path 含敏感特征的条目
-	stats.SensitiveDir += l.countSensitiveDirFromScanResult(hostFilter)
 
 	// top-N 命中条目（默认 10），前端可点击展开
 	stats.SensitiveInfoItems = l.listRiskByKeyword(vulModel, hostFilter, sensitiveInfoKeywords, sensitiveTopN)
 	stats.SensitiveDirItems = l.listRiskByKeyword(vulModel, hostFilter, sensitiveDirKeywords, sensitiveTopN)
-	stats.SensitivePathItems = l.listSensitivePathFromScanResult(hostFilter, sensitiveTopN)
 
 	// 漏洞 Tab 列表数据：该目标下最新 20 条漏洞（任意类型，非仅敏感信息）
 	stats.VulnItems = l.listLatestVulns(vulModel, hostFilter, 20)
@@ -264,6 +215,7 @@ func (l *AssetTargetDetailLogic) computeRisk(tType model.AssetTargetType, tValue
 			bson.M{"cvss_score": bson.M{"$gte": 7.0}},
 		},
 	})
+	l.markFailure("risk", err)
 	if err == nil {
 		stats.VulnHigh = int(highCount)
 	}
@@ -281,7 +233,7 @@ func (l *AssetTargetDetailLogic) computeTotalAssetServices(tType model.AssetTarg
 		"port": bson.M{"$gt": 0},
 	})
 	if err != nil {
-		l.Logger.Errorf("[AssetTargetDetail] computeTotalAssetServices Count fail: %v", err)
+		l.markFailure("services", err)
 		return 0
 	}
 	return int(n)
@@ -300,25 +252,7 @@ func (l *AssetTargetDetailLogic) countRiskByKeyword(vulModel *model.VulModel, ho
 	}
 	n, err := vulModel.Count(l.ctx, filter)
 	if err != nil {
-		l.Logger.Errorf("[AssetTargetDetail] countRiskByKeyword fail: %v", err)
-		return 0
-	}
-	return int(n)
-}
-
-// countSensitiveDirFromScanResult 在全局 dirscan_result 集合按 host 后缀 + AI研判为风险计数。
-func (l *AssetTargetDetailLogic) countSensitiveDirFromScanResult(hostFilter interface{}) int {
-	dirModel := l.svcCtx.GetDirScanResultModel()
-	if dirModel == nil {
-		return 0
-	}
-	filter := bson.M{
-		"host":      hostFilter,
-		"ai_result": "risk",
-	}
-	n, err := dirModel.CountByFilter(l.ctx, filter)
-	if err != nil {
-		l.Logger.Errorf("[AssetTargetDetail] countSensitiveDirFromScanResult fail: %v", err)
+		l.markFailure("risk", err)
 		return 0
 	}
 	return int(n)
@@ -388,37 +322,6 @@ func (l *AssetTargetDetailLogic) listRiskByKeyword(vulModel *model.VulModel, hos
 			Source:     v.Source,
 			Tags:       tags,
 			CreateTime: tsMilli(v.CreateTime),
-		})
-	}
-	return items
-}
-
-// listSensitivePathFromScanResult 在全局 dirscan_result 集合按 host 后缀 + AI研判为风险取 top-N 条目。
-func (l *AssetTargetDetailLogic) listSensitivePathFromScanResult(hostFilter interface{}, limit int) []types.AssetTargetSensitiveDirItem {
-	dirModel := l.svcCtx.GetDirScanResultModel()
-	if dirModel == nil || limit <= 0 {
-		return nil
-	}
-	filter := bson.M{
-		"host":      hostFilter,
-		"ai_result": "risk",
-	}
-	docs, err := dirModel.FindByFilterWithSort(l.ctx, filter, 1, limit, "", "")
-	if err != nil {
-		l.Logger.Errorf("[AssetTargetDetail] listSensitivePathFromScanResult fail: %v", err)
-		return nil
-	}
-	items := make([]types.AssetTargetSensitiveDirItem, 0, len(docs))
-	for _, d := range docs {
-		items = append(items, types.AssetTargetSensitiveDirItem{
-			Id:         d.Id.Hex(),
-			Host:       d.Host,
-			Port:       d.Port,
-			Path:       d.Path,
-			Url:        d.URL,
-			StatusCode: d.StatusCode,
-			Title:      d.Title,
-			CreateTime: tsMilli(d.CreateTime),
 		})
 	}
 	return items

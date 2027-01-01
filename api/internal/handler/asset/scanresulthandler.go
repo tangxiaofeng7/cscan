@@ -16,7 +16,7 @@ func AssetsWithScansHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.AssetsWithScansReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -35,7 +35,7 @@ func AssetDirScansHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.AssetDirScansReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -54,7 +54,7 @@ func AssetVulnScansHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.AssetVulnScansReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -73,7 +73,7 @@ func AssetHistoryV2Handler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.AssetScanHistoryReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -92,7 +92,7 @@ func CompareVersionsHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.CompareVersionsReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 

@@ -2,12 +2,13 @@ package logic
 
 import (
 	"context"
-	"fmt"
 	"time"
 
 	"cscan/api/internal/svc"
 	"cscan/api/internal/types"
 	"cscan/pkg/xerr"
+
+	"go.mongodb.org/mongo-driver/bson/primitive"
 )
 
 type AssetHistoryV2Logic struct {
@@ -28,63 +29,52 @@ func (l *AssetHistoryV2Logic) AssetHistoryV2(req *types.AssetScanHistoryReq) (*t
 	if req.AssetId == "" {
 		return nil, xerr.NewParamError("asset_id is required")
 	}
+	if _, err := primitive.ObjectIDFromHex(req.AssetId); err != nil {
+		return nil, xerr.NewParamError("资产编号无效")
+	}
+	startTime, endTime, message := parseDiffRange(req.StartTime, req.EndTime)
+	if message != "" {
+		return nil, xerr.NewParamError(message)
+	}
 
 	// Fetch asset
 	assetModel := l.svcCtx.GetAssetModel()
 	asset, err := assetModel.FindById(l.ctx, req.AssetId)
 	if err != nil {
-		return nil, xerr.NewServerError(fmt.Sprintf("find asset fail: %v", err))
+		return nil, xerr.NewServerError("查询资产失败")
 	}
 	if asset == nil {
-		return nil, xerr.NewNotFoundError(fmt.Sprintf("asset not found: %s", req.AssetId))
+		return nil, xerr.NewNotFoundError("资产不存在")
 	}
 
-	// Parse time range if provided
-	var startTime, endTime time.Time
-	if req.StartTime != "" {
-		startTime, err = time.Parse(time.RFC3339, req.StartTime)
+	// The per-asset timeline only needs the paged field changes.
+	versions := []types.HistoricalVersion{}
+	if !req.FieldsOnly {
+		historyService := svc.NewHistoryService(l.svcCtx.MongoClient.Database(l.svcCtx.Config.Mongo.DbName))
+		historyResp, err := historyService.GetResultHistory(l.ctx, &svc.GetResultHistoryReq{
+			Authority: asset.Authority, Host: asset.Host, Port: asset.Port, StartTime: startTime, EndTime: endTime,
+		})
 		if err != nil {
-			return nil, fmt.Errorf("invalid start_time format: %w", err)
+			return nil, err
 		}
-	}
-	if req.EndTime != "" {
-		endTime, err = time.Parse(time.RFC3339, req.EndTime)
-		if err != nil {
-			return nil, xerr.NewParamError(fmt.Sprintf("invalid end_time format: %v", err))
-		}
-	}
-
-	// Create history service and fetch historical versions
-	historyService := svc.NewHistoryService(l.svcCtx.MongoClient.Database(l.svcCtx.Config.Mongo.DbName))
-
-	historyReq := &svc.GetResultHistoryReq{
-		Authority: asset.Authority,
-		Host:      asset.Host,
-		Port:      asset.Port,
-		StartTime: startTime,
-		EndTime:   endTime,
-	}
-
-	historyResp, err := historyService.GetResultHistory(l.ctx, historyReq)
-	if err != nil {
-		return nil, err
-	}
-
-	// Convert to response format
-	versions := make([]types.HistoricalVersion, len(historyResp.Versions))
-	for i, version := range historyResp.Versions {
-		versions[i] = types.HistoricalVersion{
-			VersionId:      version.VersionId,
-			ScanTimestamp:  version.ScanTimestamp.Format(time.RFC3339),
-			DirScanCount:   version.DirScanCount,
-			VulnScanCount:  version.VulnScanCount,
-			ChangesSummary: version.ChangesSummary,
+		for _, version := range historyResp.Versions {
+			versions = append(versions, types.HistoricalVersion{
+				VersionId: version.VersionId, ScanTimestamp: version.ScanTimestamp.Format(time.RFC3339),
+				DirScanCount: version.DirScanCount, VulnScanCount: version.VulnScanCount, ChangesSummary: version.ChangesSummary,
+			})
 		}
 	}
 
 	// 同时查询字段级变更历史（原 V1 功能），供时间线组件使用
 	historyModel := l.svcCtx.GetAssetHistoryModel()
-	histories, _ := historyModel.FindByAssetId(l.ctx, req.AssetId, 20)
+	if req.PageSize == 0 {
+		req.PageSize = 20
+	}
+	page, size := normalizeListPage(req.Page, req.PageSize)
+	histories, total, err := historyModel.FieldChangesPage(l.ctx, asset.Id.Hex(), page, size)
+	if err != nil {
+		return nil, xerr.NewServerError("读取资产变更失败")
+	}
 
 	historyList := make([]types.AssetHistoryItem, 0, len(histories))
 	for _, h := range histories {
@@ -112,6 +102,7 @@ func (l *AssetHistoryV2Logic) AssetHistoryV2(req *types.AssetScanHistoryReq) (*t
 	}
 
 	return &types.AssetScanHistoryResp{
+		Page: page, PageSize: size, Total: total,
 		Code:     0,
 		Msg:      "success",
 		Versions: versions,

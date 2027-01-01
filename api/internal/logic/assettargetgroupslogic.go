@@ -57,7 +57,7 @@ func (l *AssetTargetGroupsLogic) AssetTargetGroups(req *types.AssetTargetGroupsR
 
 	rows, total, err := assetModel.AggregateTargetGroups(l.ctx, pipeline)
 	if err != nil {
-		l.Logger.Errorf("[AssetTargetGroups] aggregate groupBy=%s fail: %v", req.GroupBy, err)
+		l.Logger.Errorf("[AssetTargetGroups] aggregate fail: %T", err)
 		return nil, xerr.NewServerError("")
 	}
 

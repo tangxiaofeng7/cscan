@@ -52,33 +52,36 @@ func (l *AssetTargetCertsLogic) AssetTargetCerts(req *types.AssetTargetCertsReq)
 			bson.M{"issuer_dn": bson.M{"$regex": ".*" + regexpEscape(q) + ".*", "$options": "i"}},
 		}
 	}
+	order := bson.D{{Key: "not_after", Value: -1}, {Key: "_id", Value: -1}}
+	if req.Host != "" || req.Port != 0 {
+		host := strings.TrimSpace(req.Host)
+		if host == "" || req.Port < 1 || req.Port > 65535 {
+			return nil, xerr.NewParamError("请提供完整的服务端点")
+		}
+		appendBSONAndCondition(filter, bson.M{"host": host, "port": req.Port})
+		order = inventoryCertificateOrder()
+	}
 	req.Page, req.PageSize = normalizeListPage(req.Page, req.PageSize)
 
 	total, err := certModel.Count(l.ctx, filter)
 	if err != nil {
-		l.Logger.Errorf("[AssetTargetCerts] Count fail: %v", err)
+		l.Logger.Errorf("[AssetTargetCerts] Count fail: %T", err)
 		return nil, xerr.NewServerError("")
 	}
 	opts := options.Find().
-		SetSort(bson.D{{Key: "not_after", Value: -1}, {Key: "_id", Value: -1}}).
+		SetSort(order).
 		SetSkip(int64((req.Page - 1) * req.PageSize)).
 		SetLimit(int64(req.PageSize))
 	docs, err := certModel.Find(l.ctx, filter, opts)
 	if err != nil {
-		l.Logger.Errorf("[AssetTargetCerts] Find fail: %v", err)
+		l.Logger.Errorf("[AssetTargetCerts] Find fail: %T", err)
 		return nil, xerr.NewServerError("")
 	}
 
 	now := time.Now()
 	list := make([]types.AssetTargetCertItem, 0, len(docs))
 	for _, c := range docs {
-		status := "valid"
-		switch {
-		case !c.NotAfter.IsZero() && c.NotAfter.Before(now):
-			status = "expired"
-		case !c.NotAfter.IsZero() && c.NotAfter.Before(now.Add(30*24*time.Hour)):
-			status = "expiring"
-		}
+		status := inventoryTLSStatus(c.NotAfter, now)
 		sans := c.SANs
 		if sans == nil {
 			sans = []string{}

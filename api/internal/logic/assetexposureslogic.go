@@ -6,9 +6,11 @@ import (
 	"cscan/api/internal/svc"
 	"cscan/api/internal/types"
 	"cscan/internal/model"
+	"cscan/pkg/xerr"
 
 	"github.com/zeromicro/go-zero/core/logx"
 	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/bson/primitive"
 )
 
 type AssetExposuresLogic struct {
@@ -25,47 +27,43 @@ func NewAssetExposuresLogic(ctx context.Context, svcCtx *svc.ServiceContext) *As
 	}
 }
 
-func (l *AssetExposuresLogic) AssetExposures(req *types.AssetExposuresReq) (resp *types.AssetExposuresResp, err error) {
-	// 获取资产信息
-	assetModel := l.svcCtx.GetAssetModel()
-	asset, err := assetModel.FindById(l.ctx, req.AssetId)
+func summaryAsset(ctx context.Context, s *svc.ServiceContext, id string) (*model.Asset, *xerr.CodeError) {
+	if oid, err := primitive.ObjectIDFromHex(id); err != nil || oid.IsZero() {
+		return nil, xerr.NewParamError("资产编号无效")
+	}
+	asset, err := s.GetAssetModel().FindById(ctx, id)
 	if err != nil {
-		l.Logger.Errorf("[AssetExposures] FindById 失败: %v", err)
-		return &types.AssetExposuresResp{Code: 500, Msg: "查询失败"}, nil
+		logx.WithContext(ctx).Errorf("asset summary lookup failed: %T", err)
+		return nil, xerr.NewServerError("查询失败")
 	}
 	if asset == nil {
-		l.Logger.Errorf("资产不存在: assetId=%s", req.AssetId)
-		return &types.AssetExposuresResp{Code: 404, Msg: "资产不存在"}, nil
+		return nil, xerr.NewNotFoundError("资产不存在")
+	}
+	return asset, nil
+}
+
+func (l *AssetExposuresLogic) AssetExposures(req *types.AssetExposuresReq) (resp *types.AssetExposuresResp, err error) {
+	asset, problem := summaryAsset(l.ctx, l.svcCtx, req.AssetId)
+	if problem != nil {
+		return &types.AssetExposuresResp{Code: problem.Code, Msg: problem.Msg}, nil
 	}
 
-	// 查询目录扫描结果
-	dirScanModel := model.NewDirScanResultModel(l.svcCtx.MongoDB)
-
-	// 构建查询条件：优先使用资产的 authority，同时支持 host+port 回退匹配
-	dirScanFilter := bson.M{
-		"$or": []bson.M{
-			{"authority": asset.Authority},
-			{"host": asset.Host, "port": asset.Port},
-		},
+	// Only fall back to host and port for legacy rows without an authority.
+	filter := bson.M{
+		"host": asset.Host, "port": asset.Port,
+		"authority": bson.M{"$in": bson.A{asset.Authority, "", nil}},
 	}
-
-	dirScans, err := dirScanModel.FindByFilter(l.ctx, dirScanFilter, 0, 100) // 最多返回100条
+	projection := bson.M{"url": 1, "path": 1, "status_code": 1, "content_length": 1, "content_type": 1, "title": 1, "redirect_url": 1}
+	dirScans, err := l.svcCtx.GetDirScanResultModel().FindByFilterWithSortAndProjection(l.ctx, filter, 1, 100, "", "", projection)
 	if err != nil {
-		l.Logger.Errorf("查询目录扫描结果失败: %v", err)
-		dirScans = []model.DirScanResult{}
+		l.Logger.Errorf("asset directory summary failed: %T", err)
+		return &types.AssetExposuresResp{Code: 500, Msg: "查询失败"}, nil
 	}
 
-	// 查询漏洞扫描结果
-	vulModel := l.svcCtx.GetVulModel()
-	vulFilter := bson.M{
-		"host": asset.Host,
-		"port": asset.Port,
-	}
-
-	vuls, err := vulModel.Find(l.ctx, vulFilter, 1, 100) // 最多返回100条
+	vuls, err := l.svcCtx.GetVulModel().Find(l.ctx, filter, 1, 100)
 	if err != nil {
-		l.Logger.Errorf("查询漏洞扫描结果失败: %v", err)
-		vuls = []model.Vul{}
+		l.Logger.Errorf("asset findings summary failed: %T", err)
+		return &types.AssetExposuresResp{Code: 500, Msg: "查询失败"}, nil
 	}
 
 	// 转换目录扫描结果
@@ -90,15 +88,12 @@ func (l *AssetExposuresLogic) AssetExposures(req *types.AssetExposuresReq) (resp
 			Name:         v.PocFile,
 			Severity:     v.Severity,
 			URL:          v.Url,
-			Description:  v.Extra,
 			CVE:          v.CveId,
 			CVSS:         v.CvssScore,
 			MatchedURL:   v.Url,
 			DiscoveredAt: v.CreateTime.Format("2006-01-02 15:04:05"),
 		})
 	}
-
-	l.Logger.Infof("资产 %s 暴露面数据: 目录扫描=%d, 漏洞扫描=%d", req.AssetId, len(dirScanResults), len(vulnResults))
 
 	return &types.AssetExposuresResp{
 		Code:           0,

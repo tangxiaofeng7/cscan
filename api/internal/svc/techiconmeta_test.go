@@ -99,11 +99,11 @@ func TestResolveIconFileFuzzy(t *testing.T) {
 // TestResolveIconFileFuzzyLongestWindowWins 多个窗口可命中时，最长（最具体）窗口优先
 func TestResolveIconFileFuzzyLongestWindowWins(t *testing.T) {
 	m := &TechIconMeta{iconByName: map[string]string{
-		"tomcat":         "Tomcat.svg",
-		"apache tomcat":  "Apache Tomcat.svg",
-		"microsoft":      "Microsoft.svg",
-		"iis":            "Microsoft.svg",
-		"c":              "C.png",
+		"tomcat":        "Tomcat.svg",
+		"apache tomcat": "Apache Tomcat.svg",
+		"microsoft":     "Microsoft.svg",
+		"iis":           "Microsoft.svg",
+		"c":             "C.png",
 	}}
 	cases := []struct {
 		name string

@@ -1,7 +1,9 @@
 <template>
   <el-select
+    clearable
     :model-value="modelValue"
-    :placeholder="$t('asset.targetView.allTargets')"
+    :aria-label="$t('asset.targetView.allScopes')"
+    :placeholder="$t('asset.targetView.allScopes')"
     class="target-filter-select"
     @update:model-value="handleChange"
   >
@@ -15,10 +17,11 @@
 </template>
 
 <script setup>
+import { useInventoryText } from '@/i18n/review-inventory'
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 
-const props = defineProps({
+defineProps({
   modelValue: { type: String, default: '' },
 })
 
@@ -26,31 +29,21 @@ const emit = defineEmits(['update:modelValue'])
 
 const { t } = useI18n()
 
+const label = useInventoryText()
 const options = computed(() => [
+  { value: '', label: t('asset.targetView.allScopes') },
+  { value: 'unknown', label: label('unknown') },
   { value: 'internal', label: t('asset.targetView.internal') },
   { value: 'external', label: t('asset.targetView.external') },
 ])
 
 function handleChange(val) {
-  emit('update:modelValue', val)
+  emit('update:modelValue', val || '')
 }
 </script>
 
 <style scoped lang="scss">
-// 对齐 open-asm SelectTrigger：border-dashed text-xs 小号下拉
 .target-filter-select {
   width: 120px;
-
-  :deep(.el-select__wrapper) {
-    min-height: 28px;
-    font-size: 12px;
-    border: 1px dashed var(--el-border-color);
-    box-shadow: none !important;
-    background: transparent;
-  }
-
-  :deep(.el-select__wrapper.is-hovering) {
-    border-color: var(--el-color-primary);
-  }
 }
 </style>

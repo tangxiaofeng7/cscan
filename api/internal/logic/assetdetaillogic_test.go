@@ -2,54 +2,32 @@ package logic
 
 import (
 	"context"
-	"os"
-	"strings"
 	"testing"
 	"time"
 
 	"cscan/api/internal/svc"
 	"cscan/api/internal/types"
 	"cscan/internal/model"
+	"cscan/pkg/cache"
+	"cscan/pkg/testdb"
 
 	"go.mongodb.org/mongo-driver/bson/primitive"
-	"go.mongodb.org/mongo-driver/mongo"
-	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
-func newTestSvcCtxDB(t *testing.T) (*svc.ServiceContext, func()) {
+func newTestSvcCtxDB(t *testing.T) *svc.ServiceContext {
 	t.Helper()
-	uri := os.Getenv("CSCAN_TEST_MONGO_URI")
-	if uri == "" {
-		t.Skip("CSCAN_TEST_MONGO_URI not set, skip asset detail DB test")
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	client, err := mongo.Connect(ctx, options.Client().ApplyURI(uri))
-	if err != nil {
-		t.Fatalf("connect MongoDB: %v", err)
-	}
-	if err := client.Ping(ctx, nil); err != nil {
-		_ = client.Disconnect(context.Background())
-		t.Fatalf("ping MongoDB: %v", err)
-	}
-
-	db := client.Database("cscan_test_asset_detail_" + strings.ReplaceAll(t.Name(), "/", "_"))
-	svcCtx := &svc.ServiceContext{MongoDB: db}
-	cleanup := func() {
-		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cleanupCancel()
-		_ = db.Drop(cleanupCtx)
-		_ = client.Disconnect(cleanupCtx)
-	}
-	return svcCtx, cleanup
+	db := testdb.Open(t)
+	s := &svc.ServiceContext{MongoDB: db, MongoClient: db.Client()}
+	s.Config.Mongo.DbName = db.Name()
+	s.QueryCache = cache.NewLocalCache(time.Minute)
+	t.Cleanup(s.QueryCache.Stop)
+	return s
 }
 
 // TestAssetDetail_FullFields 验证新增的按需详情接口返回完整资产（含 body/header/banner 大字段），
 // 与清单列表投影（排除这些字段）形成互补。
 func TestAssetDetail_FullFields(t *testing.T) {
-	svcCtx, cleanup := newTestSvcCtxDB(t)
-	defer cleanup()
+	svcCtx := newTestSvcCtxDB(t)
 	ctx := context.Background()
 
 	assetModel := svcCtx.GetAssetModel()
@@ -63,7 +41,7 @@ func TestAssetDetail_FullFields(t *testing.T) {
 		HttpBody:   "<html>full body</html>",
 		HttpHeader: "HTTP/1.1 200 OK",
 		Banner:     "nginx",
-		Screenshot: "shot.png",
+		Screenshot: "data:image/png;base64,iVBORw0KGgo=",
 		UpdateTime: time.Now(),
 		CreateTime: time.Now(),
 	}
@@ -92,12 +70,14 @@ func TestAssetDetail_FullFields(t *testing.T) {
 	if resp.Data.Banner != "nginx" {
 		t.Errorf("详情应返回 banner，实际 %q", resp.Data.Banner)
 	}
+	if resp.Data.Screenshot != doc.Screenshot {
+		t.Error("详情应保留清单中已有的截图数据")
+	}
 }
 
 // TestAssetDetail_EmptyId 验证缺少资产 ID 时返回参数错误，不触发查询。
 func TestAssetDetail_EmptyId(t *testing.T) {
-	svcCtx, cleanup := newTestSvcCtxDB(t)
-	defer cleanup()
+	svcCtx := newTestSvcCtxDB(t)
 	l := NewAssetDetailLogic(context.Background(), svcCtx)
 	resp, err := l.AssetDetail(&types.AssetDetailReq{Id: ""})
 	if err != nil {

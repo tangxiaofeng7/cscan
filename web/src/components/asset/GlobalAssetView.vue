@@ -4,6 +4,7 @@
       <div class="toolbar-left">
         <el-input
           v-model="filters.query"
+          :aria-label="$t('asset.globalView.searchPlaceholder')"
           :placeholder="$t('asset.globalView.searchPlaceholder')"
           clearable
           class="search-input"
@@ -19,6 +20,7 @@
       <div class="toolbar-right">
         <el-select
           v-model="filters.ports"
+          :aria-label="$t('asset.targetView.subPorts')"
           multiple
           collapse-tags
           clearable
@@ -32,6 +34,7 @@
 
         <el-select
           v-model="filters.statusCodes"
+          :aria-label="$t('asset.targetView.subStatusCode')"
           multiple
           collapse-tags
           clearable
@@ -45,6 +48,7 @@
 
         <el-select
           v-model="filters.technologies"
+          :aria-label="$t('asset.targetView.subTechnologies')"
           multiple
           collapse-tags
           clearable
@@ -58,6 +62,7 @@
 
         <el-select
           v-model="filters.labels"
+          :aria-label="$t('asset.targetView.labels')"
           multiple
           collapse-tags
           clearable
@@ -71,17 +76,15 @@
 
         <el-button link @click="handleReset">{{ $t('asset.targetView.filterReset') }}</el-button>
 
-        <el-button plain :loading="loading" @click="fetchData">
-          <el-icon><Refresh /></el-icon>
-          {{ $t('common.refresh') }}
-        </el-button>
-
-        <el-button type="primary" plain :loading="exporting" :disabled="total === 0" @click="handleExport">
+        <el-button type="primary" plain :loading="exporting" :disabled="!canExport" @click="handleExport">
           <el-icon><Download /></el-icon>
-          {{ exporting ? $t('asset.globalView.exporting', { done: exportProgress }) : $t('common.export') }}
+          <template v-if="exporting && verifying">{{ label('verifying') }} {{ exportProgress }} / {{ total }}</template>
+          <template v-else>{{ exporting ? $t('asset.globalView.exporting', { done: exportProgress }) : $t('common.export') }}</template>
         </el-button>
+        <el-button v-if="exporting" link @click="cancelExport">{{ label('cancelExport') }}</el-button>
       </div>
     </div>
+    <p v-if="currentRows" class="export-scope">{{ label('exportScope') }}</p>
 
     <el-alert
       v-if="requestStatus === 'forbidden'"
@@ -91,18 +94,20 @@
       :closable="false"
     />
     <el-alert
-      v-else-if="requestStatus === 'error'"
-      :title="$t('asset.attackSurface.loadFailed')"
+      v-else-if="['error', 'timeout', 'changed'].includes(requestStatus)"
+      :title="failureMessage"
       type="error"
       show-icon
       :closable="false"
     >
       <template #default>
+        <span v-if="list.length">{{ label('snapshot') }} · {{ snapshotTime }} · {{ label('readonly') }}</span>
         <el-button link type="primary" @click="fetchData">{{ $t('asset.attackSurface.retry') }}</el-button>
       </template>
     </el-alert>
 
-    <el-table
+    <el-table v-if="requestStatus === 'loading' || requestStatus === 'success' || list.length"
+      :inert="requestStatus !== 'success' || undefined"
       :data="list"
       v-loading="loading"
       class="global-table row-clickable"
@@ -111,7 +116,7 @@
       <el-table-column :label="$t('asset.globalView.colSubdomain')" min-width="220">
         <template #default="{ row }">
           <div class="endpoint-cell">
-            <a class="endpoint-host" :href="serviceUrl(row)" target="_blank" rel="noopener" @click.stop>{{ row.host || '-' }}</a>
+            <a class="endpoint-host" :href="serviceUrl(row)" target="_blank" rel="noopener noreferrer" @click.stop>{{ row.host || '-' }}</a>
             <div v-if="row.title" class="endpoint-title">{{ row.title }}</div>
             <div v-if="row.domain && row.domain !== row.host" class="endpoint-meta">{{ row.domain }}</div>
             <div v-if="row.cname" class="endpoint-meta">CNAME: {{ row.cname }}</div>
@@ -161,7 +166,8 @@
 
       <el-table-column :label="$t('asset.globalView.colTls')" min-width="220">
         <template #default="{ row }">
-          <div v-if="row.tls" class="tls-cell">
+          <span v-if="row.tls?.status === 'unavailable'" class="muted">{{ label('certUnknown') }}</span>
+          <div v-else-if="row.tls" class="tls-cell">
             <div class="tls-heading">
               <el-tag :type="tlsTagType(row.tls.status)" size="small">{{ tlsStatusLabel(row.tls.status) }}</el-tag>
               <el-button link type="primary" @click.stop="showCertificates(row)">{{ $t('asset.globalView.viewCertificate') }}</el-button>
@@ -208,43 +214,48 @@
 
       <el-table-column :label="$t('asset.targetView.colUpdateTime')" width="160">
         <template #default="{ row }">
-          <span class="muted">{{ row.lastUpdated || '-' }}</span>
+          <span class="muted">{{ row.updatedAtMs ? formatRelativeTime(row.updatedAtMs, $i18n.locale) : row.lastUpdatedFull || '-' }}</span>
         </template>
       </el-table-column>
 
       <template #empty>
-        <div class="empty-wrap">{{ $t('asset.targetView.noData') }}</div>
+        <el-empty :image-size="76" :description="$t('asset.targetView.noData')" />
       </template>
     </el-table>
 
-    <el-drawer
+    <AppDrawer
+      read-only
       v-model="certDrawerVisible"
       :title="$t('asset.globalView.certificateDrawer', { target: certTarget })"
-      size="58%"
+      size="min(100vw, max(640px, 58vw))"
     >
-      <el-table :data="certList" v-loading="certLoading">
+      <el-alert v-if="certFailed" type="warning" :closable="false" :title="label('certUnknown')" />
+      <el-table v-else :data="certList" v-loading="certLoading">
         <el-table-column :label="$t('asset.globalView.colService')" min-width="180">
           <template #default="{ row }">
             <span class="mono">{{ row.host }}:{{ row.port }}</span>
           </template>
         </el-table-column>
         <el-table-column :label="$t('asset.globalView.certificateSubject')" min-width="220">
-          <template #default="{ row }">{{ row.subject?.commonName || row.subjectDN || '-' }}</template>
+          <template #default="{ row }">{{ row.subjectCn || row.subjectDn || '-' }}</template>
         </el-table-column>
         <el-table-column :label="$t('asset.globalView.certificateIssuer')" min-width="220">
-          <template #default="{ row }">{{ row.issuer?.organization || row.issuerDN || '-' }}</template>
+          <template #default="{ row }">{{ row.issuerOrg || row.issuerDn || '-' }}</template>
         </el-table-column>
-        <el-table-column :label="$t('asset.globalView.certificateExpiry')" min-width="170" prop="notAfter" />
+        <el-table-column :label="$t('asset.globalView.certificateExpiry')" min-width="170">
+          <template #default="{ row }">{{ row.notAfter ? formatCertificateExpiry(row.notAfter) : '-' }}</template>
+        </el-table-column>
         <template #empty>
           <div class="empty-wrap">{{ $t('asset.globalView.certificateEmpty') }}</div>
         </template>
       </el-table>
-    </el-drawer>
+    </AppDrawer>
 
     <AssetDetailSheet
       v-model="assetSheetOpen"
       :asset-id="assetSheetId"
       :target-id="targetId"
+      :expected-tls="list.find(row => row.id === assetSheetId)?.tls"
     />
 
     <div v-if="total > 0" class="pagination-wrap">
@@ -262,19 +273,23 @@
 </template>
 
 <script setup>
-import { ref, reactive, onMounted, onUnmounted, watch } from 'vue'
-import { ElMessage } from 'element-plus'
+import { computed, ref, reactive, shallowRef, onMounted, onBeforeUnmount, watch } from 'vue'
+import { feedback } from '@/utils/feedback'
 import { useI18n } from 'vue-i18n'
-import { Search, Refresh, Download, Picture } from '@element-plus/icons-vue'
-import { getAssetInventory, getAssetFilterOptions } from '@/api/asset'
-import { getCertList } from '@/api/cert'
-import { getStatusCodeClass, getStatusCodeText } from './targetViewUtils'
+import { Search, Download, Picture } from '@element-plus/icons-vue'
+import { getAssetInventory, getAssetFilterOptions, getAssetTargetCerts } from '@/api/asset'
+import { InventoryChangedError, readExportRows, readInventoryPage } from './inventoryPage'
+import { downloadInventoryCsv, inventoryRowCsv } from './inventoryCsv'
+import { useInventoryText } from '@/i18n/review-inventory'
+import { formatRelativeTime, getStatusCodeClass, getStatusCodeText } from './targetViewUtils'
 import { formatScreenshotUrl } from '@/utils/screenshot'
 import ScreenshotHoverPreview from '@/components/common/ScreenshotHoverPreview.vue'
+import AppDrawer from '@/components/common/AppDrawer.vue'
 import AssetDetailSheet from './AssetDetailSheet.vue'
 import TechTag from '@/components/common/TechTag.vue'
 
 const { t } = useI18n()
+const label = useInventoryText()
 
 const props = defineProps({
   scopeQuery: {
@@ -297,14 +312,27 @@ const total = ref(0)
 const page = ref(1)
 const pageSize = ref(10)
 const requestStatus = ref('idle')
+const failureMessage = computed(() => {
+  if (requestStatus.value === 'changed') return label('exportChanged')
+  if (requestStatus.value === 'timeout') return label('timedOut')
+  return t('asset.attackSurface.loadFailed')
+})
+const loaded = shallowRef(null)
+const snapshotTime = ref('')
+const currentRows = computed(() => requestStatus.value === 'success' && list.value.length > 0 &&
+  loaded.value?.key === JSON.stringify(buildParams(page.value, pageSize.value)))
+const canExport = computed(() => currentRows.value && !exporting.value)
 
-const filters = reactive({ query: props.scopeQuery, ports: [], statusCodes: [], technologies: [], labels: [] })
-const filterOptions = ref({ ports: [], statusCodes: [], technologies: [], labels: [] })
+const emptyOptions = () => ({ ports: [], statusCodes: [], technologies: [], labels: [] })
+const filters = reactive({ query: props.scopeQuery, ...emptyOptions() })
+const filterOptions = ref(emptyOptions())
 
 const exporting = ref(false)
+const verifying = ref(false)
 const exportProgress = ref(0)
 const certDrawerVisible = ref(false)
 const certLoading = ref(false)
+const certFailed = ref(false)
 const certTarget = ref('')
 const certList = ref([])
 const assetSheetOpen = ref(false)
@@ -312,8 +340,10 @@ const assetSheetId = ref('')
 
 let queryDebounce = null
 let dataRequestSeq = 0
+let activeExport = null
 let filterOptionsRequestSeq = 0
 let certRequestSeq = 0
+let needOptions = false
 
 function buildParams(requestPage, requestPageSize) {
   return {
@@ -330,37 +360,86 @@ function buildParams(requestPage, requestPageSize) {
 }
 
 function isForbidden(error) {
-  return error?.response?.status === 403 || Number(error?.status || error?.code) === 403
+  return [401, 403].includes(Number(error?.response?.status || error?.status || error?.code)) || error?.message === 'Unauthorized'
 }
 
 async function fetchData() {
+  clearTimeout(queryDebounce)
+  queryDebounce = null
+  cancelExport()
   const seq = ++dataRequestSeq
+  const retryOptions = needOptions
+  const key = JSON.stringify(buildParams(page.value, pageSize.value))
+  const params = JSON.parse(key)
+  const previous = loaded.value
+  if (previous?.key !== key) clearRows()
+  else closeDetails()
   loading.value = true
   requestStatus.value = 'loading'
   try {
-    const res = await getAssetInventory(buildParams(page.value, pageSize.value))
+    const res = await getAssetInventory(params)
     if (seq !== dataRequestSeq) return
-    const payload = res?.data ?? res
-    list.value = payload?.list || []
-    total.value = payload?.total || 0
+    const payload = readInventoryPage(res, params)
+    list.value = payload.list
+    total.value = payload.total
+    snapshotTime.value = new Date().toLocaleString()
+    loaded.value = { params, key, total: payload.total, list: payload.list }
     requestStatus.value = 'success'
+    if (retryOptions && needOptions) fetchFilterOptions()
   } catch (err) {
     if (seq !== dataRequestSeq) return
-    console.error('[GlobalAssetView] fetchData error:', err)
-    requestStatus.value = isForbidden(err) ? 'forbidden' : 'error'
+    const timeout = ['ECONNABORTED', 'ETIMEDOUT'].includes(err?.code)
+    requestStatus.value = isForbidden(err) ? 'forbidden' : timeout ? 'timeout' : 'error'
+    if (requestStatus.value === 'forbidden') clearAccess()
   } finally {
     if (seq === dataRequestSeq) loading.value = false
   }
 }
 
+function closeDetails() {
+  certRequestSeq++
+  certDrawerVisible.value = false
+  certList.value = []
+  certTarget.value = ''
+  assetSheetOpen.value = false
+  assetSheetId.value = ''
+}
+
+function clearRows() {
+  cancelExport()
+  loaded.value = null
+  list.value = []
+  total.value = 0
+  snapshotTime.value = ''
+  closeDetails()
+}
+
+function clearAccess() {
+  dataRequestSeq++
+  filterOptionsRequestSeq++
+  clearRows()
+  filterOptions.value = emptyOptions()
+  needOptions = true
+  Object.assign(filters, emptyOptions())
+  page.value = 1
+  loading.value = false
+  requestStatus.value = 'forbidden'
+}
+
 async function fetchFilterOptions() {
   const seq = ++filterOptionsRequestSeq
+  needOptions = false
+  filterOptions.value = emptyOptions()
   try {
     const res = await getAssetFilterOptions({ targetId: props.targetId || undefined })
     if (seq !== filterOptionsRequestSeq) return
-    filterOptions.value = res?.data || res || {}
-  } catch (err) {
-    if (seq === filterOptionsRequestSeq) console.error('[GlobalAssetView] filterOptions error:', err)
+    const data = res?.data ?? res
+    // 旧接口可能忽略 targetId 并返回全局筛选值。仅接收能核对同一范围的结果。
+    if (res?.code !== 0 || (data.code != null && data.code !== 0) ||
+        (data.targetId ?? '') !== props.targetId) throw new Error('Invalid filter scope')
+    filterOptions.value = data
+  } catch {
+    if (seq === filterOptionsRequestSeq) needOptions = true
   }
 }
 
@@ -395,7 +474,7 @@ function serviceUrl(row) {
 }
 
 function openAssetDetail(row) {
-  if (!row?.id) return
+  if (!currentRows.value || !row?.id || !list.value.includes(row)) return
   assetSheetId.value = row.id
   assetSheetOpen.value = true
 }
@@ -403,11 +482,11 @@ function openAssetDetail(row) {
 function tlsTagType(status) {
   if (status === 'expired') return 'danger'
   if (status === 'expiring') return 'warning'
-  return 'success'
+  return status === 'valid' ? 'success' : 'info'
 }
 
 function tlsStatusLabel(status) {
-  return t(`asset.globalView.tlsStatus.${status || 'valid'}`)
+  return ['expired', 'expiring', 'valid'].includes(status) ? t(`asset.globalView.tlsStatus.${status}`) : label('unknown')
 }
 
 function formatCertificateExpiry(value) {
@@ -416,72 +495,61 @@ function formatCertificateExpiry(value) {
 }
 
 async function showCertificates(row) {
+  if (!currentRows.value || !list.value.includes(row)) return
   const seq = ++certRequestSeq
   certTarget.value = `${row.host}:${row.port}`
   certDrawerVisible.value = true
   certLoading.value = true
+  certFailed.value = false
   certList.value = []
   try {
-    const res = await getCertList({ host: row.host, port: row.port, page: 1, pageSize: 100 })
+    const res = await getAssetTargetCerts({ targetId: props.targetId, host: row.host, port: row.port, page: 1, pageSize: 100 })
     if (seq !== certRequestSeq) return
-    certList.value = res?.list || res?.data?.list || []
-  } catch (err) {
-    if (seq === certRequestSeq) console.error('[GlobalAssetView] certificate query error:', err)
+    const records = res?.data?.list ?? res?.list
+    if (res?.code !== 0 || !Array.isArray(records) || !records.length ||
+        records.some(cert => cert?.host !== row.host || cert.port !== row.port)) throw new Error('Certificate unavailable')
+    certList.value = records
+  } catch {
+    if (seq === certRequestSeq) certFailed.value = true
   } finally {
     if (seq === certRequestSeq) certLoading.value = false
   }
 }
 
-function csvCell(value) {
-  const s = value == null ? '' : String(value)
-  if (/[",\n]/.test(s)) {
-    return `"${s.replace(/"/g, '""')}"`
-  }
-  return s
+function resetExport() {
+  activeExport = null
+  exporting.value = false
+  verifying.value = false
+  exportProgress.value = 0
 }
 
-function rowToCsv(row) {
-  return [
-    csvCell(row.host),
-    csvCell(row.port),
-    csvCell((row.ips && row.ips.length ? row.ips : [row.ip]).filter(Boolean).join(' ')),
-    csvCell(row.service),
-    csvCell(row.status),
-    csvCell(row.title),
-    csvCell((row.technologies || []).join(' ')),
-    csvCell((row.labels || []).join(' ')),
-    csvCell(row.domain),
-    csvCell(row.firstSeen),
-    csvCell(row.lastUpdatedFull),
-  ].join(',')
+// Retire the operation before aborting. Even a transport that responds after
+// cancellation must not update the next export or discard its visible rows.
+function cancelExport() {
+  const controller = activeExport
+  resetExport()
+  controller?.abort()
 }
 
 async function handleExport() {
-  if (total.value === 0) return
+  if (!canExport.value) return
+  const snapshot = loaded.value
+  const seq = dataRequestSeq
+  const controller = new AbortController()
+  activeExport = controller
+  const current = () => activeExport === controller && !controller.signal.aborted &&
+    seq === dataRequestSeq && loaded.value === snapshot && currentRows.value
+  const fetchPage = params => getAssetInventory(params, { signal: controller.signal })
+  const progress = (n, verify = false) => {
+    if (!current()) return
+    verifying.value = verify
+    exportProgress.value = n
+  }
   exporting.value = true
-  exportProgress.value = 0
-  const exportPageSize = 100
-  const rows = []
+  progress(0)
   try {
-    let curPage = 1
-    let fetched = 0
-    let grandTotal = total.value
-    while (true) {
-      const res = await getAssetInventory(buildParams(curPage, exportPageSize))
-      const payload = res?.data ?? res
-      const pageList = payload?.list || []
-      if (curPage === 1) grandTotal = payload?.total || 0
-      rows.push(...pageList)
-      fetched += pageList.length
-      exportProgress.value = fetched
-      if (pageList.length < exportPageSize || fetched >= grandTotal) break
-      curPage += 1
-    }
-
-    if (rows.length === 0) {
-      ElMessage.warning(t('asset.globalView.exportEmpty'))
-      return
-    }
+    const rows = await readExportRows(snapshot, fetchPage, current, progress, inventoryRowCsv)
+    if (!current()) return
 
     const header = [
       t('asset.globalView.csvHost'),
@@ -495,27 +563,31 @@ async function handleExport() {
       t('asset.globalView.csvDomain'),
       t('asset.globalView.csvFirstSeen'),
       t('asset.globalView.csvLastUpdated'),
-    ].join(',')
+    ]
 
-    const csv = [header, ...rows.map(rowToCsv)].join('\n')
-    const blob = new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8;' })
-    const url = URL.createObjectURL(blob)
-    const link = document.createElement('a')
     const ts = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')
-    link.href = url
-    link.download = `assets-${ts}.csv`
-    document.body.appendChild(link)
-    link.click()
-    document.body.removeChild(link)
-    URL.revokeObjectURL(url)
-    ElMessage.success(t('asset.globalView.exportSuccess', { count: rows.length }))
+    downloadInventoryCsv(`assets-${ts}.csv`, header, rows)
+    feedback.success(t('asset.globalView.exportSuccess', { count: rows.length }))
   } catch (err) {
-    console.error('[GlobalAssetView] export error:', err)
-    ElMessage.error(t('asset.globalView.exportFailed'))
+    if (!current()) return
+    if (isForbidden(err)) {
+      clearAccess()
+      return
+    }
+    if (err instanceof InventoryChangedError) {
+      closeDetails()
+      requestStatus.value = 'changed'
+      return
+    }
+    feedback.error(t('asset.globalView.exportFailed'))
   } finally {
-    exporting.value = false
+    if (activeExport === controller) resetExport()
   }
 }
+
+watch(currentRows, available => {
+  if (!available && activeExport) cancelExport()
+}, { flush: 'sync' })
 
 watch(() => props.scopeQuery, value => {
   if (filters.query === value) return
@@ -525,8 +597,9 @@ watch(() => props.scopeQuery, value => {
 
 watch(
   () => [props.targetId, props.metricFilters],
-  () => {
+  ([target], [previous]) => {
     page.value = 1
+    if (target !== previous) Object.assign(filters, emptyOptions())
     fetchFilterOptions()
     fetchData()
   },
@@ -541,16 +614,27 @@ watch(certDrawerVisible, visible => {
 })
 
 watch(() => filters.query, () => {
-  if (queryDebounce) clearTimeout(queryDebounce)
+  // Retire the previous page immediately, including any pending refresh.
+  // Only the network request waits for the end of typing.
+  dataRequestSeq++
+  clearRows()
+  loading.value = true
+  requestStatus.value = 'loading'
+  clearTimeout(queryDebounce)
   queryDebounce = setTimeout(handleFilterChange, 500)
-})
+}, { flush: 'sync' })
 
-onMounted(() => {
-  fetchFilterOptions()
-  fetchData()
-})
+function refresh() {
+  if (queryDebounce) page.value = 1
+  return Promise.all([fetchFilterOptions(), fetchData()])
+}
 
-onUnmounted(() => {
+onMounted(refresh)
+defineExpose({ refresh })
+
+onBeforeUnmount(() => {
+  cancelExport()
+  loaded.value = null
   if (queryDebounce) clearTimeout(queryDebounce)
   dataRequestSeq += 1
   filterOptionsRequestSeq += 1
@@ -562,7 +646,8 @@ onUnmounted(() => {
 .global-asset-view {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: var(--ui-gap);
+  container-type: inline-size;
 }
 
 .toolbar {
@@ -573,29 +658,49 @@ onUnmounted(() => {
   flex-wrap: wrap;
 
   .toolbar-left {
-    display: flex;
-    align-items: center;
-    gap: 12px;
+    flex: 1 1 196px;
+    min-width: 0;
   }
 
   .toolbar-right {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: 8px;
     flex-wrap: wrap;
+    flex: 2 1 632px;
+    min-width: 0;
+
+    .el-button {
+      margin-left: 0;
+    }
   }
 }
 
 .search-input {
-  width: 260px;
+  width: 100%;
+}
+
+.export-scope {
+  margin: 0;
+  color: var(--ui-muted);
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
 }
 
 .filter-select {
-  width: 150px;
+  flex: 1 1 108px;
+  min-width: 0;
 }
 
 .filter-select-lg {
-  width: 200px;
+  flex-grow: 1.4;
+}
+
+@container (max-width: 735px) {
+  .filter-select {
+    flex-basis: calc(50% - 4px);
+  }
 }
 
 .global-table {

@@ -1,16 +1,14 @@
 package logic
 
-import "regexp"
-
-import "cscan/internal/model"
-
 import (
 	"context"
+	"regexp"
 	"sort"
 
 	"cscan/api/internal/logic/common"
 	"cscan/api/internal/svc"
 	"cscan/api/internal/types"
+	"cscan/pkg/xerr"
 
 	"github.com/zeromicro/go-zero/core/logx"
 	"go.mongodb.org/mongo-driver/bson"
@@ -31,14 +29,6 @@ func NewPortListLogic(ctx context.Context, svcCtx *svc.ServiceContext) *PortList
 }
 
 func (l *PortListLogic) PortList(req *types.PortListReq) (*types.PortListResp, error) {
-	if req.Page <= 0 {
-		req.Page = 1
-	}
-	req.Page, req.PageSize = model.NormalizePage(req.Page, req.PageSize)
-	if req.PageSize <= 0 {
-		req.PageSize = 10
-	}
-
 	// Prepare match object
 	matchObj := bson.M{"port": bson.M{"$gt": 0}}
 
@@ -57,12 +47,10 @@ func (l *PortListLogic) PortList(req *types.PortListReq) (*types.PortListResp, e
 		matchObj["org_id"] = req.OrgId
 	}
 
-	orgMap := common.LoadOrgMap(l.ctx, l.svcCtx)
-
 	assetModel := l.svcCtx.GetAssetModel()
 	results, _, err := assetModel.AggregatePortList(l.ctx, matchObj, 0, 100000)
 	if err != nil {
-		l.Logger.Errorf("查询端口聚合失败: %v", err)
+		return &types.PortListResp{Code: 500, Msg: "查询端口失败"}, nil
 	}
 
 	type wsPortItem struct {
@@ -136,23 +124,17 @@ func (l *PortListLogic) PortList(req *types.PortListReq) (*types.PortListResp, e
 	})
 
 	total := int64(len(allPorts))
-	skip := (req.Page - 1) * req.PageSize
-	limit := req.PageSize
-	if skip > len(allPorts) {
-		skip = len(allPorts)
-	}
-	end := skip + limit
-	if end > len(allPorts) {
-		end = len(allPorts)
-	}
-
-	pageItems := allPorts[skip:end]
+	pageItems := pageSlice(allPorts, req.Page, req.PageSize)
 	list := make([]types.PortListItem, 0, len(pageItems))
-	for _, r := range pageItems {
-		orgName := ""
-		if req.OrgId != "" {
-			orgName = orgMap[req.OrgId]
+	orgName := ""
+	if len(pageItems) > 0 && req.OrgId != "" {
+		names, err := common.LoadOrgMap(l.ctx, l.svcCtx, req.OrgId)
+		if err != nil {
+			return &types.PortListResp{Code: xerr.ServerError, Msg: "组织信息查询失败", List: list}, nil
 		}
+		orgName = names[req.OrgId]
+	}
+	for _, r := range pageItems {
 		list = append(list, types.PortListItem{
 			Port:       r.Port,
 			AssetCount: r.AssetCount,

@@ -1,13 +1,17 @@
 <template>
-  <el-drawer
+  <AppDrawer
+    read-only
     v-model="visible"
     :title="asset?.host ? `${asset.host}:${asset.port}` : ''"
-    size="640px"
+    size="min(640px, 100vw)"
     class="asset-detail-sheet"
   >
     <el-tabs v-model="activeTab" class="detail-tabs" @tab-change="handleTabChange">
       <el-tab-pane :label="$t('asset.assetDetail.details')" name="detail" lazy>
         <div v-loading="loading" class="detail-body">
+          <el-alert v-if="failed" type="error" :title="t('common.loadFailed')" :closable="false">
+            <el-button link @click="loadAssetDetail">{{ t('asset.attackSurface.retry') }}</el-button>
+          </el-alert>
           <template v-if="asset">
             <div class="section">
               <div class="section-header general">
@@ -21,6 +25,12 @@
                 <span v-else class="muted">-</span>
               </div>
               <div class="kv"><label>{{ $t('asset.targetView.pageTitleCol') }}</label><span>{{ asset.title || '-' }}</span></div>
+              <div v-if="assetLabels.length" class="kv asset-labels">
+                <label>{{ t('asset.targetView.labels') }}</label>
+                <div class="ip-badges">
+                  <span v-for="item in assetLabels" :key="item" class="ip-badge">{{ item }}</span>
+                </div>
+              </div>
               <div class="kv">
                 <label>IP</label>
                 <div v-if="asset.ips && asset.ips.length" class="ip-badges">
@@ -28,20 +38,23 @@
                 </div>
                 <span v-else class="muted">{{ $t('asset.targetView.noIps') }}</span>
               </div>
-              <div v-if="asset.screenshot" class="screenshot-wrap">
+              <div v-if="screenshotUrl" class="screenshot-wrap">
                 <ScreenshotHoverPreview
-                  :src="getScreenshotDataUrl(asset.screenshot)"
+                  :src="screenshotUrl"
                   :alt="asset.title || asset.host"
                 >
                   <el-image
-                    :src="getScreenshotDataUrl(asset.screenshot)"
-                    :preview-src-list="[getScreenshotDataUrl(asset.screenshot)]"
+                    :src="screenshotUrl"
+                    :alt="asset.title || asset.host"
+                    :preview-src-list="[screenshotUrl]"
                     fit="contain"
-                    lazy
                     preview-teleported
-                  />
+                  >
+                    <template #error>{{ $t('asset.screenshotsTab.loadFailed') }}</template>
+                  </el-image>
                 </ScreenshotHoverPreview>
               </div>
+              <span v-else class="muted">{{ $t('asset.noScreenshot') }}</span>
             </div>
 
             <div class="section">
@@ -54,6 +67,7 @@
               <div class="kv"><label>{{ $t('asset.targetView.server') }}</label><span>{{ asset.cname || asset.service || '-' }}</span></div>
             </div>
 
+            <el-alert v-if="certFailed" type="warning" :title="label('certUnknown')" :closable="false" />
             <div v-if="cert" class="section">
               <div class="section-header cert">
                 <el-icon><Lock /></el-icon>
@@ -121,29 +135,33 @@
         </div>
       </el-tab-pane>
     </el-tabs>
-  </el-drawer>
+  </AppDrawer>
 </template>
 
 <script setup>
-import { ref, computed, watch } from 'vue'
+import AppDrawer from '@/components/common/AppDrawer.vue'
+import { ref, computed, watch, onBeforeUnmount } from 'vue'
+import { useInventoryText } from '@/i18n/review-inventory'
 import { useI18n } from 'vue-i18n'
 import { MapLocation, Connection, Lock, Files, Document } from '@element-plus/icons-vue'
 import AssetTimeline from './AssetTimeline.vue'
 import TechTag from '@/components/common/TechTag.vue'
 import ScreenshotHoverPreview from '@/components/common/ScreenshotHoverPreview.vue'
 import { getAssetDetail, getAssetTargetCerts } from '@/api/asset'
-import { getScreenshotDataUrl } from '@/utils/screenshot'
+import { formatScreenshotUrl } from '@/utils/screenshot'
 import { getStatusCodeText } from './targetViewUtils'
 
 const props = defineProps({
   modelValue: { type: Boolean, default: false },
   assetId: { type: String, default: '' },
   targetId: { type: String, default: '' },
+  expectedTls: { type: Object, default: null },
 })
 
 const emit = defineEmits(['update:modelValue'])
 
 const { t } = useI18n()
+const label = useInventoryText()
 const visible = computed({
   get: () => props.modelValue,
   set: v => emit('update:modelValue', v),
@@ -151,8 +169,15 @@ const visible = computed({
 
 const activeTab = ref('detail')
 const asset = ref(null)
+const screenshotUrl = computed(() => formatScreenshotUrl(asset.value?.screenshot))
+const assetLabels = computed(() => Array.isArray(asset.value?.labels)
+  ? [...new Set(asset.value.labels.filter(item => typeof item === 'string' && item.trim()))]
+  : [])
 const loading = ref(false)
-const certs = ref([])
+const failed = ref(false)
+const cert = ref(null)
+const certFailed = ref(false)
+let sequence = 0
 
 const statusClass = computed(() => {
   const code = parseInt(asset.value?.status)
@@ -161,18 +186,13 @@ const statusClass = computed(() => {
   return 'expired'
 })
 
-const cert = computed(() => {
-  if (!certs.value.length || !asset.value) return null
-  return certs.value.find(c => c.host === asset.value.host) || null
-})
-
 function certStatusLabel(status) {
   const map = {
     valid: 'asset.targetView.sslValid',
     expiring: 'asset.targetView.sslExpiring',
     expired: 'asset.targetView.sslExpired',
   }
-  return t(map[status] || map.valid)
+  return map[status] ? t(map[status]) : label('unknown')
 }
 
 function formatDate(ms) {
@@ -181,35 +201,57 @@ function formatDate(ms) {
 }
 
 async function loadAssetDetail() {
-  if (!props.assetId || loading.value) return
-  loading.value = true
+  const seq = ++sequence
+  const { assetId: id, targetId } = props
+  const current = () => seq === sequence && visible.value && props.assetId === id && props.targetId === targetId
+  loading.value = false
+  failed.value = false
   asset.value = null
-  certs.value = []
+  cert.value = null
+  certFailed.value = false
+  if (!id || !visible.value) return
+  loading.value = true
   try {
-    const [detailRes, certRes] = await Promise.all([
-      getAssetDetail({ id: props.assetId }),
-      props.targetId
-        ? getAssetTargetCerts({ targetId: props.targetId }).catch(() => null)
-        : Promise.resolve(null),
-    ])
-    asset.value = detailRes?.data || null
-    certs.value = certRes?.data?.list || certRes?.list || []
-  } catch (err) {
-    console.error('[AssetDetailSheet] load error:', err)
+    const response = await getAssetDetail({ id })
+    if (!current()) return
+    if (response?.code !== 0 || response.data?.id !== id) throw new Error('Invalid asset detail')
+    asset.value = response.data
+  } catch {
+    if (current()) failed.value = true
+    return
   } finally {
-    loading.value = false
+    if (current()) loading.value = false
+  }
+  const { host, port } = asset.value
+  if (props.expectedTls?.status === 'unavailable') {
+    certFailed.value = true
+    return
+  }
+  if (!host || !(port > 0)) return
+  try {
+    const response = await getAssetTargetCerts({ targetId, host, port, page: 1, pageSize: 1 })
+    if (!current()) return
+    const list = response?.data?.list ?? response?.list
+    if (response?.code !== 0 || !Array.isArray(list)) throw new Error('Invalid certificate response')
+    const row = list.find(item => item?.host === host && item.port === port)
+    if (props.expectedTls && (!row || ['issuerOrg', 'status', 'notAfter', 'subjectCn'].some(key =>
+      props.expectedTls[key] != null && row[key] != null && props.expectedTls[key] !== row[key]))) certFailed.value = true
+    else if (row) cert.value = { ...row, sans: row.sans || [] }
+    else if (list.length || response.total > 0) certFailed.value = true
+  } catch {
+    if (current()) certFailed.value = true
   }
 }
 
 function handleTabChange(tab) {
-  if (tab === 'detail' && visible.value && !asset.value) loadAssetDetail()
+  if (tab === 'detail' && visible.value && !asset.value && !loading.value) loadAssetDetail()
 }
 
-watch(() => props.modelValue, open => {
-  if (!open || !props.assetId) return
+watch([visible, () => props.assetId, () => props.targetId, () => props.expectedTls], () => {
   activeTab.value = 'detail'
   loadAssetDetail()
-})
+}, { immediate: true, deep: true })
+onBeforeUnmount(() => { sequence++ })
 </script>
 
 <style scoped lang="scss">
@@ -222,8 +264,9 @@ watch(() => props.modelValue, open => {
 .detail-body {
   display: flex;
   flex-direction: column;
-  gap: 20px;
+  gap: var(--ui-gap);
   min-height: 120px;
+  overflow-wrap: anywhere;
 }
 
 .timeline-body {
@@ -231,19 +274,24 @@ watch(() => props.modelValue, open => {
 }
 
 .section {
+  & + .section {
+    border-top: 1px solid var(--ui-border);
+    padding-top: var(--ui-gap);
+  }
+
   .section-header {
     display: flex;
     align-items: center;
     gap: 6px;
-    font-size: 13px;
+    font-size: 14px;
     font-weight: 600;
     margin-bottom: 10px;
 
-    &.general { color: #3b82f6; }
-    &.network { color: #6366f1; }
-    &.cert { color: #22c55e; }
-    &.tech { color: #a855f7; }
-    &.http { color: #64748b; }
+    color: var(--ui-text);
+
+    .el-icon {
+      color: var(--ui-primary);
+    }
   }
 }
 
@@ -252,12 +300,17 @@ watch(() => props.modelValue, open => {
   gap: 12px;
   padding: 4px 0;
   font-size: 13px;
+  line-height: 1.55;
   align-items: flex-start;
 
   label {
-    width: 90px;
+    width: min(90px, 30%);
     flex-shrink: 0;
     color: var(--el-text-color-secondary);
+  }
+
+  > :not(label) {
+    min-width: 0;
   }
 
   span,
@@ -282,6 +335,7 @@ watch(() => props.modelValue, open => {
 
   .ip-badge {
     display: inline-flex;
+    max-width: 100%;
     padding: 1px 6px;
     border-radius: 3px;
     font-size: 11px;

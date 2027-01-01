@@ -28,10 +28,10 @@ func NewAssetService(db *mongo.Database) *AssetService {
 
 // GetAssetListReq represents a request to get asset list
 type GetAssetListReq struct {
-	Filter      bson.M
-	Page        int
-	PageSize    int
-	SortField   string
+	Filter    bson.M
+	Page      int
+	PageSize  int
+	SortField string
 }
 
 // GetAssetListResp represents the response with assets and scan summaries
@@ -103,11 +103,7 @@ func (s *AssetService) GetAssetList(ctx context.Context, req *GetAssetListReq) (
 	}
 	summaryResp, err := s.scanResultService.GetScanResultSummary(ctx, summaryReq)
 	if err != nil {
-		// If summary fetch fails, log error but continue with empty summaries
-		// This ensures the asset list is still returned even if scan results are unavailable
-		summaryResp = &GetScanResultSummaryResp{
-			Summaries: make(map[string]ScanResultSummary),
-		}
+		return nil, err
 	}
 
 	// Combine assets with their scan summaries
@@ -115,21 +111,16 @@ func (s *AssetService) GetAssetList(ctx context.Context, req *GetAssetListReq) (
 	for i, asset := range assets {
 		assetId := asset.Id.Hex()
 		summary, exists := summaryResp.Summaries[assetId]
-
+		if !exists {
+			// Removed between the list and summary reads. Do not invent zero counts.
+			return nil, mongo.ErrNoDocuments
+		}
 		assetsWithSummaries[i] = AssetWithScanSummary{
 			Asset:             asset,
-			DirScanCount:      0,
-			VulnScanCount:     0,
-			HighRiskVulnCount: 0,
-			LastScanTime:      time.Time{},
-		}
-
-		// If summary exists, populate the scan counts
-		if exists {
-			assetsWithSummaries[i].DirScanCount = summary.DirScanCount
-			assetsWithSummaries[i].VulnScanCount = summary.VulnScanCount
-			assetsWithSummaries[i].HighRiskVulnCount = summary.HighRiskCount
-			assetsWithSummaries[i].LastScanTime = summary.LastScanTime
+			DirScanCount:      summary.DirScanCount,
+			VulnScanCount:     summary.VulnScanCount,
+			HighRiskVulnCount: summary.HighRiskCount,
+			LastScanTime:      summary.LastScanTime,
 		}
 	}
 

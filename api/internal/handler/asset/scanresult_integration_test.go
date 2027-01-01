@@ -1,20 +1,16 @@
 package asset
 
 import (
-	"context"
-	"os"
-	"strings"
 	"testing"
 	"time"
 
 	"cscan/api/internal/svc"
 	"cscan/internal/model"
+	"cscan/pkg/testdb"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/bson/primitive"
-	"go.mongodb.org/mongo-driver/mongo"
-	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
 // TestIntegration_CompleteFlow tests the complete flow:
@@ -26,7 +22,7 @@ func TestIntegration_CompleteFlow(t *testing.T) {
 		t.Skip("Skipping integration test in short mode")
 	}
 
-	ctx, db := setupScanResultIntegrationTest(t)
+	ctx, db := t.Context(), testdb.Open(t)
 
 	// Step 1: Create test asset
 	assetModel := model.NewAssetModel(db)
@@ -171,7 +167,7 @@ func TestIntegration_RescanFlow(t *testing.T) {
 		t.Skip("Skipping integration test in short mode")
 	}
 
-	ctx, db := setupScanResultIntegrationTest(t)
+	ctx, db := t.Context(), testdb.Open(t)
 
 	// Step 1: Create test asset
 	assetModel := model.NewAssetModel(db)
@@ -282,7 +278,7 @@ func TestIntegration_CrossViewConsistency(t *testing.T) {
 		t.Skip("Skipping integration test in short mode")
 	}
 
-	ctx, db := setupScanResultIntegrationTest(t)
+	ctx, db := t.Context(), testdb.Open(t)
 
 	// Create test asset with scan results
 	assetModel := model.NewAssetModel(db)
@@ -358,7 +354,7 @@ func TestIntegration_BackwardCompatibility(t *testing.T) {
 		t.Skip("Skipping integration test in short mode")
 	}
 
-	ctx, db := setupScanResultIntegrationTest(t)
+	ctx, db := t.Context(), testdb.Open(t)
 
 	// Create test asset
 	assetModel := model.NewAssetModel(db)
@@ -410,67 +406,4 @@ func TestIntegration_BackwardCompatibility(t *testing.T) {
 	result := dirScanResp.Results[0]
 	assert.Equal(t, int64(1), result.Version, "Legacy data should be assigned version 1")
 	assert.Equal(t, "", result.Title, "Missing optional field should default to empty string")
-}
-
-// setupScanResultIntegrationTest requires an explicit MongoDB URI and gives each
-// test an isolated database. It prevents default test runs from mutating local data.
-func setupScanResultIntegrationTest(t *testing.T) (context.Context, *mongo.Database) {
-	t.Helper()
-	if testing.Short() {
-		t.Skip("skipping integration test in short mode")
-	}
-
-	uri := os.Getenv("CSCAN_TEST_MONGO_URI")
-	if uri == "" {
-		t.Skip("CSCAN_TEST_MONGO_URI not set, skip scan result integration test")
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	client, err := mongo.Connect(ctx, options.Client().ApplyURI(uri))
-	require.NoError(t, err)
-	require.NoError(t, client.Ping(ctx, nil))
-
-	db := client.Database("cscan_test_scan_result_" + strings.ReplaceAll(t.Name(), "/", "_"))
-	t.Cleanup(func() {
-		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cleanupCancel()
-		cleanupTestData(t, db, "")
-		_ = db.Drop(cleanupCtx)
-		_ = client.Disconnect(cleanupCtx)
-		cancel()
-	})
-	return ctx, db
-}
-
-// cleanupTestData removes all test data from the database
-func cleanupTestData(t *testing.T, db *mongo.Database, workspaceId string) {
-	ctx := context.Background()
-
-	// Clean up assets
-	assetModel := model.NewAssetModel(db)
-	_, err := assetModel.DeleteByFilter(ctx, primitive.M{})
-	if err != nil {
-		t.Logf("Warning: Failed to clean up assets: %v", err)
-	}
-
-	// Clean up directory scan results
-	dirScanModel := model.NewDirScanResultModel(db)
-	_, err = dirScanModel.DeleteByFilter(ctx, primitive.M{})
-	if err != nil {
-		t.Logf("Warning: Failed to clean up directory scan results: %v", err)
-	}
-
-	// Clean up vulnerability scan results
-	scanResultModel := model.NewScanResultModel(db)
-	_, err = scanResultModel.DeleteMany(ctx, primitive.M{})
-	if err != nil {
-		t.Logf("Warning: Failed to clean up vulnerability scan results: %v", err)
-	}
-
-	// Clean up history
-	historyModel := model.NewScanResultHistoryModel(db)
-	_, err = historyModel.Clear(ctx)
-	if err != nil {
-		t.Logf("Warning: Failed to clean up history: %v", err)
-	}
 }

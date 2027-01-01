@@ -2,6 +2,7 @@ package svc
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -11,6 +12,8 @@ import (
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
 )
+
+var ErrHistoryVersionNotFound = errors.New("historical version not found")
 
 // HistoryService manages historical scan result versions
 type HistoryService struct {
@@ -37,11 +40,11 @@ type ArchiveResultsReq struct {
 
 // GetResultHistoryReq represents a request to retrieve historical versions
 type GetResultHistoryReq struct {
-	Authority   string
-	Host        string
-	Port        int
-	StartTime   time.Time
-	EndTime     time.Time
+	Authority string
+	Host      string
+	Port      int
+	StartTime time.Time
+	EndTime   time.Time
 }
 
 // GetResultHistoryResp represents the response with historical versions
@@ -60,8 +63,8 @@ type HistoricalVersion struct {
 
 // CompareVersionsReq represents a request to compare two versions
 type CompareVersionsReq struct {
-	VersionId1  string
-	VersionId2  string
+	VersionId1 string
+	VersionId2 string
 }
 
 // CompareVersionsResp represents the response with version comparison
@@ -211,7 +214,7 @@ func (s *HistoryService) CompareVersions(ctx context.Context, req *CompareVersio
 		return nil, fmt.Errorf("failed to fetch version 1: %w", err)
 	}
 	if version1 == nil {
-		return nil, fmt.Errorf("version 1 not found: %s", req.VersionId1)
+		return nil, fmt.Errorf("version 1 not found: %w", ErrHistoryVersionNotFound)
 	}
 
 	version2, err := historyModel.FindByVersionId(ctx, req.VersionId2)
@@ -219,7 +222,7 @@ func (s *HistoryService) CompareVersions(ctx context.Context, req *CompareVersio
 		return nil, fmt.Errorf("failed to fetch version 2: %w", err)
 	}
 	if version2 == nil {
-		return nil, fmt.Errorf("version 2 not found: %s", req.VersionId2)
+		return nil, fmt.Errorf("version 2 not found: %w", ErrHistoryVersionNotFound)
 	}
 
 	// Calculate differences

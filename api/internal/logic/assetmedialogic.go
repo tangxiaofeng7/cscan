@@ -45,7 +45,7 @@ func (l *AssetMediaLogic) AssetMedia(req *types.AssetMediaReq) (*types.AssetMedi
 
 	assets, err := assetModel.FindMediaByIds(l.ctx, req.Ids)
 	if err != nil {
-		l.Logger.Errorf("[AssetMedia] Find fail: %v", err)
+		l.Logger.Errorf("[AssetMedia] Find fail: %T", err)
 		return nil, xerr.NewServerError("")
 	}
 

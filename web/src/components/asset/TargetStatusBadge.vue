@@ -9,6 +9,7 @@
 
 <script setup>
 import { computed, markRaw } from 'vue'
+import { useInventoryText } from '@/i18n/review-inventory'
 import { useI18n } from 'vue-i18n'
 import { Clock, Loading, CircleCheckFilled, CircleCloseFilled, RemoveFilled, Minus } from '@element-plus/icons-vue'
 
@@ -18,8 +19,10 @@ const props = defineProps({
 
 const { t } = useI18n()
 
-// 对齐 open-asm JobStatusBadge：outline 胶囊 + 图标，色板 yellow/purple/green/red/gray
+// 状态图标与文本同时呈现，颜色只作辅助区分。
 const statusConfigs = {
+  partial: { icon: markRaw(RemoveFilled), labelKey: 'task.partial' },
+  unknown: { icon: markRaw(Minus) },
   unscanned:  { icon: markRaw(Minus),             color: '#9ca3af', labelKey: 'asset.targetView.statusUnscanned' },
   pending:    { icon: markRaw(Clock),             color: '#eab308', labelKey: 'asset.targetView.statusPending' },
   in_progress:{ icon: markRaw(Loading),           color: '#a855f7', labelKey: 'asset.targetView.statusInProgress' },
@@ -29,29 +32,28 @@ const statusConfigs = {
   skipped:    { icon: markRaw(RemoveFilled),      color: '#9ca3af', labelKey: 'asset.targetView.statusCancelled' },
 }
 
-// 空/未知状态归为「未扫描」（如空间引擎导入资产），不再兜底成「等待中」
-const config = computed(() => statusConfigs[props.status] || statusConfigs.unscanned)
-const statusClass = computed(() => `status-${props.status || 'unscanned'}`)
-const label = computed(() => t(config.value.labelKey))
+const inventory = useInventoryText()
+const config = computed(() => statusConfigs[props.status] || statusConfigs.unknown)
+const statusClass = computed(() => `status-${props.status || 'unknown'}`)
+const label = computed(() => config.value.labelKey
+  ? inventory('task') + ' ' + t(config.value.labelKey) + ' · ' + inventory('uncertain')
+  : inventory('unknownState'))
 </script>
 
 <style scoped lang="scss">
 .job-status-badge {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  height: 28px;
-  padding: 0 12px;
-  border-radius: 9999px;
-  border: 1px solid var(--el-border-color);
-  background: transparent;
-  font-size: 13px;
-  line-height: 1;
-  white-space: nowrap;
+  gap: 6px;
+  color: var(--ui-text);
+  font-size: 14px;
+  line-height: 1.5;
+  white-space: normal;
   user-select: none;
 
   .status-icon {
-    font-size: 15px;
+    font-size: 16px;
+    color: var(--status-color, var(--ui-muted));
   }
 
   .spinning {
@@ -59,13 +61,10 @@ const label = computed(() => t(config.value.labelKey))
   }
 }
 
-.status-unscanned   { color: #9ca3af; border-color: rgba(156, 163, 175, 0.4); }
-.status-pending     { color: #eab308; border-color: rgba(234, 179, 8, 0.4); }
-.status-in_progress { color: #a855f7; border-color: rgba(168, 85, 247, 0.4); }
-.status-completed   { color: #22c55e; border-color: rgba(34, 197, 94, 0.4); }
-.status-failed      { color: #ef4444; border-color: rgba(239, 68, 68, 0.4); }
-.status-cancelled,
-.status-skipped     { color: #6b7280; border-color: rgba(107, 114, 128, 0.4); }
+.status-partial, .status-pending     { --status-color: var(--el-color-warning); }
+.status-in_progress { --status-color: var(--ui-primary); }
+.status-completed   { --status-color: #16a36a; }
+.status-failed      { --status-color: var(--el-color-danger); }
 
 @keyframes spin {
   from { transform: rotate(0deg); }

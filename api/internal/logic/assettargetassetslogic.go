@@ -29,14 +29,14 @@ func NewAssetTargetAssetsLogic(ctx context.Context, svcCtx *svc.ServiceContext) 
 
 // AssetTargetAssets 获取目标下的资产列表（底层 asset 集合，按 host 过滤）
 func (l *AssetTargetAssetsLogic) AssetTargetAssets(req *types.AssetTargetAssetsReq) (*types.AssetTargetAssetsResp, error) {
-	targetId := req.TargetId
+	targetId := strings.TrimSpace(req.TargetId)
 	if targetId == "" {
 		return nil, xerr.NewParamError("targetId is empty")
 	}
 
 	tType, tValue, err := model.DecodeTargetID(targetId)
 	if err != nil {
-		return nil, err
+		return nil, xerr.NewParamError("分组编号无效")
 	}
 
 	assetModel := l.svcCtx.GetAssetModel()
@@ -58,13 +58,13 @@ func (l *AssetTargetAssetsLogic) AssetTargetAssets(req *types.AssetTargetAssetsR
 
 	total, err := assetModel.Count(l.ctx, filter)
 	if err != nil {
-		l.Logger.Errorf("[AssetTargetAssets] Count fail: %v", err)
+		l.Logger.Errorf("[AssetTargetAssets] Count fail: %T", err)
 		return nil, xerr.NewServerError("")
 	}
 
 	cursor, err := assetModel.FindForTargetInventory(l.ctx, filter, page, pageSize)
 	if err != nil {
-		l.Logger.Errorf("[AssetTargetAssets] Find fail: %v", err)
+		l.Logger.Errorf("[AssetTargetAssets] Find fail: %T", err)
 		return nil, xerr.NewServerError("")
 	}
 

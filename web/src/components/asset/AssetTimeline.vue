@@ -1,25 +1,30 @@
 <template>
   <div class="asset-timeline">
     <!-- 加载状态 -->
-    <div v-if="loading" class="tl-state">
+    <div v-if="loading && !events.length" class="tl-state">
       <el-icon class="is-loading"><Loading /></el-icon>
       <span>{{ t('asset.timeline.loading') }}</span>
     </div>
 
     <!-- 错误状态 -->
-    <div v-else-if="error" class="tl-state tl-error">
+    <div v-if="error" class="tl-state tl-error" role="alert">
       <el-icon><WarningFilled /></el-icon>
-      <span>{{ t('asset.timeline.loadError') }}</span>
-      <el-button type="primary" size="small" @click="loadTimeline">
+      <span v-if="history.failed">{{ label('historyError') }}</span>
+      <span v-if="risks.failed">{{ label('riskError') }}</span>
+      <el-button type="primary" size="small" :loading="retrying" @click="retryFailed">
         {{ t('asset.timeline.retry') }}
       </el-button>
     </div>
 
     <!-- 空状态 -->
-    <el-empty v-else-if="events.length === 0" :description="t('asset.timeline.empty')" />
+    <el-empty v-if="!error && !loading && events.length === 0" :description="t('asset.timeline.empty')" />
 
+    <div v-if="history.next && history.total || risks.next && risks.total" class="tl-progress">
+      <span v-if="history.next && history.total">{{ label('changes') }} {{ history.rows.length }} / {{ history.total }}</span>
+      <span v-if="risks.next && risks.total">{{ label('riskHistory') }} {{ risks.rows.length }} / {{ risks.total }}</span>
+    </div>
     <!-- 时间线 -->
-    <el-timeline v-else class="tl-list">
+    <el-timeline v-if="events.length" class="tl-list">
       <el-timeline-item
         v-for="(ev, i) in events"
         :key="i"
@@ -52,13 +57,14 @@
         </div>
       </el-timeline-item>
     </el-timeline>
+    <el-button v-if="hasMore" :disabled="!canLoadMore" @click="loadMore">{{ label('more') }}</el-button>
   </div>
 </template>
 
 <script setup>
-import { ref, onMounted, watch } from 'vue'
+import { computed, reactive, onBeforeUnmount, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { ElMessage } from 'element-plus'
+import { useInventoryText } from '@/i18n/review-inventory'
 import {
   Loading,
   WarningFilled,
@@ -72,6 +78,7 @@ import request from '@/api/request'
 import { getAssetChangeHistory } from '@/api/asset'
 
 const { t } = useI18n()
+const label = useInventoryText()
 
 const props = defineProps({
   assetId: {
@@ -92,15 +99,24 @@ const props = defineProps({
   }
 })
 
-const loading = ref(false)
-const error = ref(false)
-const events = ref([])
+const source = () => ({ rows: [], next: 1, total: null, failed: false, loading: false })
+const history = reactive(source())
+const risks = reactive(source())
+const sources = [history, risks]
+const error = computed(() => sources.some(s => s.failed))
+const loading = computed(() => sources.some(s => s.loading))
+const retrying = computed(() => sources.some(s => s.failed && s.loading))
+const pending = s => s.next && s.total !== null && !s.failed
+const hasMore = computed(() => sources.some(pending))
+const canLoadMore = computed(() => sources.some(s => pending(s) && !s.loading))
+let sequence = 0
 
 const eventMeta = {
   first_found: { color: '#22c55e', icon: Flag },
   property_change: { color: '#3b82f6', icon: Edit },
   vuln_found: { color: '#f97316', icon: Warning },
-  vuln_fixed: { color: '#67c23a', icon: CircleCheck }
+  vuln_fixed: { color: '#67c23a', icon: CircleCheck },
+  disposition: { color: '#d99016', icon: Edit }
 }
 
 // 将 "YYYY-MM-DD HH:MM:SS" 解析为时间戳用于排序
@@ -111,60 +127,81 @@ function parseTime(s) {
   return isNaN(ms) ? 0 : ms
 }
 
-async function loadTimeline() {
-  if (!props.assetId && !props.authority && !props.host) {
-    events.value = []
-    return
-  }
-  loading.value = true
-  error.value = false
-  try {
-    // 漏洞查询优先用 host（资产列表对象通常含 host/port，不含 authority）
-    const vulQuery = { pageSize: 200, page: 1 }
-    if (props.host) {
-      vulQuery.host = props.host
-      if (props.port > 0) vulQuery.port = props.port
-    } else if (props.authority) {
-      vulQuery.authority = props.authority
+const events = computed(() => {
+  const result = history.rows.map(item => ({
+    type: item.changes?.length ? 'property_change' : 'first_found',
+    time: item.createTime, changes: item.changes, taskId: item.taskId,
+  }))
+  for (const risk of risks.rows) {
+    const name = risk.vulName
+    result.push({ type: 'vuln_found', time: risk.firstSeenTime || risk.createTime, severity: risk.severity, name, authority: risk.authority })
+    const recorded = risk.resolutionEvents || []
+    for (const decision of recorded) {
+      result.push({ type: decision.status === 'fixed' ? 'vuln_fixed' : 'disposition', time: decision.at, status: decision.status, name })
     }
-    const [histRes, vulRes] = await Promise.all([
-      getAssetChangeHistory({ assetId: props.assetId, limit: 50 }),
-      request.post('/vul/list', vulQuery)
-    ])
+    // Older rows may only contain the latest confirmed repair.
+    if (!recorded.length && risk.status === 'fixed' && risk.fixedAt) {
+      result.push({ type: 'vuln_fixed', time: risk.fixedAt, name })
+    }
+  }
+  return result.sort((a, b) => parseTime(b.time) - parseTime(a.time))
+})
 
-    const evs = []
-    if (histRes && histRes.code === 0 && Array.isArray(histRes.list)) {
-      for (const item of histRes.list) {
-        if (item.changes && item.changes.length) {
-          evs.push({ type: 'property_change', time: item.createTime, changes: item.changes, taskId: item.taskId })
-        } else {
-          evs.push({ type: 'first_found', time: item.createTime, taskId: item.taskId })
-        }
-      }
+async function readSource(seq, state, pageSize, fetchPage) {
+  if (!state.next || state.loading) return
+  state.loading = true
+  const page = state.next
+  try {
+    const response = await fetchPage({ page, pageSize })
+    if (seq !== sequence) return
+    if (response?.code !== 0 || !Array.isArray(response.list)) throw response
+    const { list, total = list.length } = response
+    const expected = Math.min(pageSize, total - state.rows.length)
+    const ids = new Set(state.rows.map(row => row.id))
+    if (!Number.isSafeInteger(total) || total < 0 || list.length !== expected ||
+        (response.total == null && list.length === pageSize) ||
+        (response.page != null && response.page !== page) ||
+        (state.total != null && state.total !== total)) throw new RangeError('Timeline changed')
+    for (const row of list) {
+      if (!row?.id || ids.has(row.id) || (row.resolutionEvents != null && (!Array.isArray(row.resolutionEvents) ||
+        row.resolutionEvents.some(event => !event?.at || !event.status)))) throw new RangeError('Invalid event')
+      ids.add(row.id)
     }
-    if (vulRes && vulRes.code === 0 && Array.isArray(vulRes.list)) {
-      for (const v of vulRes.list) {
-        evs.push({
-          type: 'vuln_found',
-          time: v.firstSeenTime || v.createTime,
-          severity: v.severity,
-          name: v.vulName,
-          authority: v.authority
-        })
-        if (v.status === 'fixed' && v.fixedAt) {
-          evs.push({ type: 'vuln_fixed', time: v.fixedAt, name: v.vulName })
-        }
-      }
-    }
-    // 按时间倒序
-    evs.sort((a, b) => parseTime(b.time) - parseTime(a.time))
-    events.value = evs
-  } catch (e) {
-    error.value = true
-    console.error('load asset timeline failed:', e)
+    state.rows.push(...list)
+    state.total = total
+    state.next = state.rows.length < total ? page + 1 : 0
+    state.failed = false
+  } catch (err) {
+    if (seq !== sequence) return
+    // Retry a transient error on the failed page. Changed data or lost
+    // permissions invalidate the affected source, including its old pages.
+    const status = Number(err?.response?.status || err?.status || err?.code)
+    if (err instanceof RangeError || status === 401 || status === 403 || err?.message === 'Unauthorized') Object.assign(state, source())
+    state.failed = true
   } finally {
-    loading.value = false
+    if (seq === sequence) state.loading = false
   }
+}
+
+function fetchSources(retry) {
+  const seq = sequence
+  const endpoint = props.host ? { host: props.host, port: props.port } : { authority: props.authority }
+  return Promise.all([
+    history.failed === retry && readSource(seq, history, 20, params => getAssetChangeHistory({ ...params, assetId: props.assetId, fieldsOnly: true })),
+    risks.failed === retry && readSource(seq, risks, 100, params => request.post('/vul/list', { ...params, ...endpoint, timeline: true })),
+  ])
+}
+
+const loadMore = () => fetchSources(false)
+const retryFailed = () => fetchSources(true)
+
+function loadTimeline() {
+  ++sequence
+  Object.assign(history, source())
+  Object.assign(risks, source())
+  if (!props.assetId) history.next = 0
+  if (!props.host && !props.authority) risks.next = 0
+  return loadMore()
 }
 
 function typeLabel(ev) {
@@ -177,6 +214,10 @@ function typeLabel(ev) {
       return t('asset.timeline.vulnFound')
     case 'vuln_fixed':
       return t('asset.timeline.vulnFixed')
+    case 'disposition': {
+      const keys = { open: 'statusOpen', ignored: 'statusIgnored', deferred: 'deferred', accepted: 'accepted', false_positive: 'false_positive' }
+      return keys[ev.status] ? t('vul.' + keys[ev.status]) : label('unknown')
+    }
     default:
       return ev.type
   }
@@ -211,8 +252,8 @@ function sevLabel(sev) {
   return map[sev] || sev
 }
 
-onMounted(loadTimeline)
-watch(() => [props.assetId, props.authority, props.host, props.port], loadTimeline)
+watch(() => [props.assetId, props.authority, props.host, props.port], loadTimeline, { immediate: true })
+onBeforeUnmount(() => { sequence++ })
 
 defineExpose({ loadTimeline })
 </script>
@@ -220,6 +261,15 @@ defineExpose({ loadTimeline })
 <style scoped lang="scss">
 .asset-timeline {
   padding: 4px 0;
+
+  .tl-progress {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    margin-bottom: 12px;
+    font-size: 13px;
+    color: var(--ui-muted);
+  }
 
   .tl-state {
     display: flex;

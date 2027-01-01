@@ -4,6 +4,7 @@ import (
 	"net/http"
 
 	"cscan/api/internal/logic"
+	"cscan/api/internal/middleware"
 	"cscan/api/internal/svc"
 	"cscan/api/internal/types"
 	"cscan/pkg/response"
@@ -16,7 +17,7 @@ func DomainListHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.DomainListReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -47,8 +48,8 @@ func DomainStatHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 func DomainDeleteHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.DomainDeleteReq
-		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+		if !middleware.ReadInventoryDelete(w, r, &req) {
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -66,26 +67,13 @@ func DomainDeleteHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 func DomainBatchDeleteHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.DomainBatchDeleteReq
-		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+		if !middleware.ReadInventoryDelete(w, r, &req) {
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
 		l := logic.NewDomainLogic(r.Context(), svcCtx)
 		resp, err := l.DomainBatchDelete(&req)
-		if err != nil {
-			response.Error(w, err)
-			return
-		}
-		httpx.OkJson(w, resp)
-	}
-}
-
-// DomainClearHandler 清空域名
-func DomainClearHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		l := logic.NewDomainClearLogic(r.Context(), svcCtx)
-		resp, err := l.DomainClear()
 		if err != nil {
 			response.Error(w, err)
 			return

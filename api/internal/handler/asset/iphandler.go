@@ -4,6 +4,7 @@ import (
 	"net/http"
 
 	"cscan/api/internal/logic"
+	"cscan/api/internal/middleware"
 	"cscan/api/internal/svc"
 	"cscan/api/internal/types"
 	"cscan/pkg/response"
@@ -16,7 +17,7 @@ func IPListHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.IPListReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -47,8 +48,8 @@ func IPStatHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 func IPDeleteHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.IPDeleteReq
-		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+		if !middleware.ReadInventoryDelete(w, r, &req) {
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -66,26 +67,13 @@ func IPDeleteHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 func IPBatchDeleteHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.IPBatchDeleteReq
-		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+		if !middleware.ReadInventoryDelete(w, r, &req) {
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
 		l := logic.NewIPLogic(r.Context(), svcCtx)
 		resp, err := l.IPBatchDelete(&req)
-		if err != nil {
-			response.Error(w, err)
-			return
-		}
-		httpx.OkJson(w, resp)
-	}
-}
-
-// IPClearHandler 清空 IP
-func IPClearHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		l := logic.NewIPClearLogic(r.Context(), svcCtx)
-		resp, err := l.IPClear()
 		if err != nil {
 			response.Error(w, err)
 			return

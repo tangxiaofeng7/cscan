@@ -3,22 +3,43 @@
  */
 
 // 相对时间（dayjs fromNow 风格），接受 unix ms
-export function formatRelativeTime(timestamp) {
+export function formatRelativeTime(timestamp, locale = 'zh-CN') {
   if (!timestamp) return '-'
   const date = new Date(timestamp)
   if (isNaN(date.getTime())) return '-'
   const diff = Date.now() - date.getTime()
   const seconds = Math.floor(diff / 1000)
-  if (seconds < 60) return 'Just now'
+  if (seconds < 60) return locale.startsWith('zh') ? '刚刚' : 'Just now'
+  const relative = new Intl.RelativeTimeFormat(locale, { numeric: 'always' })
   const minutes = Math.floor(seconds / 60)
-  if (minutes < 60) return `${minutes}m ago`
+  if (minutes < 60) return relative.format(-minutes, 'minute')
   const hours = Math.floor(minutes / 60)
-  if (hours < 24) return `${hours}h ago`
+  if (hours < 24) return relative.format(-hours, 'hour')
   const days = Math.floor(hours / 24)
-  if (days < 7) return `${days}d ago`
+  if (days < 7) return relative.format(-days, 'day')
   const weeks = Math.floor(days / 7)
-  if (weeks < 4) return `${weeks}w ago`
-  return date.toLocaleDateString()
+  if (weeks < 4) return relative.format(-weeks, 'week')
+  return date.toLocaleDateString(locale, { timeZone: 'Asia/Shanghai' })
+}
+
+const resultClock = new Intl.DateTimeFormat('sv-SE', {
+  timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
+  hourCycle: 'h23', hour: '2-digit', minute: '2-digit', second: '2-digit'
+})
+
+// The old directory and JavaScript record serializers emitted UTC without a suffix.
+export function formatResultTime(value) {
+  if (typeof value !== 'string' || !value) return value
+  const stamp = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(value) ? value.replace(' ', 'T') + 'Z' : value
+  if (!/^\d{4}-\d{2}-\d{2}T.*(?:Z|[+-]\d\d:\d\d)$/.test(stamp)) return value
+  const instant = Date.parse(stamp)
+  return Number.isFinite(instant) ? resultClock.format(instant) : value
+}
+
+// 兼容旧接口同步到脚本清单的目录记录。只隐藏固定格式的附注，不改原文或响应内容。
+export function formatScriptResult({ tags, result }) {
+  if (!Array.isArray(tags) || !tags.includes('dirscan') || typeof result !== 'string') return result
+  return /^(路径: .*? \| 状态码: \d+) \| AI研判: /s.exec(result)?.[1] ?? result
 }
 
 // HTTP 状态码 → 徽章样式类（2xx/3xx/4xx/5xx）

@@ -2,6 +2,7 @@ package logic
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"cscan/api/internal/svc"
@@ -35,7 +36,7 @@ func (l *AssetFingerprintsListLogic) AssetFingerprintsList(req *types.AssetFinge
 		assetModel := l.svcCtx.GetAssetModel()
 		values, err := assetModel.Distinct(l.ctx, "app", nil)
 		if err != nil {
-			l.Logger.Errorf("获取指纹列表失败: %v", err)
+			return nil, err
 		} else {
 			for _, v := range values {
 				if s, ok := v.(string); ok && s != "" {
@@ -48,11 +49,12 @@ func (l *AssetFingerprintsListLogic) AssetFingerprintsList(req *types.AssetFinge
 		for fp := range fpSet {
 			result = append(result, fp)
 		}
+		slices.Sort(result)
 		return result, nil
 	})
 
 	if err != nil {
-		l.Logger.Errorf("获取指纹列表失败: %v", err)
+		l.Logger.Errorf("获取指纹列表失败: %T", err)
 		return &types.AssetFingerprintsListResp{
 			Code: 500,
 			Msg:  "获取指纹列表失败",
@@ -98,7 +100,7 @@ func (l *AssetPortsStatsLogic) AssetPortsStats() (*types.AssetPortsStatsResp, er
 		assetModel := l.svcCtx.GetAssetModel()
 		stats, err := assetModel.AggregatePort(l.ctx, 200)
 		if err != nil {
-			l.Logger.Errorf("获取端口统计失败: %v", err)
+			return nil, err
 		} else {
 			for _, s := range stats {
 				if s.Port <= 0 {
@@ -123,7 +125,7 @@ func (l *AssetPortsStatsLogic) AssetPortsStats() (*types.AssetPortsStatsResp, er
 	})
 
 	if err != nil {
-		l.Logger.Errorf("获取端口统计失败: %v", err)
+		l.Logger.Errorf("获取端口统计失败: %T", err)
 		return &types.AssetPortsStatsResp{
 			Code: 500,
 			Msg:  "获取端口统计失败",

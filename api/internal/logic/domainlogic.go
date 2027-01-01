@@ -4,7 +4,6 @@ import (
 	"context"
 	"net"
 	"regexp"
-	"strconv"
 	"strings"
 	"time"
 
@@ -12,6 +11,7 @@ import (
 	"cscan/api/internal/svc"
 	"cscan/api/internal/types"
 	"cscan/internal/model"
+	"cscan/pkg/xerr"
 
 	"github.com/zeromicro/go-zero/core/logx"
 	"go.mongodb.org/mongo-driver/bson"
@@ -36,7 +36,12 @@ func extractDomainFromAsset(asset *model.Asset) string {
 	if domain == "" || common.IsIPAddress(domain) {
 		return ""
 	}
-	return domain
+	return strings.ToLower(domain)
+}
+
+// 域名清单、工作台和资产统计共享来源条件，兼容没有 domain 字段的历史手工记录。
+func inventoryDomainConditions() []bson.M {
+	return model.DomainViewConditions()
 }
 
 type DomainLogic struct {
@@ -57,16 +62,10 @@ func NewDomainLogic(ctx context.Context, svcCtx *svc.ServiceContext) *DomainLogi
 func (l *DomainLogic) DomainList(req *types.DomainListReq) (*types.DomainListResp, error) {
 	resp := &types.DomainListResp{Code: 0, List: []types.Domain{}}
 
-	orgMap := common.LoadOrgMap(l.ctx, l.svcCtx)
-
 	assetModel := l.svcCtx.GetAssetModel()
 
 	// 构建查询条件
-	baseCondition := []bson.M{
-		{"category": "domain"},
-		{"domain": bson.M{"$exists": true, "$ne": ""}},
-		{"source": "subfinder"},
-	}
+	baseCondition := inventoryDomainConditions()
 
 	filter := bson.M{}
 
@@ -138,7 +137,15 @@ func (l *DomainLogic) DomainList(req *types.DomainListReq) (*types.DomainListRes
 	// 服务端聚合（$group by domain + $facet 分页），避免全量加载资产到内存
 	aggResults, total, err := assetModel.AggregateDomains(l.ctx, filter, req.Page, req.PageSize)
 	if err != nil {
-		l.Logger.Errorf("DomainList 聚合查询失败: %v", err)
+		return &types.DomainListResp{Code: 500, Msg: "查询域名失败", List: []types.Domain{}}, nil
+	}
+	ids := make([]string, len(aggResults))
+	for i := range aggResults {
+		ids[i] = aggResults[i].OrgId
+	}
+	orgMap, err := common.LoadOrgMap(l.ctx, l.svcCtx, ids...)
+	if err != nil {
+		resp.Code, resp.Msg = xerr.ServerError, "组织信息查询失败"
 		return resp, nil
 	}
 
@@ -174,154 +181,94 @@ func (l *DomainLogic) DomainStat() (*types.DomainStatResp, error) {
 	cached, err := l.svcCtx.QueryCache.GetOrSetWithTTL(cacheKey, 60*time.Second, func() (interface{}, error) {
 		resp := &types.DomainStatResp{Code: 0}
 
-		domainSet := make(map[string]bool)
+		seen := make(firstObservations)
 		rootDomainSet := make(map[string]bool)
-		resolvedCount := 0
-		newCount := 0
-		since := time.Now().AddDate(0, 0, -1)
+		resolved := make(map[string]bool)
 
-		filter := bson.M{
-			"$or": []bson.M{
-				{"category": "domain"},
-				{"domain": bson.M{"$exists": true, "$ne": ""}},
-				{"source": "subfinder"},
-			},
-		}
-
+		filter := model.DomainViewFilter(nil)
 		assetModel := l.svcCtx.GetAssetModel()
 
 		// 全量查询 + AssetAggProjection 瘦投影（FindWithSort 会被 NormalizePage 钳到 100 条导致漏统计）
 		assets, err := assetModel.FindAllForAgg(l.ctx, filter)
 		if err != nil {
-			l.Logger.Errorf("DomainStat 查询资产失败: %v", err)
-			return resp, nil
+			l.Logger.Errorf("DomainStat 查询资产失败: %T", err)
+			return nil, err
 		}
 
-		for _, asset := range assets {
-			domain := extractDomainFromAsset(&asset)
+		for i := range assets {
+			asset := &assets[i]
+			domain := extractDomainFromAsset(asset)
 			if domain == "" {
 				continue
 			}
-
-			if !domainSet[domain] {
-				domainSet[domain] = true
+			if _, exists := seen[domain]; !exists {
 				rootDomainSet[common.GetRootDomain(domain)] = true
-
-				// 检查是否已解析（有IP）
-				if len(asset.Ip.IpV4) > 0 || len(asset.Ip.IpV6) > 0 {
-					resolvedCount++
-				}
-
-				// 检查是否新增（首次发现在近 24 小时内）
-				firstSeen := asset.FirstSeenTime
-				if firstSeen.IsZero() {
-					firstSeen = asset.CreateTime
-				}
-				if !firstSeen.Before(since) {
-					newCount++
-				}
+			}
+			seen.record(domain, asset)
+			if ip, _ := resolveAssetIP(asset.Ip, ""); ip != "" {
+				resolved[domain] = true
 			}
 		}
 
-		resp.Total = len(domainSet)
+		resp.Total = len(seen)
 		resp.RootDomainCount = len(rootDomainSet)
-		resp.ResolvedCount = resolvedCount
-		resp.NewCount = newCount
-
+		resp.ResolvedCount = len(resolved)
+		resp.NewCount = seen.newCount(time.Now())
 		return resp, nil
 	})
-	if err != nil {
-		return &types.DomainStatResp{Code: 0}, nil
-	}
-	if r, ok := cached.(*types.DomainStatResp); ok {
+	if r, ok := cached.(*types.DomainStatResp); err == nil && ok && r != nil {
 		return r, nil
 	}
-	return &types.DomainStatResp{Code: 0}, nil
+	return &types.DomainStatResp{Code: 500}, nil
 }
 
-// DomainDelete 删除域名（删除该域名对应的所有资产）
+// DomainDelete 和 DomainBatchDelete 均按域名列表的分组删除，不匹配其他视图的记录。
 func (l *DomainLogic) DomainDelete(req *types.DomainDeleteReq) (*types.BaseResp, error) {
-	assetModel := l.svcCtx.GetAssetModel()
-
-	// 先通过ID找到域名值
-	asset, err := assetModel.FindById(l.ctx, req.Id)
-	if err != nil {
-		return &types.BaseResp{Code: 500, Msg: "查询失败"}, nil
-	}
-	var domainName string
-	if asset != nil {
-		domainName = extractDomainFromAsset(asset)
-	}
-
-	if domainName == "" {
-		return &types.BaseResp{Code: 500, Msg: "删除失败，域名不存在"}, nil
-	}
-
-	// 删除所有包含该域名的资产
-	// authority 正则需转义域名中的点，否则 "a.com" 会误匹配 "axcom"。
-	escapedDomain := regexp.QuoteMeta(domainName)
-	filter := bson.M{
-		"$or": []bson.M{
-			{"domain": domainName},
-			{"host": domainName},
-			{"authority": bson.M{"$regex": "^" + escapedDomain + "(:|$)"}},
-		},
-	}
-	totalDeleted, _ := assetModel.DeleteByFilter(l.ctx, filter)
-
-	if totalDeleted == 0 {
-		return &types.BaseResp{Code: 500, Msg: "删除失败"}, nil
-	}
-
-	l.svcCtx.QueryCache.Delete("domain_stat")
-	return &types.BaseResp{Code: 0, Msg: "删除成功"}, nil
+	return l.deleteDomains([]string{req.Id}, req.OrgId), nil
 }
 
-// DomainBatchDelete 批量删除域名
 func (l *DomainLogic) DomainBatchDelete(req *types.DomainBatchDeleteReq) (*types.BaseResp, error) {
-	if len(req.Ids) == 0 {
-		return &types.BaseResp{Code: 400, Msg: "请选择要删除的域名"}, nil
+	return l.deleteDomains(req.Ids, req.OrgId), nil
+}
+
+func (l *DomainLogic) deleteDomains(ids []string, orgID *string) *types.BaseResp {
+	selected, ok := selectedObjectIDs(ids)
+	if !ok {
+		return &types.BaseResp{Code: 400, Msg: "域名ID无效"}
 	}
-
-	assetModel := l.svcCtx.GetAssetModel()
-
-	// 先收集所有要删除的域名值
-	assets, err := assetModel.FindByIds(l.ctx, req.Ids)
+	m := l.svcCtx.GetAssetModel()
+	assets, err := m.FindDomainKeys(l.ctx, selected)
 	if err != nil {
-		l.Logger.Errorf("DomainBatchDelete 查询资产失败: %v", err)
+		l.Logger.Errorf("查询待删除域名失败: %T", err)
+		return &types.BaseResp{Code: 500, Msg: "查询失败，未删除"}
+	}
+	if len(assets) != len(selected) {
+		return &types.BaseResp{Code: 404, Msg: "部分域名不存在，未删除"}
 	}
 
-	domainNames := make(map[string]bool)
+	names := make([]string, 0, len(assets))
 	for _, asset := range assets {
-		domainName := extractDomainFromAsset(&asset)
-		if domainName != "" {
-			domainNames[domainName] = true
+		name := extractDomainFromAsset(&asset)
+		if name == "" {
+			return &types.BaseResp{Code: 404, Msg: "选择中包含非域名资产，未删除"}
 		}
+		names = append(names, name)
 	}
-
-	if len(domainNames) == 0 {
-		return &types.BaseResp{Code: 500, Msg: "删除失败，未找到匹配的域名"}, nil
+	valid := bson.M{"$and": bson.A{
+		groupFieldType("$category", "string"), groupFieldType("$source", "string"),
+		groupFieldType("$domain", "string"), groupFieldType("$host", "string"), groupFieldType("$authority", "string"),
+	}}
+	filter, expected, failure := freezeAssetGroup(l.ctx, l.svcCtx, model.DomainViewFilter(names), valid, orgID, "域名")
+	if failure != nil {
+		return failure
 	}
-
-	// 构建域名列表
-	domains := make([]string, 0, len(domainNames))
-	for d := range domainNames {
-		domains = append(domains, d)
+	// 使用与写入一致的条件核对选择集，防止其他视图的 ID 命中同名分组。
+	matched, err := m.Count(l.ctx, bson.M{"$and": bson.A{filter, bson.M{"_id": bson.M{"$in": selected}}}})
+	if err != nil {
+		return &types.BaseResp{Code: 500, Msg: "核对域名范围失败，未删除"}
 	}
-
-	// 删除所有包含这些域名的资产
-	filter := bson.M{
-		"$or": []bson.M{
-			{"domain": bson.M{"$in": domains}},
-			{"host": bson.M{"$in": domains}},
-		},
+	if matched != int64(len(selected)) {
+		return &types.BaseResp{Code: 404, Msg: "部分记录不在所选域名分组中，未删除"}
 	}
-	totalDeleted, _ := assetModel.DeleteByFilter(l.ctx, filter)
-
-	if totalDeleted == 0 {
-		return &types.BaseResp{Code: 500, Msg: "删除失败"}, nil
-	}
-
-	l.svcCtx.QueryCache.Delete("domain_stat")
-	return &types.BaseResp{Code: 0, Msg: "成功删除 " + strconv.FormatInt(int64(len(domainNames)), 10) + " 个域名"}, nil
+	return deleteReviewedAssets(l.ctx, l.svcCtx, filter, expected, "资产")
 }

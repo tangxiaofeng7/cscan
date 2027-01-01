@@ -7,6 +7,7 @@ import (
 	"cscan/api/internal/svc"
 	"cscan/api/internal/types"
 	"cscan/internal/model"
+	"cscan/pkg/xerr"
 
 	"github.com/zeromicro/go-zero/core/logx"
 )
@@ -28,21 +29,20 @@ func NewAssetDiffListLogic(ctx context.Context, svcCtx *svc.ServiceContext) *Ass
 
 // AssetDiffList 按任务/时间范围/类型查询变化明细
 func (l *AssetDiffListLogic) AssetDiffList(req *types.AssetDiffListReq) (*types.AssetDiffListResp, error) {
-	diffModel := model.NewScanDiffModel(l.svcCtx.MongoDB)
-
-	page := int64(req.Page)
-	if page <= 0 {
-		page = 1
+	start, end, message := parseDiffRange(req.StartTime, req.EndTime)
+	if message != "" {
+		return &types.AssetDiffListResp{Code: xerr.ParamError, Msg: message}, nil
 	}
-	req.Page, req.PageSize = model.NormalizePage(req.Page, req.PageSize)
+	diffModel := model.NewScanDiffModel(l.svcCtx.MongoDB)
+	page := max(int64(req.Page), 1)
 	pageSize := int64(req.PageSize)
 	if pageSize <= 0 {
 		pageSize = 20
 	}
 
-	docs, total, err := diffModel.FindByTaskId(l.ctx, req.TaskId, req.DiffType, req.ChangeType, page, pageSize)
+	docs, total, err := diffModel.FindByTaskInRange(l.ctx, req.TaskId, req.DiffType, req.ChangeType, start, end, page, pageSize)
 	if err != nil {
-		l.Errorf("[AssetDiff] list query failed: %v", err)
+		l.Errorf("[AssetDiff] list query failed: %T", err)
 		return &types.AssetDiffListResp{Code: -1, Msg: "查询变化列表失败"}, nil
 	}
 

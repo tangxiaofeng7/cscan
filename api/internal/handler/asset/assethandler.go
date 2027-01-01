@@ -2,8 +2,10 @@ package asset
 
 import (
 	"net/http"
+	"slices"
 
 	"cscan/api/internal/logic"
+	"cscan/api/internal/middleware"
 	"cscan/api/internal/svc"
 	"cscan/api/internal/types"
 	"cscan/pkg/response"
@@ -16,7 +18,7 @@ func AssetListHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.AssetListReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -35,7 +37,7 @@ func AssetStatHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.AssetStatReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 		l := logic.NewAssetStatLogic(r.Context(), svcCtx)
@@ -52,8 +54,8 @@ func AssetStatHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 func AssetDeleteHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.AssetDeleteReq
-		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+		if !middleware.ReadInventoryDelete(w, r, &req) {
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -71,8 +73,8 @@ func AssetDeleteHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 func AssetBatchDeleteHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.AssetBatchDeleteReq
-		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+		if !middleware.ReadInventoryDelete(w, r, &req) {
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -86,25 +88,12 @@ func AssetBatchDeleteHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	}
 }
 
-// AssetClearHandler 清空资产
-func AssetClearHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		l := logic.NewAssetClearLogic(r.Context(), svcCtx)
-		resp, err := l.AssetClear()
-		if err != nil {
-			response.Error(w, err)
-			return
-		}
-		httpx.OkJson(w, resp)
-	}
-}
-
 // AssetImportHandler 导入资产
 func AssetImportHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.AssetImportReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -123,7 +112,7 @@ func AssetSaveHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.AssetSaveReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -142,7 +131,7 @@ func AssetFingerprintsListHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.AssetFingerprintsListReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -174,7 +163,7 @@ func AssetGroupsHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.AssetGroupsReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -193,7 +182,7 @@ func AssetInventoryHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.AssetInventoryReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -212,7 +201,7 @@ func ScreenshotsHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.ScreenshotsReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -231,7 +220,7 @@ func AssetUpdateLabelsHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.AssetUpdateLabelsReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -250,7 +239,7 @@ func AssetAddLabelHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.AssetAddLabelReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -269,7 +258,7 @@ func AssetRemoveLabelHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.AssetRemoveLabelReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -288,7 +277,7 @@ func AssetFilterOptionsHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.AssetFilterOptionsReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -307,7 +296,7 @@ func AssetDetailHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.AssetDetailReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -326,7 +315,7 @@ func DeleteAssetGroupHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.DeleteAssetGroupReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -345,7 +334,7 @@ func AssetExposuresHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.AssetExposuresReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -364,7 +353,7 @@ func AssetTargetListHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.AssetTargetListReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 		l := logic.NewAssetTargetListLogic(r.Context(), svcCtx)
@@ -372,6 +361,14 @@ func AssetTargetListHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 		if err != nil {
 			response.Error(w, err)
 			return
+		}
+		if !middleware.CanReadInventoryRegistration(r.Context()) {
+			// The list can share its backing array with a cached response for
+			// inventory readers. Redact only this task picker's copy.
+			resp.List = slices.Clone(resp.List)
+			for i := range resp.List {
+				resp.List[i].Registration = nil
+			}
 		}
 		httpx.OkJson(w, resp)
 	}
@@ -382,7 +379,7 @@ func AssetTargetDetailHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.AssetTargetDetailReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 		l := logic.NewAssetTargetDetailLogic(r.Context(), svcCtx)
@@ -400,7 +397,7 @@ func AssetTargetAssetsHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.AssetTargetAssetsReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 		l := logic.NewAssetTargetAssetsLogic(r.Context(), svcCtx)
@@ -418,7 +415,7 @@ func AssetMediaHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.AssetMediaReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 		l := logic.NewAssetMediaLogic(r.Context(), svcCtx)
@@ -435,8 +432,8 @@ func AssetMediaHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 func AssetTargetUpdateHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.AssetTargetUpdateReq
-		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+		if !middleware.ReadInventoryUpdate(w, r, &req) {
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 		l := logic.NewAssetTargetUpdateLogic(r.Context(), svcCtx)
@@ -452,8 +449,8 @@ func AssetTargetUpdateHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 func AssetTargetDeleteHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.AssetTargetDeleteReq
-		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+		if !middleware.ReadInventoryDelete(w, r, &req) {
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 		l := logic.NewAssetTargetDeleteLogic(r.Context(), svcCtx)
@@ -471,7 +468,7 @@ func AssetTargetRediscoverHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.AssetTargetRediscoverReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 		l := logic.NewAssetTargetRediscoverLogic(r.Context(), svcCtx)
@@ -489,7 +486,7 @@ func AssetTargetGroupsHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.AssetTargetGroupsReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 		l := logic.NewAssetTargetGroupsLogic(r.Context(), svcCtx)
@@ -507,24 +504,11 @@ func AssetTargetCertsHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.AssetTargetCertsReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 		l := logic.NewAssetTargetCertsLogic(r.Context(), svcCtx)
 		resp, err := l.AssetTargetCerts(&req)
-		if err != nil {
-			response.Error(w, err)
-			return
-		}
-		httpx.OkJson(w, resp)
-	}
-}
-
-// ScreenshotsClearHandler 清空截图
-func ScreenshotsClearHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		l := logic.NewScreenshotsClearLogic(r.Context(), svcCtx)
-		resp, err := l.ScreenshotsClear()
 		if err != nil {
 			response.Error(w, err)
 			return

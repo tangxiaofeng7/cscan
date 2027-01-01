@@ -122,9 +122,10 @@ func (l *AssetTargetRediscoverLogic) AssetTargetRediscover(req *types.AssetTarge
 		CreatedBy:   middleware.GetUserId(l.ctx),
 	}
 	if err := taskModel.Insert(l.ctx, newTask); err != nil {
-		l.Logger.Errorf("[AssetTargetRediscover] insert task fail: %v", err)
-		return nil, xerr.NewServerError("创建重放任务失败: " + err.Error())
+		l.Logger.Errorf("[AssetTargetRediscover] insert task fail: %T", err)
+		return nil, xerr.NewServerError("创建重放任务失败")
 	}
+	InvalidateDashboardSummary(l.svcCtx)
 
 	// 登记顶层目标（pending），资产空间搜索立即可见重放状态
 	l.svcCtx.GetAssetTargetMetaModel().RegisterScanTargets(l.ctx, utils.SplitTargetTokens(replayTarget), "pending")

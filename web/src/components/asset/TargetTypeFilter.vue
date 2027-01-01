@@ -1,6 +1,9 @@
 <template>
   <el-select
+    clearable
+    :value-on-clear="''"
     :model-value="modelValue"
+    :aria-label="$t('asset.targetView.allTypes')"
     :placeholder="$t('asset.targetView.allTypes')"
     class="target-filter-select"
     @update:model-value="handleChange"
@@ -23,7 +26,7 @@
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 
-const props = defineProps({
+defineProps({
   modelValue: { type: String, default: '' },
 })
 
@@ -43,21 +46,8 @@ function handleChange(val) {
 </script>
 
 <style scoped lang="scss">
-// 对齐 open-asm SelectTrigger：border-dashed text-xs 小号下拉
 .target-filter-select {
   width: 120px;
-
-  :deep(.el-select__wrapper) {
-    min-height: 28px;
-    font-size: 12px;
-    border: 1px dashed var(--el-border-color);
-    box-shadow: none !important;
-    background: transparent;
-  }
-
-  :deep(.el-select__wrapper.is-hovering) {
-    border-color: var(--el-color-primary);
-  }
 }
 
 .filter-option {

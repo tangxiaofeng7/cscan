@@ -2,6 +2,7 @@ package logic
 
 import (
 	"context"
+	"fmt"
 	"regexp"
 	"sort"
 	"time"
@@ -35,13 +36,28 @@ func NewAssetFilterOptionsLogic(ctx context.Context, svcCtx *svc.ServiceContext)
 //  2. 用 DB 端 distinct 命令替代全表加载到内存 distinct
 //  3. 仅取必要字段（app/port/http_status/labels），避免拉 body/header/screenshot 等大字段
 func (l *AssetFilterOptionsLogic) AssetFilterOptions(req *types.AssetFilterOptionsReq) (resp *types.AssetFilterOptionsResp, err error) {
-	cacheKey := "asset_filter_opts:" + req.Domain + ":" + boolToStr(req.HasScreenshot)
+	filter := bson.M{}
+	if req.TargetId != "" {
+		kind, value, err := model.DecodeTargetID(req.TargetId)
+		if err != nil {
+			return &types.AssetFilterOptionsResp{Code: 400, Msg: "目标编号无效"}, nil
+		}
+		appendBSONAndCondition(filter, bson.M{"host": hostFilterForTarget(kind, value)})
+	}
+	if req.Domain != "" {
+		filter["host"] = bson.M{"$regex": regexp.QuoteMeta(req.Domain), "$options": "i"}
+	}
+	if req.HasScreenshot {
+		filter["screenshot"] = bson.M{"$ne": ""}
+	}
+	// Quote both fields because target identifiers themselves contain colons.
+	cacheKey := fmt.Sprintf("asset_filter_opts:%q:%q:%t", req.TargetId, req.Domain, req.HasScreenshot)
 
 	cached, err := l.svcCtx.QueryCache.GetOrSetWithTTL(cacheKey, 60*time.Second, func() (interface{}, error) {
-		return l.loadFilterOptions(req)
+		return l.loadFilterOptions(req.TargetId, filter)
 	})
 	if err != nil {
-		l.Logger.Errorf("AssetFilterOptions查询失败: %v", err)
+		l.Logger.Errorf("AssetFilterOptions查询失败: %T", err)
 		return &types.AssetFilterOptionsResp{Code: 500, Msg: "查询失败"}, nil
 	}
 
@@ -52,16 +68,7 @@ func (l *AssetFilterOptionsLogic) AssetFilterOptions(req *types.AssetFilterOptio
 	return result, nil
 }
 
-func (l *AssetFilterOptionsLogic) loadFilterOptions(req *types.AssetFilterOptionsReq) (*types.AssetFilterOptionsResp, error) {
-	// 构建查询条件
-	filter := bson.M{}
-	if req.Domain != "" {
-		filter["host"] = bson.M{"$regex": regexp.QuoteMeta(req.Domain), "$options": "i"}
-	}
-	if req.HasScreenshot {
-		filter["screenshot"] = bson.M{"$ne": ""}
-	}
-
+func (l *AssetFilterOptionsLogic) loadFilterOptions(targetID string, filter bson.M) (*types.AssetFilterOptionsResp, error) {
 	// 技术选项按归一化键折叠（剥掉 [来源] 后缀与 :版本号），值取展示名；
 	// 展示名作为 regex 过滤条件可同时命中带后缀/版本的原始条目
 	techSet := make(map[string]struct{})
@@ -71,7 +78,9 @@ func (l *AssetFilterOptionsLogic) loadFilterOptions(req *types.AssetFilterOption
 
 	assetModel := l.svcCtx.GetAssetModel()
 
-	if values, err := assetModel.Distinct(l.ctx, "app", filter); err == nil {
+	if values, err := assetModel.Distinct(l.ctx, "app", filter); err != nil {
+		return nil, err
+	} else {
 		seenKeys := make(map[string]struct{})
 		for _, v := range values {
 			s, ok := v.(string)
@@ -90,7 +99,9 @@ func (l *AssetFilterOptionsLogic) loadFilterOptions(req *types.AssetFilterOption
 		}
 	}
 
-	if values, err := assetModel.Distinct(l.ctx, "port", filter); err == nil {
+	if values, err := assetModel.Distinct(l.ctx, "port", filter); err != nil {
+		return nil, err
+	} else {
 		for _, v := range values {
 			if i, ok := v.(int32); ok && i > 0 {
 				portSet[int(i)] = struct{}{}
@@ -102,7 +113,9 @@ func (l *AssetFilterOptionsLogic) loadFilterOptions(req *types.AssetFilterOption
 		}
 	}
 
-	if values, err := assetModel.Distinct(l.ctx, "status", filter); err == nil {
+	if values, err := assetModel.Distinct(l.ctx, "status", filter); err != nil {
+		return nil, err
+	} else {
 		for _, v := range values {
 			// "0" 是扫描器记录的无效状态码（网关异常页等），不作为过滤选项
 			if s, ok := v.(string); ok && s != "" && s != "0" {
@@ -111,7 +124,9 @@ func (l *AssetFilterOptionsLogic) loadFilterOptions(req *types.AssetFilterOption
 		}
 	}
 
-	if values, err := assetModel.Distinct(l.ctx, "labels", filter); err == nil {
+	if values, err := assetModel.Distinct(l.ctx, "labels", filter); err != nil {
+		return nil, err
+	} else {
 		for _, v := range values {
 			switch val := v.(type) {
 			case string:
@@ -155,16 +170,10 @@ func (l *AssetFilterOptionsLogic) loadFilterOptions(req *types.AssetFilterOption
 	return &types.AssetFilterOptionsResp{
 		Code:         0,
 		Msg:          "success",
+		TargetId:     targetID,
 		Technologies: technologies,
 		Ports:        ports,
 		StatusCodes:  statusCodes,
 		Labels:       labels,
 	}, nil
-}
-
-func boolToStr(b bool) string {
-	if b {
-		return "1"
-	}
-	return "0"
 }

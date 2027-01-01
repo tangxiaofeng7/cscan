@@ -4,6 +4,7 @@ import (
 	"net/http"
 
 	"cscan/api/internal/logic"
+	"cscan/api/internal/middleware"
 	"cscan/api/internal/svc"
 	"cscan/api/internal/types"
 	"cscan/pkg/response"
@@ -16,7 +17,7 @@ func SiteListHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.SiteListReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -47,8 +48,8 @@ func SiteStatHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 func SiteDeleteHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.SiteDeleteReq
-		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+		if !middleware.ReadInventoryDelete(w, r, &req) {
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -66,26 +67,13 @@ func SiteDeleteHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 func SiteBatchDeleteHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.SiteBatchDeleteReq
-		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+		if !middleware.ReadInventoryDelete(w, r, &req) {
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
 		l := logic.NewSiteLogic(r.Context(), svcCtx)
 		resp, err := l.SiteBatchDelete(&req)
-		if err != nil {
-			response.Error(w, err)
-			return
-		}
-		httpx.OkJson(w, resp)
-	}
-}
-
-// SiteClearHandler 清空站点
-func SiteClearHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		l := logic.NewSiteClearLogic(r.Context(), svcCtx)
-		resp, err := l.SiteClear()
 		if err != nil {
 			response.Error(w, err)
 			return

@@ -2,13 +2,14 @@ package logic
 
 import (
 	"context"
-	"fmt"
+	"errors"
+	"maps"
+	"net"
 	"strings"
 
 	"cscan/api/internal/svc"
 	"cscan/api/internal/types"
 	"cscan/internal/model"
-	"cscan/pkg/xerr"
 
 	"github.com/zeromicro/go-zero/core/logx"
 	"go.mongodb.org/mongo-driver/bson"
@@ -28,83 +29,140 @@ func NewAssetTargetDeleteLogic(ctx context.Context, svcCtx *svc.ServiceContext) 
 	}
 }
 
-// AssetTargetDelete 删除顶层资产元信息。
-// delete_assets=true 时连带删除匹配该目标的所有资产（含 host 和 domain/ip 维度）、
-// 关联漏洞、目录扫描结果、JSFinder 结果及资产历史记录。
-// delete_assets=false 仅删 meta 记录，业务数据保持原样。
+// 归档、恢复和清理都需核对展示值。旧记录可能只有 ID，不能把编码后缀当成 IPv6 原地址。
+func inventoryArchiveValue(kind model.AssetTargetType, value string, meta *model.AssetTargetMeta) (string, bool) {
+	if meta.TargetType != "" || meta.TargetValue != "" {
+		if meta.TargetType != string(kind) || model.EncodeTargetID(kind, meta.TargetValue) != meta.Id {
+			return "", false
+		}
+		value = meta.TargetValue
+	}
+	if kind == model.AssetTargetTypeIP {
+		return value, net.ParseIP(value) != nil
+	}
+	return value, !strings.Contains(value, ":") && net.ParseIP(value) == nil
+}
+
+// 归档始终保留元数据、历史记录与任务。可选清理仅处理直接归属的当前记录。
+// 同一地址关联其他主机，或记录明确指向其他域时，保守保留这些可能共享的记录。
+func inventoryCleanupFilters(kind model.AssetTargetType, value string) (bson.M, bson.M) {
+	host := hostFilterForTarget(kind, value)
+	direct := bson.M{"host": host}
+	linked := bson.M{"domain": host}
+	if kind == model.AssetTargetTypeIP {
+		linked = bson.M{"$or": bson.A{bson.M{"ip.ipv4.ip": value}, bson.M{"ip.ipv6.ip": value}}}
+	}
+	// 普通等值和正则条件也匹配数组成员。归属不明确的记录只计入共享范围。
+	own := bson.M{
+		"host": host,
+		"$expr": bson.M{"$and": bson.A{
+			bson.M{"$eq": bson.A{bson.M{"$type": "$host"}, "string"}},
+			bson.M{"$in": bson.A{bson.M{"$type": "$domain"}, bson.A{"string", "null", "missing"}}},
+		}},
+		"$or": bson.A{
+			bson.M{"domain": bson.M{"$in": bson.A{"", nil}}},
+			bson.M{"domain": host},
+		},
+	}
+	shared := bson.M{"$or": bson.A{linked, direct}, "$nor": bson.A{own}}
+	return own, shared
+}
+
 func (l *AssetTargetDeleteLogic) AssetTargetDelete(req *types.AssetTargetDeleteReq) (*types.AssetTargetDeleteResp, error) {
-	targetId := strings.TrimSpace(req.TargetId)
-	if targetId == "" {
-		return nil, fmt.Errorf("targetId is empty")
+	id := req.TargetId
+	kind, value, err := model.DecodeTargetID(id)
+	resp := &types.AssetTargetDeleteResp{Results: map[string]types.InventoryCleanupResult{}}
+	reject := func(code int, msg string) (*types.AssetTargetDeleteResp, error) {
+		resp.Code, resp.Msg = code, msg
+		return resp, nil
 	}
-	tType, tValue, err := model.DecodeTargetID(targetId)
+	if err != nil || id != strings.TrimSpace(id) || req.Preview == req.Confirm || (req.Restore && req.DeleteAssets) {
+		return reject(400, "请重新核对操作范围并确认")
+	}
+	metaModel := l.svcCtx.GetAssetTargetMetaModel()
+	meta, err := metaModel.FindByID(l.ctx, id)
 	if err != nil {
-		return nil, err
+		return reject(500, "读取目标失败")
 	}
-
-	if !targetMetaExists(l.ctx, l.svcCtx, targetId) {
-		return nil, xerr.NewNotFoundError(fmt.Sprintf("target %s not found", targetId))
+	if meta == nil {
+		return reject(404, "目标不存在")
 	}
-
-	var deletedAssets int64
+	if meta.Archived != req.Restore {
+		return reject(409, "目标归档状态已改变，请刷新")
+	}
+	value, ok := inventoryArchiveValue(kind, value, meta)
+	if !ok || meta.Id != id {
+		return reject(409, "目标标识与原始记录不一致，已停止操作")
+	}
 	if req.DeleteAssets {
-		// 构建综合过滤条件，同时匹配 host 和 domain/ip 字段，
-		// 确保 host 为 IP 但 domain 匹配的关联资产也能被级联删除。
-		hostFilter := hostFilterForTarget(tType, tValue)
-		var cascadeFilter bson.M
-		if tType == model.AssetTargetTypeIP {
-			cascadeFilter = bson.M{"$or": []bson.M{
-				{"host": tValue},
-				{"ip.ipv4.ip": tValue},
-			}}
-		} else {
-			cascadeFilter = bson.M{"$or": []bson.M{
-				{"host": hostFilter},
-				{"domain": hostFilter},
-			}}
+		if req.Confirm && len(req.PreviewID) != 64 {
+			return reject(409, "请先预览永久清理范围")
 		}
-
-		assetModel := l.svcCtx.GetAssetModel()
-		n, err := assetModel.DeleteByFilter(l.ctx, cascadeFilter)
-		if err != nil {
-			l.Logger.Errorf("[AssetTargetDelete] delete assets fail: %v", err)
-		} else {
-			deletedAssets = n
-		}
-		vulModel := l.svcCtx.GetVulModel()
-		if _, err := vulModel.DeleteByFilter(l.ctx, cascadeFilter); err != nil {
-			l.Logger.Errorf("[AssetTargetDelete] delete vul fail: %v", err)
-		}
-
-		// 级联清理目录扫描结果（按 host/domain 限定）
-		dirModel := l.svcCtx.GetDirScanResultModel()
-		if dirModel != nil {
-			dirFilter := bson.M{"host": hostFilter}
-			if _, err := dirModel.DeleteByFilter(l.ctx, dirFilter); err != nil {
-				l.Logger.Errorf("[AssetTargetDelete] delete dirscan fail: %v", err)
+		own, shared := inventoryCleanupFilters(kind, value)
+		review := newInventoryReview(id)
+		names := []string{"asset", "vul", "dirscan_result", "jsfinder"}
+		expected := map[string]int64{}
+		for _, name := range names {
+			coll := l.svcCtx.MongoDB.Collection(name)
+			count, err := review.read(l.ctx, coll, own, req.Confirm)
+			if err != nil {
+				resp.Results[name] = types.InventoryCleanupResult{State: "failed"}
+				return reject(500, "清理范围查询失败")
+			}
+			if name == "asset" && review.pendingHistory {
+				resp.Reason = "history_pending"
+				return reject(409, pendingAssetHistory)
+			}
+			if name == "vul" {
+				resp.RetainedEvents = review.retainedEvents
+			}
+			kept, err := review.read(l.ctx, coll, shared, false)
+			if err != nil {
+				resp.Results[name] = types.InventoryCleanupResult{State: "failed"}
+				return reject(500, "共享记录核对失败")
+			}
+			resp.SharedCount += kept
+			expected[name] = count
+			if req.Preview {
+				resp.Results[name] = types.InventoryCleanupResult{State: "pending", Count: count}
 			}
 		}
-
-		// 级联清理 JSFinder 结果（按 host 限定）
-		jsModel := l.svcCtx.GetJSFinderResultModel()
-		if _, err := jsModel.DeleteMany(l.ctx, bson.M{"host": hostFilter}); err != nil {
-			l.Logger.Errorf("[AssetTargetDelete] delete jsfinder fail: %v", err)
+		expected["shared"] = resp.SharedCount
+		if req.Preview {
+			resp.PreviewID = review.previewID()
+			return resp, nil
 		}
-
-		// 级联清理资产历史记录
-		histModel := l.svcCtx.GetAssetHistoryModel()
-		if _, err := histModel.DeleteByFilter(l.ctx, cascadeFilter); err != nil {
-			l.Logger.Errorf("[AssetTargetDelete] delete asset history fail: %v", err)
+		if !maps.Equal(req.Expected, expected) || req.PreviewID != review.previewID() {
+			return reject(409, "清理范围发生变化，请重新预览")
 		}
+		defer invalidateAssetTargetCaches(l.svcCtx, id)
+		for _, name := range names {
+			deleted, err := review.remove(l.ctx, l.svcCtx.MongoDB.Collection(name), own)
+			if name == "asset" {
+				resp.DeletedCount = deleted
+			}
+			if err != nil || deleted != expected[name] {
+				state := "unconfirmed"
+				if errors.Is(err, errInventoryChanged) || err == nil {
+					state = "failed"
+				}
+				l.Errorf("inventory cleanup %s: %T", name, err)
+				resp.Results[name] = types.InventoryCleanupResult{State: state, Count: deleted}
+				return reject(409, "清理未全部完成，目标未归档，请重新核对")
+			}
+			resp.Results[name] = types.InventoryCleanupResult{State: "success", Count: deleted}
+		}
+	} else if req.Confirm {
+		// 写入回执丢失时归档状态也可能已经变化。
+		defer invalidateAssetTargetCaches(l.svcCtx, id)
 	}
-
-	if err := l.svcCtx.GetAssetTargetMetaModel().Delete(l.ctx, targetId); err != nil {
-		return nil, fmt.Errorf("delete meta fail: %w", err)
+	if req.Preview {
+		return resp, nil
 	}
-	invalidateAssetTargetCaches(l.svcCtx, targetId)
-	return &types.AssetTargetDeleteResp{
-		Code:         0,
-		Msg:          "success",
-		DeletedCount: deletedAssets,
-	}, nil
+	if err := metaModel.SetArchived(l.ctx, meta, !req.Restore); err != nil {
+		resp.Results["target"] = types.InventoryCleanupResult{State: "unconfirmed"}
+		return reject(409, "目标状态未确认，请刷新后重新核对")
+	}
+	resp.Results["target"] = types.InventoryCleanupResult{State: "success", Count: 1}
+	return resp, nil
 }

@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/base64"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -31,14 +30,6 @@ func NewIconListLogic(ctx context.Context, svcCtx *svc.ServiceContext) *IconList
 }
 
 func (l *IconListLogic) IconList(req *types.IconListReq) (*types.IconListResp, error) {
-	if req.Page <= 0 {
-		req.Page = 1
-	}
-	req.Page, req.PageSize = model.NormalizePage(req.Page, req.PageSize)
-	if req.PageSize <= 0 {
-		req.PageSize = 10
-	}
-
 	stats, err := l.aggregateIconStats()
 	if err != nil {
 		return nil, err
@@ -56,15 +47,7 @@ func (l *IconListLogic) IconList(req *types.IconListReq) (*types.IconListResp, e
 	}
 
 	total := int64(len(filtered))
-	start := (req.Page - 1) * req.PageSize
-	if start > len(filtered) {
-		start = len(filtered)
-	}
-	end := start + req.PageSize
-	if end > len(filtered) {
-		end = len(filtered)
-	}
-	pageStats := filtered[start:end]
+	pageStats := pageSlice(filtered, req.Page, req.PageSize)
 
 	if len(pageStats) == 0 {
 		return &types.IconListResp{Code: 0, Msg: "success", Total: total, List: []types.IconItem{}}, nil
@@ -239,24 +222,5 @@ func (l *IconListLogic) IconBatchDelete(req *types.IconBatchDeleteReq) (*types.B
 		return &types.BaseResp{Code: 400, Msg: "请选择要删除的Icon"}, nil
 	}
 
-	deleted, err := l.deleteIconAssets(bson.M{"icon_hash": bson.M{"$in": req.Ids}})
-	if err != nil {
-		return nil, err
-	}
-	if deleted == 0 {
-		return &types.BaseResp{Code: 500, Msg: "删除失败"}, nil
-	}
-	return &types.BaseResp{Code: 0, Msg: "成功删除 " + strconv.FormatInt(deleted, 10) + " 条资产"}, nil
-}
-
-func (l *IconListLogic) IconClear() (*types.BaseResp, error) {
-	deleted, err := l.deleteIconAssets(bson.M{"icon_hash": bson.M{"$exists": true, "$ne": ""}})
-	if err != nil {
-		return nil, err
-	}
-	return &types.BaseResp{Code: 0, Msg: "成功清空 " + strconv.FormatInt(deleted, 10) + " 条资产"}, nil
-}
-
-func (l *IconListLogic) deleteIconAssets(filter bson.M) (int64, error) {
-	return l.svcCtx.GetAssetModel().DeleteByFilter(l.ctx, filter)
+	return deleteInventoryCategories(l.ctx, l.svcCtx, "icon_hash", req.Ids, req.OrgId)
 }

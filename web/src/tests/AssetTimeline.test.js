@@ -5,6 +5,8 @@ import ElementPlus from 'element-plus'
 import zhCN from '@/i18n/locales/zh-CN.json'
 import enUS from '@/i18n/locales/en-US.json'
 import AssetTimeline from '@/components/asset/AssetTimeline.vue'
+import request from '@/api/request'
+import { getAssetChangeHistory } from '@/api/asset'
 
 const i18n = createI18n({ legacy: false, locale: 'zh-CN', messages: { 'zh-CN': zhCN, 'en-US': enUS } })
 
@@ -49,6 +51,7 @@ const TL_KEYS = [
 
 describe('AssetTimeline 变化时间线 (T4.3)', () => {
   beforeEach(() => {
+    vi.clearAllMocks()
     h.state.history = { code: 0, list: [] }
     h.state.vul = { code: 0, list: [] }
     h.state.rejectHistory = false
@@ -140,7 +143,9 @@ describe('AssetTimeline 变化时间线 (T4.3)', () => {
     expect(wrapper.text()).toContain('暂无变化记录')
   })
 
-  test('错误状态：历史接口失败展示重试按钮', async () => {
+  test('历史接口失败后允许重试，恢复后清除错误提示', async ({ onTestFinished }) => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    onTestFinished(() => log.mockRestore())
     h.state.rejectHistory = true
     const wrapper = mounted()
     await flushPromises()
@@ -148,6 +153,108 @@ describe('AssetTimeline 变化时间线 (T4.3)', () => {
     expect(wrapper.vm.error).toBe(true)
     expect(wrapper.find('.tl-state.tl-error').exists()).toBe(true)
     expect(wrapper.text()).toContain('重试')
+    h.state.rejectHistory = false
+    await wrapper.get('.tl-error button').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.tl-error').exists()).toBe(false)
+    expect(wrapper.find('.el-empty').exists()).toBe(true)
+    expect(log).not.toHaveBeenCalled()
+  })
+
+  test('历史及风险分别报错，保留成功来源并可重试', async () => {
+    h.state.history = { code: 0, list: [{ id: 'first', createTime: '2026-01-01' }] }
+    h.state.vul = { code: 500, list: [] }
+    const wrapper = mounted()
+    await flushPromises()
+    expect(wrapper.vm.events).toHaveLength(1)
+    expect(wrapper.text()).toContain('风险历史读取失败')
+    h.state.history = { code: 500 }
+    await wrapper.vm.loadTimeline()
+    expect(wrapper.text()).toContain('资产变更读取失败')
+    expect(wrapper.find('.el-empty').exists()).toBe(false)
+    h.state.vul = { code: 0, list: [{ id: 'a', firstSeenTime: '2026-01-02' }] }
+    await wrapper.vm.loadTimeline()
+    expect(wrapper.vm.events.map(event => event.type)).toEqual(['vuln_found'])
+  })
+
+  test('分别加载第 21 条变更和第 101 条风险，保留修复、重开和再修复', async () => {
+    h.state.history = { code: 0, total: 21, list: Array.from({ length: 20 }, (_, i) => ({ id: 'h' + i, createTime: '2026-01-02' })) }
+    h.state.vul = { code: 0, total: 101, list: Array.from({ length: 100 }, (_, i) => ({ id: 'v' + i, firstSeenTime: '2026-01-02' })) }
+    const wrapper = mounted()
+    await flushPromises()
+    expect(wrapper.vm.hasMore).toBe(true)
+    expect(wrapper.vm.events).toHaveLength(120)
+    h.state.history = { code: 0, page: 2, total: 21, list: [{ id: 'last', createTime: '2026-01-01' }] }
+    h.state.vul = { code: 0, page: 2, total: 101, list: [{
+      id: 'last', firstSeenTime: '2026-01-01', status: 'fixed', fixedAt: '2026-01-05',
+      resolutionEvents: [{ status: 'fixed', at: '2026-01-03' }, { status: 'open', at: '2026-01-04' }, { status: 'fixed', at: '2026-01-05' }],
+    }] }
+    await wrapper.vm.loadMore()
+    expect(wrapper.vm.events).toHaveLength(125)
+    expect(wrapper.vm.events.slice(0, 3).map(event => event.status)).toEqual(['fixed', 'open', 'fixed'])
+    expect(wrapper.vm.hasMore).toBe(false)
+    wrapper.unmount()
+  })
+
+  test.each(['history', 'vul'])('来源 %s 持续不可用时，另一来源独立翻页，失败保留上页并能单独重试', async failed => {
+    const healthy = failed === 'history' ? 'vul' : 'history'
+    const size = healthy === 'history' ? 20 : 100
+    const fetch = healthy === 'history' ? getAssetChangeHistory : request.post
+    const other = healthy === 'history' ? request.post : getAssetChangeHistory
+    h.state[failed] = { code: 500 }
+    h.state[healthy] = { code: 0, total: size + 1, list: Array.from({ length: size }, (_, i) => ({ id: 'record-' + i, createTime: '2026-01-02' })) }
+    const wrapper = mounted()
+    await flushPromises()
+    expect(wrapper.vm.error).toBe(true)
+    expect(wrapper.vm.canLoadMore).toBe(true)
+    h.state[healthy] = { code: 500 }
+    await wrapper.vm.loadMore()
+    expect(wrapper.vm.events).toHaveLength(size)
+    expect(other).toHaveBeenCalledTimes(1)
+    expect(fetch).toHaveBeenCalledTimes(2)
+    h.state[healthy] = { code: 0, page: 2, total: size + 1, list: [{ id: 'last', createTime: '2026-01-01' }] }
+    await wrapper.vm.retryFailed()
+    expect(wrapper.vm.events).toHaveLength(size + 1)
+    expect(wrapper.vm.error).toBe(true)
+    expect(fetch.mock.lastCall.at(-1)).toMatchObject({ page: 2 })
+    h.state[failed] = { code: 0, total: 0, list: [] }
+    await wrapper.vm.retryFailed()
+    expect(fetch).toHaveBeenCalledTimes(3)
+    expect(wrapper.vm.error).toBe(false)
+    expect(wrapper.vm.events).toHaveLength(size + 1)
+    wrapper.unmount()
+  })
+
+  test('续读遇到失权时移除原记录，授权恢复后从头读', async () => {
+    h.state.history = { code: 0, total: 21, list: Array.from({ length: 20 }, (_, i) => ({ id: 'h' + i, createTime: '2026-01-02' })) }
+    const wrapper = mounted()
+    await flushPromises()
+    h.state.history = { code: 403 }
+    await wrapper.vm.loadMore()
+    expect(wrapper.vm.events).toHaveLength(0)
+    h.state.history = { code: 0, total: 1, list: [{ id: 'new', createTime: '2026-01-03' }] }
+    await wrapper.vm.retryFailed()
+    expect(getAssetChangeHistory.mock.lastCall[0].page).toBe(1)
+    expect(wrapper.vm.events).toHaveLength(1)
+    wrapper.unmount()
+  })
+
+  test('资产切换后旧时间线迟到的成功和错误都不能覆盖新记录', async () => {
+    let finishHistory, finishRisk
+    getAssetChangeHistory.mockReturnValueOnce(new Promise(resolve => { finishHistory = resolve }))
+    request.post.mockReturnValueOnce(new Promise(resolve => { finishRisk = resolve }))
+    const wrapper = mounted()
+    h.state.vul = { code: 0, total: 1, list: [{ id: 'b', vulName: 'B-only', createTime: '2026-02-02' }] }
+    await wrapper.setProps({ assetId: 'b', host: 'b.invalid', port: 8443 })
+    await flushPromises()
+    finishHistory({ code: 0, total: 1, list: [{ id: 'a', createTime: '2026-02-01' }] })
+    finishRisk({ code: 500 })
+    await flushPromises()
+    expect(getAssetChangeHistory.mock.lastCall[0]).toMatchObject({ assetId: 'b' })
+    expect(request.post.mock.lastCall[1]).toMatchObject({ host: 'b.invalid', port: 8443 })
+    expect(wrapper.vm.events).toMatchObject([{ name: 'B-only' }])
+    expect(wrapper.vm.error).toBe(false)
+    wrapper.unmount()
   })
 
   test('按时间倒序：较新事件排在前面', async () => {

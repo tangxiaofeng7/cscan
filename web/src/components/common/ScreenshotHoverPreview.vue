@@ -23,7 +23,7 @@
 <script setup>
 import { onBeforeUnmount, ref } from 'vue'
 
-const props = defineProps({
+defineProps({
   src: { type: String, required: true },
   alt: { type: String, default: '' },
 })

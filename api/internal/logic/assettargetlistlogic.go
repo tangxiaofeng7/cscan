@@ -2,8 +2,6 @@ package logic
 
 import (
 	"context"
-	"crypto/sha1"
-	"encoding/hex"
 	"fmt"
 	"strings"
 	"sync/atomic"
@@ -18,12 +16,8 @@ import (
 	"github.com/zeromicro/go-zero/core/logx"
 )
 
-const (
-	assetTargetListCacheTTL = 30 * time.Second
-	// assetTargetDenormMaxAge 决定 list 页触发懒回填的阈值：
-	// 超过此值或字段缺失即重算 exposure+risk 快照。
-	assetTargetDenormMaxAge = 30 * time.Minute
-)
+// 指标快照超过此期限或字段缺失时重算。归档状态和标签每次从数据库读取。
+const assetTargetDenormMaxAge = 30 * time.Minute
 
 type AssetTargetListLogic struct {
 	logx.Logger
@@ -42,23 +36,54 @@ func NewAssetTargetListLogic(ctx context.Context, svcCtx *svc.ServiceContext) *A
 // AssetTargetList 顶层资产（IP/主域名）分页列表。
 func (l *AssetTargetListLogic) AssetTargetList(req *types.AssetTargetListReq) (*types.AssetTargetListResp, error) {
 	req.Page, req.PageSize = normalizeListPage(req.Page, req.PageSize)
+	if req.ReviewTotal != 0 && (req.ReviewTotal < 0 || req.Page != 1 || req.OrgId == "") {
+		return nil, xerr.NewParamError("完整核对须指定组织并从第一页开始")
+	}
 
-	cacheKey := buildAssetTargetListCacheKey(req)
-	// 手动刷新：清掉该 key 的缓存再走 GetOrSet 重建，
-	// 确保刷新按钮拿到的是扫描完成后的最新数量而不是 30s 内的旧快照
-	if req.Refresh {
-		l.svcCtx.QueryCache.Delete(cacheKey)
+	// 组织核对只收窄已有台账，不在核对期间同步或写入。
+	if req.OrgId != "" {
+		if req.Archived || req.Scope != "" || req.Source != "" || req.ScanStatus != "" || req.TargetType != "" || len(req.Labels) > 0 {
+			return nil, xerr.NewParamError("组织核对仅支持当前台账与关键字")
+		}
+		meta := l.svcCtx.GetAssetTargetMetaModel()
+		owners, err := meta.VerifiedTargetOwners(l.ctx, req.OrgId)
+		if err != nil {
+			return nil, xerr.NewServerError("无法核对组织归属")
+		}
+		docs, total, err := meta.FindVerifiedPage(l.ctx, owners, req.Query, req.Page, req.PageSize)
+		if err != nil {
+			return nil, err
+		}
+		list := make([]types.AssetTargetListItem, 0, len(docs))
+		for _, doc := range docs {
+			list = append(list, metaToItem(doc))
+		}
+		ok := len(req.ReviewIDs) == 0
+		if !ok {
+			selected, err := meta.FindByIDs(l.ctx, req.ReviewIDs)
+			if err != nil {
+				return nil, err
+			}
+			ok = owners.Covers(req.ReviewIDs, selected)
+		}
+		var reviewed []string
+		if req.ReviewTotal > 0 {
+			if !ok || total != req.ReviewTotal {
+				return nil, xerr.NewParamError("台账归属或数量已发生变化，请重新核对")
+			}
+			reviewed, err = meta.ReviewedTargetIDs(l.ctx, owners, req.Query, total)
+			if err != nil {
+				return nil, xerr.NewServerError("无法完整核对台账，请重新读取")
+			}
+		}
+		return &types.AssetTargetListResp{ServerTime: time.Now().UnixMilli(), Page: req.Page, PageSize: req.PageSize, ReviewedIDs: reviewed,
+			VerifiedOrgId: req.OrgId, SelectionVerified: ok, List: list, Total: total, Msg: "success"}, nil
 	}
-	cached, cerr := l.svcCtx.QueryCache.GetOrSetWithTTL(cacheKey, assetTargetListCacheTTL, func() (interface{}, error) {
-		return l.buildList(req)
-	})
-	if cerr != nil {
-		l.Logger.Errorf("[AssetTargetList] cache read fail: %v", cerr)
-		return l.buildList(req)
+	if len(req.ReviewIDs) > 0 {
+		return nil, xerr.NewParamError("核对已选记录需要指定组织")
 	}
-	if r, ok := cached.(*types.AssetTargetListResp); ok && r != nil {
-		return r, nil
-	}
+
+	// 其他实例的写入无法清除本进程的整页缓存，空页也可能因恢复记录而改变。
 	return l.buildList(req)
 }
 
@@ -69,18 +94,10 @@ func (l *AssetTargetListLogic) buildList(req *types.AssetTargetListReq) (*types.
 		return nil, xerr.NewParamError(fmt.Sprintf("invalid targetType %q", targetType))
 	}
 
-	// scope → internalNetworkId 转换
-	var internalNetworkId string
-	if req.Scope == "internal" {
-		internalNetworkId = "__notnull__"
-	} else if req.Scope == "external" {
-		internalNetworkId = "__null__"
-	}
-
 	detailLogic := NewAssetTargetDetailLogic(l.ctx, l.svcCtx)
 
 	metaModel := l.svcCtx.GetAssetTargetMetaModel()
-	docs, total, err := metaModel.FindPage(l.ctx, targetType, query, req.Labels, req.Page, req.PageSize, "last_scan_time", req.ScanStatus, req.Source, internalNetworkId)
+	docs, total, err := metaModel.FindPage(l.ctx, targetType, query, req.Labels, req.Page, req.PageSize, "last_scan_time", req.ScanStatus, req.Source, req.Scope, req.Archived)
 	if err != nil {
 		return nil, err
 	}
@@ -88,7 +105,7 @@ func (l *AssetTargetListLogic) buildList(req *types.AssetTargetListReq) (*types.
 	// 扫描流程只写 asset 集合，不落 asset_target_meta；
 	// 周期性（60s 节流）从 asset 反推目标并回填，保证扫描完成后列表可见。
 	if l.trySyncTargetsFromAssets(metaModel) > 0 {
-		docs, total, err = metaModel.FindPage(l.ctx, targetType, query, req.Labels, req.Page, req.PageSize, "last_scan_time", req.ScanStatus, req.Source, internalNetworkId)
+		docs, total, err = metaModel.FindPage(l.ctx, targetType, query, req.Labels, req.Page, req.PageSize, "last_scan_time", req.ScanStatus, req.Source, req.Scope, req.Archived)
 		if err != nil {
 			return nil, err
 		}
@@ -97,60 +114,14 @@ func (l *AssetTargetListLogic) buildList(req *types.AssetTargetListReq) (*types.
 	list := make([]types.AssetTargetListItem, 0, len(docs))
 	for i := range docs {
 		d := &docs[i]
-		if model.NeedsRefresh(d, assetTargetDenormMaxAge) {
-			l.refreshDenormalized(detailLogic, d)
+		if req.Refresh || len(d.SnapshotAt) < 3 || len(d.SnapshotFailed) > 0 || model.NeedsRefresh(d, assetTargetDenormMaxAge) {
+			detailLogic.refreshSnapshot(d, true)
 		}
 		list = append(list, metaToItem(*d))
 	}
 	return &types.AssetTargetListResp{
-		Code: 0, Msg: "success", Page: req.Page, PageSize: req.PageSize, Total: total, List: list,
+		ServerTime: time.Now().UnixMilli(), Code: 0, Msg: "success", Page: req.Page, PageSize: req.PageSize, Total: total, List: list,
 	}, nil
-}
-
-// refreshDenormalized 复用 detail logic 的 computeExposure/computeRisk 重新算,
-// 把 snapshot 写回 meta 集合并覆盖入参 doc 的内联字段，供本次响应返回最新值。
-// UpdateDenormalizedWithServices 失败仅记日志，不影响本次响应（保持内存副本已刷新）。
-func (l *AssetTargetListLogic) refreshDenormalized(dl *AssetTargetDetailLogic, d *model.AssetTargetMeta) {
-	tType := model.AssetTargetType(d.TargetType)
-	exp := dl.computeExposure(tType, d.TargetValue)
-	risk := dl.computeRisk(tType, d.TargetValue)
-	totalSvc := dl.computeTotalAssetServices(tType, d.TargetValue)
-
-	expSnap := model.ExposureSnapshot{
-		Subdomains:  exp.Subdomains,
-		Ips:         exp.Ips,
-		Ports:       exp.Ports,
-		Sites:       exp.Sites,
-		Icons:       exp.Icons,
-		Apps:        exp.Apps,
-		Dirs:        exp.Dirs,
-		Js:          exp.Js,
-		Screenshots: exp.Screenshots,
-	}
-	riskSnap := model.RiskSnapshot{
-		SensitiveInfo: risk.SensitiveInfo,
-		SensitiveDir:  risk.SensitiveDir,
-		VulnHigh:      risk.VulnHigh,
-		VulnTotal:     risk.VulnTotal,
-	}
-	if err := l.svcCtx.GetAssetTargetMetaModel().UpdateDenormalizedWithServices(l.ctx, d.Id, expSnap, riskSnap, totalSvc); err != nil {
-		l.Logger.Errorf("[AssetTargetList] UpdateDenormalizedWithServices id=%s fail: %v", d.Id, err)
-	}
-	d.ExposureSubdomains = expSnap.Subdomains
-	d.ExposureIps = expSnap.Ips
-	d.ExposurePorts = expSnap.Ports
-	d.ExposureSites = expSnap.Sites
-	d.ExposureIcons = expSnap.Icons
-	d.ExposureApps = expSnap.Apps
-	d.ExposureDirs = expSnap.Dirs
-	d.ExposureJs = expSnap.Js
-	d.ExposureScreenshots = expSnap.Screenshots
-	d.RiskSensitiveInfo = riskSnap.SensitiveInfo
-	d.RiskSensitiveDir = riskSnap.SensitiveDir
-	d.RiskVulnHigh = riskSnap.VulnHigh
-	d.RiskVulnTotal = riskSnap.VulnTotal
-	d.RiskUpdatedAt = time.Now()
-	d.TotalAssetServices = totalSvc
 }
 
 func metaToItem(m model.AssetTargetMeta) types.AssetTargetListItem {
@@ -159,19 +130,24 @@ func metaToItem(m model.AssetTargetMeta) types.AssetTargetListItem {
 		labels = []string{}
 	}
 	return types.AssetTargetListItem{
-		Id:                 m.Id,
-		TargetType:         m.TargetType,
-		TargetValue:        m.TargetValue,
-		Labels:             labels,
-		Memo:               m.Memo,
-		ColorTag:           m.ColorTag,
-		ScanStatus:         m.ScanStatus,
-		Source:             m.Source,
-		InternalNetworkId:  m.InternalNetworkId,
-		TotalAssetServices: m.TotalAssetServices,
-		LastScanTime:       tsMilli(m.LastScanTime),
-		FirstSeen:          tsMilli(m.FirstSeenTime),
-		TaskCount:          m.TaskCount,
+		Id:                   m.Id,
+		TargetType:           m.TargetType,
+		TargetValue:          m.TargetValue,
+		Labels:               labels,
+		Memo:                 m.Memo,
+		ColorTag:             m.ColorTag,
+		Archived:             m.Archived,
+		Registration:         m.Registration,
+		RegistrationRevision: m.RegistrationRevision,
+		RelatedTaskStatus:    m.RelatedTaskStatus,
+		Snapshot:             inventorySnapshots(&m),
+		ScanStatus:           "unknown",
+		Source:               m.Source,
+		InternalNetworkId:    m.InternalNetworkId,
+		TotalAssetServices:   m.TotalAssetServices,
+		LastScanTime:         tsMilli(m.LastScanTime),
+		FirstSeen:            tsMilli(m.FirstSeenTime),
+		TaskCount:            m.TaskCount,
 
 		ExposureSubdomains:  m.ExposureSubdomains,
 		ExposureIps:         m.ExposureIps,
@@ -226,7 +202,7 @@ func (l *AssetTargetListLogic) syncTargetsFromAssets(metaModel *model.AssetTarge
 	rows, err := assetModel.AggregateGroupByDomain(l.ctx)
 	if err != nil || len(rows) == 0 {
 		if err != nil {
-			l.Logger.Errorf("[AssetTargetList] syncTargetsFromAssets aggregate fail: %v", err)
+			l.Logger.Errorf("[AssetTargetList] syncTargetsFromAssets aggregate fail: %T", err)
 		}
 		return 0
 	}
@@ -269,9 +245,6 @@ func (l *AssetTargetListLogic) syncTargetsFromAssets(metaModel *model.AssetTarge
 		}
 	}
 
-	// 从最近的 maintask 推导每个目标的扫描状态（最新任务优先）
-	scanStatusByTarget := l.buildScanStatusByTarget()
-
 	synced := 0
 	for _, t := range acc {
 		if t.firstSeen.IsZero() {
@@ -285,12 +258,11 @@ func (l *AssetTargetListLogic) syncTargetsFromAssets(metaModel *model.AssetTarge
 			TargetType:    string(t.tType),
 			TargetValue:   t.value,
 			Source:        "auto",
-			ScanStatus:    scanStatusByTarget[t.value],
 			FirstSeenTime: t.firstSeen,
 			LastScanTime:  t.lastScan,
 		}
 		if err := metaModel.Upsert(l.ctx, doc); err != nil {
-			l.Logger.Errorf("[AssetTargetList] sync upsert %s fail: %v", doc.Id, err)
+			l.Logger.Errorf("[AssetTargetList] sync upsert fail: %T", err)
 			continue
 		}
 		synced++
@@ -299,72 +271,4 @@ func (l *AssetTargetListLogic) syncTargetsFromAssets(metaModel *model.AssetTarge
 		l.Logger.Infof("[AssetTargetList] synced %d targets from assets", synced)
 	}
 	return synced
-}
-
-// buildScanStatusByTarget 遍历最近的 maintask（update_time 倒序），
-// 按任务 Target 字段中的目标 token 建立目标 → 扫描状态映射，首个命中即最新任务。
-func (l *AssetTargetListLogic) buildScanStatusByTarget() map[string]string {
-	statusByTarget := make(map[string]string)
-	taskModel := l.svcCtx.GetMainTaskModel()
-	if taskModel == nil {
-		return statusByTarget
-	}
-	tasks, err := taskModel.FindRecent(l.ctx, 200)
-	if err != nil {
-		l.Logger.Errorf("[AssetTargetList] FindRecent fail: %v", err)
-		return statusByTarget
-	}
-	for _, tg := range tasks {
-		status := mapTaskStatusToScan(tg.Status)
-		if status == "" {
-			continue
-		}
-		for _, tok := range strings.FieldsFunc(tg.Target, func(r rune) bool {
-			return r == '\n' || r == '\r' || r == ',' || r == ';' || r == ' ' || r == '\t'
-		}) {
-			tok = strings.TrimSpace(tok)
-			if tok == "" {
-				continue
-			}
-			if _, exists := statusByTarget[tok]; !exists {
-				statusByTarget[tok] = status
-			}
-		}
-	}
-	return statusByTarget
-}
-
-// mapTaskStatusToScan 把 maintask 状态映射为 meta 的 scanStatus
-// （pending/in_progress/completed/failed/cancelled）。
-func mapTaskStatusToScan(status string) string {
-	switch status {
-	case model.TaskStatusCreated, model.TaskStatusPending, model.TaskStatusPaused:
-		return "pending"
-	case model.TaskStatusStarted:
-		return "in_progress"
-	case model.TaskStatusSuccess:
-		return "completed"
-	case model.TaskStatusFailure:
-		return "failed"
-	case model.TaskStatusRevoked, model.TaskStatusStopped:
-		return "cancelled"
-	default:
-		return ""
-	}
-}
-
-func buildAssetTargetListCacheKey(req *types.AssetTargetListReq) string {
-	labelsHash := sha1.Sum([]byte(strings.Join(req.Labels, ",")))
-	queryHash := sha1.Sum([]byte(strings.TrimSpace(req.Query)))
-	// FindPage 实际参与的过滤字段必须全部进 key，
-	// 否则切换 scanStatus/scope/source 筛选会命中同 key 的串数据缓存
-	return fmt.Sprintf("asset_target_list:%s:%s:%s:%s:%s:%s:%d:%d",
-		strings.TrimSpace(req.TargetType),
-		hex.EncodeToString(queryHash[:6]),
-		hex.EncodeToString(labelsHash[:6]),
-		strings.TrimSpace(req.ScanStatus),
-		strings.TrimSpace(req.Scope),
-		strings.TrimSpace(req.Source),
-		req.Page, req.PageSize,
-	)
 }

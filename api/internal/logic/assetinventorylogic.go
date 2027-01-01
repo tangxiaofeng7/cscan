@@ -44,8 +44,8 @@ func (l *AssetInventoryLogic) buildInventoryFilter(req *types.AssetInventoryReq)
 	}
 
 	// 搜索关键词
-	if req.Query != "" {
-		q := regexp.QuoteMeta(req.Query)
+	if query := strings.TrimSpace(req.Query); query != "" {
+		q := regexp.QuoteMeta(query)
 		filter["$or"] = []bson.M{
 			{"host": bson.M{"$regex": q, "$options": "i"}},
 			{"title": bson.M{"$regex": q, "$options": "i"}},
@@ -124,22 +124,18 @@ func (l *AssetInventoryLogic) buildInventoryFilter(req *types.AssetInventoryReq)
 
 	// 仅显示已识别（有指纹/技术栈）或已截图（有截图/图标）的资产
 	if req.RequireRecognitionOrShot {
+		// $ne also matches missing fields. Require a nonempty string, including
+		// at least one actual label when the stored field is an array.
 		appendAndFilter(bson.M{"$or": []bson.M{
-			{"screenshot": bson.M{"$ne": ""}},
-			{"icon_hash": bson.M{"$ne": ""}},
-			{"fingerprints": bson.M{"$exists": true, "$ne": bson.M{}}},
-			{"app": bson.M{"$exists": true, "$ne": bson.M{}}},
+			{"screenshot": bson.M{"$gt": ""}},
+			{"icon_hash": bson.M{"$gt": ""}},
+			{"fingerprints": bson.M{"$elemMatch": bson.M{"$gt": ""}}},
+			{"app": bson.M{"$elemMatch": bson.M{"$gt": ""}}},
 		}})
 	}
 
 	if req.WebOnly {
-		appendAndFilter(bson.M{"$or": bson.A{
-			bson.M{"is_http": true},
-			bson.M{"service": bson.M{"$in": bson.A{"http", "https"}}},
-			bson.M{"title": bson.M{"$exists": true, "$ne": ""}},
-			bson.M{"screenshot": bson.M{"$exists": true, "$ne": ""}},
-		}})
-		appendAndFilter(bson.M{"port": bson.M{"$gt": 0}})
+		appendAndFilter(siteRecordFilter(nil))
 	}
 	if req.HasIcon {
 		appendAndFilter(bson.M{"icon_hash": bson.M{"$exists": true, "$nin": bson.A{"", nil}}})
@@ -151,8 +147,8 @@ func (l *AssetInventoryLogic) buildInventoryFilter(req *types.AssetInventoryReq)
 	return filter
 }
 
-// convertAssetToInventoryItem 将 Asset 模型转换为清单展示项
-func convertAssetToInventoryItem(asset model.Asset) types.AssetInventoryItem {
+// AssetInventoryItem 将 Asset 模型转换为清单展示项
+func AssetInventoryItem(asset model.Asset) types.AssetInventoryItem {
 	ip := ""
 	var ips []string
 	if len(asset.Ip.IpV4) > 0 {
@@ -192,6 +188,7 @@ func convertAssetToInventoryItem(asset model.Asset) types.AssetInventoryItem {
 		LastUpdated:     formatTimeAgo(asset.UpdateTime),
 		FirstSeen:       asset.CreateTime.Local().Format("2006-01-02 15:04:05"),
 		LastUpdatedFull: asset.UpdateTime.Local().Format("2006-01-02 15:04:05"),
+		UpdatedAtMs:     tsMilli(asset.UpdateTime),
 		Screenshot:      asset.Screenshot,
 		IconHash:        asset.IconHash,
 		IconHashBytes:   iconHashBytes,
@@ -221,13 +218,13 @@ func (l *AssetInventoryLogic) AssetInventory(req *types.AssetInventoryReq) (resp
 	assetModel := l.svcCtx.GetAssetModel()
 	total, assets, err := assetModel.AggregateInventoryPaged(l.ctx, filter, skip, limit, sortField)
 	if err != nil {
-		l.Logger.Errorf("[AssetInventory] AggregateInventoryPaged 失败: %v", err)
+		l.Logger.Errorf("[AssetInventory] AggregateInventoryPaged 失败: %T", err)
 		return &types.AssetInventoryResp{Code: 500, Msg: "查询失败"}, nil
 	}
 
 	resultItems := make([]types.AssetInventoryItem, 0, len(assets))
 	for _, asset := range assets {
-		resultItems = append(resultItems, convertAssetToInventoryItem(asset))
+		resultItems = append(resultItems, AssetInventoryItem(asset))
 	}
 	l.attachInventoryTLSSummaries(resultItems)
 
@@ -246,7 +243,18 @@ func (l *AssetInventoryLogic) attachInventoryTLSSummaries(items []types.AssetInv
 	if len(items) == 0 {
 		return
 	}
+	rows := make([]*types.AssetInventoryItem, len(items))
+	for i := range items {
+		rows[i] = &items[i]
+	}
+	if err := AttachInventoryTLSSummaries(l.ctx, l.svcCtx.GetCertModel(), rows, nil); err != nil {
+		l.Logger.Errorf("[AssetInventory] 查询当前页 TLS 证书失败: %T", err)
+	}
+}
 
+// AttachInventoryTLSSummaries selects the latest certificate per endpoint.
+// A caller with restricted visibility must pass its certificate scope.
+func AttachInventoryTLSSummaries(ctx context.Context, certModel *model.CertModel, items []*types.AssetInventoryItem, scope bson.M) error {
 	endpointFilters := make(bson.A, 0, len(items))
 	seenEndpoints := make(map[string]struct{}, len(items))
 	for _, item := range items {
@@ -254,6 +262,8 @@ func (l *AssetInventoryLogic) attachInventoryTLSSummaries(items []types.AssetInv
 		if host == "" || item.Port <= 0 {
 			continue
 		}
+		// Only a successful lookup may turn this into a missing certificate.
+		item.TLS = &types.AssetInventoryTLSSummary{Status: "unavailable"}
 		key := inventoryTLSKey(host, item.Port)
 		if _, exists := seenEndpoints[key]; exists {
 			continue
@@ -261,21 +271,19 @@ func (l *AssetInventoryLogic) attachInventoryTLSSummaries(items []types.AssetInv
 		seenEndpoints[key] = struct{}{}
 		endpointFilters = append(endpointFilters, bson.M{"host": host, "port": item.Port})
 	}
-	if len(endpointFilters) == 0 {
-		return
+	if len(endpointFilters) == 0 || certModel == nil {
+		return nil
 	}
-
-	certModel := l.svcCtx.GetCertModel()
-	if certModel == nil {
-		return
+	filter := bson.M{"$or": endpointFilters}
+	if len(scope) > 0 {
+		filter = bson.M{"$and": bson.A{scope, filter}}
 	}
-	certs, err := certModel.Find(l.ctx, bson.M{"$or": endpointFilters}, options.Find().SetSort(bson.D{
-		{Key: "update_time", Value: -1},
-		{Key: "_id", Value: -1},
-	}))
+	opts := options.Find().SetSort(inventoryCertificateOrder()).SetProjection(bson.M{
+		"host": 1, "port": 1, "subject.common_name": 1, "issuer.organization": 1, "not_after": 1, "is_self_signed": 1,
+	})
+	certs, err := certModel.Find(ctx, filter, opts)
 	if err != nil {
-		l.Logger.Errorf("[AssetInventory] 查询当前页 TLS 证书失败: %v", err)
-		return
+		return err
 	}
 
 	now := time.Now()
@@ -285,22 +293,23 @@ func (l *AssetInventoryLogic) attachInventoryTLSSummaries(items []types.AssetInv
 		if _, exists := summaries[key]; exists {
 			continue
 		}
-		notAfter := int64(0)
-		if !cert.NotAfter.IsZero() {
-			notAfter = cert.NotAfter.UnixMilli()
-		}
 		summaries[key] = &types.AssetInventoryTLSSummary{
 			SubjectCN:  cert.Subject.CommonName,
 			IssuerOrg:  cert.Issuer.Organization,
-			NotAfter:   notAfter,
+			NotAfter:   tsMilli(cert.NotAfter),
 			Status:     inventoryTLSStatus(cert.NotAfter, now),
 			SelfSigned: cert.IsSelfSigned,
 		}
 	}
 
-	for index := range items {
-		items[index].TLS = summaries[inventoryTLSKey(items[index].Host, items[index].Port)]
+	for _, item := range items {
+		item.TLS = summaries[inventoryTLSKey(item.Host, item.Port)]
 	}
+	return nil
+}
+
+func inventoryCertificateOrder() bson.D {
+	return bson.D{{Key: "update_time", Value: -1}, {Key: "_id", Value: -1}}
 }
 
 func inventoryTLSKey(host string, port int) string {
@@ -309,9 +318,11 @@ func inventoryTLSKey(host string, port int) string {
 
 func inventoryTLSStatus(notAfter, now time.Time) string {
 	switch {
-	case !notAfter.IsZero() && notAfter.Before(now):
+	case notAfter.IsZero():
+		return "unknown"
+	case notAfter.Before(now):
 		return "expired"
-	case !notAfter.IsZero() && notAfter.Before(now.Add(30*24*time.Hour)):
+	case notAfter.Before(now.Add(30 * 24 * time.Hour)):
 		return "expiring"
 	default:
 		return "valid"

@@ -9,28 +9,7 @@
  * @returns {string} 正确格式的 data URI 或空字符串
  */
 export function getScreenshotDataUrl(screenshot) {
-  if (!screenshot) {
-    return ''
-  }
-
-  // 如果已经是完整的 data URI，直接返回
-  if (screenshot.startsWith('data:image/')) {
-    return screenshot
-  }
-
-  // 如果是纯 base64 字符串，添加 data URI 前缀
-  // 默认假设是 JPEG 格式（最常见）
-  if (screenshot.match(/^[A-Za-z0-9+/=]+$/)) {
-    return `data:image/jpeg;base64,${screenshot}`
-  }
-
-  // 如果以 / 开头，可能是 base64 数据（JPEG 通常以 /9j/ 开头）
-  if (screenshot.startsWith('/9j/') || screenshot.startsWith('iVBOR')) {
-    return `data:image/jpeg;base64,${screenshot}`
-  }
-
-  // 其他情况，尝试作为 JPEG 处理
-  return `data:image/jpeg;base64,${screenshot}`
+  return formatScreenshotUrl(screenshot)
 }
 
 /**
@@ -71,13 +50,16 @@ export function detectImageFormat(base64Data) {
  * @returns {string} 完整的 data URI
  */
 export function formatScreenshotUrl(screenshot) {
+  if (typeof screenshot !== 'string') return ''
+  screenshot = screenshot.trim()
   if (!screenshot) {
     return ''
   }
 
   // 如果已经是完整的 data URI
-  if (screenshot.startsWith('data:image/')) {
-    return screenshot
+  if (/^data:image\//i.test(screenshot)) {
+    const comma = screenshot.indexOf(',')
+    return comma >= 0 && comma < screenshot.length - 1 ? screenshot : ''
   }
 
   // 检测图片格式

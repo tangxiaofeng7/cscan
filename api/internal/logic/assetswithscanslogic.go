@@ -6,7 +6,6 @@ import (
 
 	"cscan/api/internal/svc"
 	"cscan/api/internal/types"
-	"cscan/internal/model"
 
 	"go.mongodb.org/mongo-driver/bson"
 )
@@ -45,10 +44,10 @@ func (l *AssetsWithScansLogic) AssetsWithScans(req *types.AssetsWithScansReq) (r
 	}
 
 	// Create asset service and fetch assets with scan summaries
-	assetService := svc.NewAssetService(l.svcCtx.MongoClient.Database(l.svcCtx.Config.Mongo.DbName))
+	assetService := svc.NewAssetService(l.svcCtx.MongoDB)
 
-	// L-2 修复：分页参数钳制（page>=1, 1<=pageSize<=100）
-	req.Page, req.PageSize = model.NormalizePage(req.Page, req.PageSize)
+	// Zero disables pagination in the model. Apply HTTP defaults first.
+	req.Page, req.PageSize = normalizeListPage(req.Page, req.PageSize)
 	assetReq := &svc.GetAssetListReq{
 		Filter:    filter,
 		Page:      req.Page,
@@ -73,7 +72,6 @@ func (l *AssetsWithScansLogic) AssetsWithScans(req *types.AssetsWithScansReq) (r
 			Service:    assetWithSummary.Asset.Service,
 			Title:      assetWithSummary.Asset.Title,
 			App:        assetWithSummary.Asset.App,
-			Screenshot: assetWithSummary.Asset.Screenshot,
 			CreateTime: assetWithSummary.Asset.CreateTime.Format("2006-01-02 15:04:05"),
 			UpdateTime: assetWithSummary.Asset.UpdateTime.Format("2006-01-02 15:04:05"),
 		}

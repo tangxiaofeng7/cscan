@@ -1,6 +1,8 @@
 <template>
   <el-select
+    clearable
     :model-value="modelValue"
+    :aria-label="$t('asset.targetView.allStatuses')"
     :placeholder="$t('asset.targetView.allStatuses')"
     class="target-filter-select"
     @update:model-value="handleChange"
@@ -23,7 +25,7 @@
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 
-const props = defineProps({
+defineProps({
   modelValue: { type: String, default: '' },
 })
 
@@ -33,7 +35,8 @@ const { t } = useI18n()
 
 // 对齐 open-asm 色板：Pending 黄 / In Progress 紫 / Completed 绿 / Failed 红 / Cancelled 灰
 const options = computed(() => [
-  { value: 'unscanned', label: t('asset.targetView.statusUnscanned'), color: '#9ca3af' },
+  { value: 'partial', label: t('task.partial'), color: '#d99016' },
+  { value: 'unknown', label: t('task.unknown'), color: '#9ca3af' },
   { value: 'pending', label: t('asset.targetView.statusPending'), color: '#eab308' },
   { value: 'in_progress', label: t('asset.targetView.statusInProgress'), color: '#a855f7' },
   { value: 'completed', label: t('asset.targetView.statusCompleted'), color: '#22c55e' },
@@ -42,26 +45,13 @@ const options = computed(() => [
 ])
 
 function handleChange(val) {
-  emit('update:modelValue', val)
+  emit('update:modelValue', val || '')
 }
 </script>
 
 <style scoped lang="scss">
-// 对齐 open-asm SelectTrigger：border-dashed text-xs 小号下拉
 .target-filter-select {
   width: 130px;
-
-  :deep(.el-select__wrapper) {
-    min-height: 28px;
-    font-size: 12px;
-    border: 1px dashed var(--el-border-color);
-    box-shadow: none !important;
-    background: transparent;
-  }
-
-  :deep(.el-select__wrapper.is-hovering) {
-    border-color: var(--el-color-primary);
-  }
 }
 
 .filter-option {

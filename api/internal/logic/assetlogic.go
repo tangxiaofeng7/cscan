@@ -3,9 +3,12 @@ package logic
 import (
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"fmt"
 	"net"
+	"net/netip"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -19,6 +22,8 @@ import (
 
 	"github.com/zeromicro/go-zero/core/logx"
 	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/bson/primitive"
+	"go.mongodb.org/mongo-driver/mongo"
 )
 
 // isValidImageBytes 检查二进制数据是否为有效的图片格式（通过魔数判断）
@@ -76,16 +81,6 @@ func cleanAppName(app string) string {
 	return strings.TrimSpace(re.ReplaceAllString(app, ""))
 }
 
-// sortAssetsByTime 按时间排序资产
-func sortAssetsByTime(assets []model.Asset, byUpdateTime bool) {
-	sort.Slice(assets, func(i, j int) bool {
-		if byUpdateTime {
-			return assets[i].UpdateTime.After(assets[j].UpdateTime)
-		}
-		return assets[i].CreateTime.After(assets[j].CreateTime)
-	})
-}
-
 // sortMapToStatItems 将 map 转换为排序后的 StatItem 列表
 func sortMapToStatItems(m map[string]int, limit int) []types.StatItem {
 	type kv struct {
@@ -97,6 +92,9 @@ func sortMapToStatItems(m map[string]int, limit int) []types.StatItem {
 		sorted = append(sorted, kv{k, v})
 	}
 	sort.Slice(sorted, func(i, j int) bool {
+		if sorted[i].Value == sorted[j].Value {
+			return sorted[i].Key < sorted[j].Key
+		}
 		return sorted[i].Value > sorted[j].Value
 	})
 
@@ -121,6 +119,9 @@ func sortMapToStatItemsInt(m map[int]int, limit int) []types.StatItem {
 		sorted = append(sorted, kv{k, v})
 	}
 	sort.Slice(sorted, func(i, j int) bool {
+		if sorted[i].Value == sorted[j].Value {
+			return sorted[i].Key < sorted[j].Key
+		}
 		return sorted[i].Value > sorted[j].Value
 	})
 
@@ -130,26 +131,6 @@ func sortMapToStatItemsInt(m map[int]int, limit int) []types.StatItem {
 			break
 		}
 		result = append(result, types.StatItem{Name: strconv.Itoa(item.Key), Count: item.Value})
-	}
-	return result
-}
-
-// sortIconHashMap 将 IconHash map 转换为排序后的列表
-func sortIconHashMap(m map[string]*types.IconHashStatItem, limit int) []types.IconHashStatItem {
-	var sorted []*types.IconHashStatItem
-	for _, v := range m {
-		sorted = append(sorted, v)
-	}
-	sort.Slice(sorted, func(i, j int) bool {
-		return sorted[i].Count > sorted[j].Count
-	})
-
-	result := make([]types.IconHashStatItem, 0, limit)
-	for i, item := range sorted {
-		if i >= limit {
-			break
-		}
-		result = append(result, *item)
 	}
 	return result
 }
@@ -236,7 +217,11 @@ func NewAssetListLogic(ctx context.Context, svcCtx *svc.ServiceContext) *AssetLi
 }
 
 func (l *AssetListLogic) AssetList(req *types.AssetListReq) (resp *types.AssetListResp, err error) {
-	req.Page, req.PageSize = model.NormalizePage(req.Page, req.PageSize)
+	// 外部请求的零值沿用接口默认值，不能触发模型层的全量查询。
+	if req.PageSize <= 0 {
+		req.PageSize = 20
+	}
+	req.Page, req.PageSize = normalizeListPage(req.Page, req.PageSize)
 	l.Logger.Infof("AssetList查询: page=%d, pageSize=%d", req.Page, req.PageSize)
 
 	// 构建查询条件
@@ -320,6 +305,7 @@ func (l *AssetListLogic) AssetList(req *types.AssetListReq) (resp *types.AssetLi
 	if req.OrgId != "" {
 		filter["org_id"] = req.OrgId
 	}
+	filter = constrainTokenRows(l.ctx, filter)
 
 	var total int64
 	var assets []model.Asset
@@ -345,8 +331,10 @@ func (l *AssetListLogic) AssetList(req *types.AssetListReq) (resp *types.AssetLi
 		return &types.AssetListResp{Code: 500, Msg: "查询失败"}, nil
 	}
 
-	// 构建组织ID到名称的映射（走带缓存版的 LoadOrgMap，避免每次 list 都全表加载 organization）
-	orgNameMap := common.LoadOrgMap(l.ctx, l.svcCtx)
+	orgNameMap, err := common.LoadAssetOrgMap(l.ctx, l.svcCtx, assets)
+	if err != nil {
+		return &types.AssetListResp{Code: xerr.ServerError, Msg: "组织信息查询失败", List: []types.Asset{}}, nil
+	}
 
 	// 转换响应
 	list := make([]types.Asset, 0, len(assets))
@@ -373,17 +361,6 @@ func (l *AssetListLogic) AssetList(req *types.AssetListReq) (resp *types.AssetLi
 					Location: ipv6.Location,
 				})
 			}
-		}
-
-		// 获取组织名称
-		orgName := ""
-		if a.OrgId != "" {
-			if name, ok := orgNameMap[a.OrgId]; ok {
-				orgName = name
-			}
-			l.Logger.Infof("Asset %s:%d has orgId=%s, orgName=%s", a.Host, a.Port, a.OrgId, orgName)
-		} else {
-			l.Logger.Infof("Asset %s:%d has NO orgId", a.Host, a.Port)
 		}
 
 		// 将 IconHashBytes 转换为 base64（仅当是有效图片数据时）
@@ -421,7 +398,7 @@ func (l *AssetListLogic) AssetList(req *types.AssetListReq) (resp *types.AssetLi
 			FirstSeenTaskId:      a.FirstSeenTaskId,
 			// 组织信息
 			OrgId:   a.OrgId,
-			OrgName: orgName,
+			OrgName: orgNameMap[a.OrgId],
 			// 新增字段 - 风险评分
 			RiskScore: a.RiskScore,
 			RiskLevel: a.RiskLevel,
@@ -454,25 +431,7 @@ func (l *AssetStatLogic) AssetStat(req *types.AssetStatReq) (resp *types.AssetSt
 	if req == nil {
 		req = &types.AssetStatReq{}
 	}
-	targetID := strings.TrimSpace(req.TargetId)
-	cacheKey := "asset_stat"
-	if targetID != "" {
-		cacheKey += ":" + targetID
-	}
-	cached, cacheErr := l.svcCtx.QueryCache.GetOrSetWithTTL(cacheKey, 60*time.Second, func() (interface{}, error) {
-		return l.loadAssetStat(targetID)
-	})
-	if cacheErr != nil {
-		return l.loadAssetStat(targetID)
-	}
-	if r, ok := cached.(*types.AssetStatResp); ok {
-		return r, nil
-	}
-	return l.loadAssetStat(targetID)
-}
-
-func (l *AssetStatLogic) loadAssetStat(targetID string) (*types.AssetStatResp, error) {
-	attackSurfaceData, err := buildAttackSurfaceStatData(l.ctx, l.svcCtx, targetID)
+	attackSurfaceData, err := buildAttackSurfaceStatData(l.ctx, l.svcCtx, req.TargetId)
 	if err != nil {
 		return nil, err
 	}
@@ -500,12 +459,7 @@ func NewAssetDeleteLogic(ctx context.Context, svcCtx *svc.ServiceContext) *Asset
 }
 
 func (l *AssetDeleteLogic) AssetDelete(req *types.AssetDeleteReq) (resp *types.BaseResp, err error) {
-	assetModel := l.svcCtx.GetAssetModel()
-	err = assetModel.Delete(l.ctx, req.Id)
-	if err != nil {
-		return &types.BaseResp{Code: 500, Msg: "删除失败"}, nil
-	}
-	return &types.BaseResp{Code: 0, Msg: "删除成功"}, nil
+	return deleteAssetSelection(l.ctx, l.svcCtx, []string{req.Id}, bson.M{}, "资产"), nil
 }
 
 // AssetBatchDeleteLogic 批量删除
@@ -528,172 +482,7 @@ func (l *AssetBatchDeleteLogic) AssetBatchDelete(req *types.AssetBatchDeleteReq)
 		return &types.BaseResp{Code: 400, Msg: "请选择要删除的资产"}, nil
 	}
 
-	assetModel := l.svcCtx.GetAssetModel()
-	deleted, err := assetModel.BatchDelete(l.ctx, req.Ids)
-	if err != nil {
-		return &types.BaseResp{Code: 500, Msg: "删除失败"}, nil
-	}
-	return &types.BaseResp{Code: 0, Msg: "成功删除 " + strconv.FormatInt(deleted, 10) + " 条资产"}, nil
-}
-
-// AssetClearLogic 清空资产
-type AssetClearLogic struct {
-	logx.Logger
-	ctx    context.Context
-	svcCtx *svc.ServiceContext
-}
-
-func NewAssetClearLogic(ctx context.Context, svcCtx *svc.ServiceContext) *AssetClearLogic {
-	return &AssetClearLogic{
-		Logger: logx.WithContext(ctx),
-		ctx:    ctx,
-		svcCtx: svcCtx,
-	}
-}
-
-func (l *AssetClearLogic) AssetClear() (resp *types.BaseResp, err error) {
-	assetModel := l.svcCtx.GetAssetModel()
-	deleted, err := assetModel.Clear(l.ctx)
-	if err != nil {
-		return &types.BaseResp{Code: 500, Msg: "清空资产失败"}, nil
-	}
-
-	// 清空对应的资产历史表
-	historyModel := l.svcCtx.GetAssetHistoryModel()
-	historyModel.Clear(l.ctx)
-
-	// 失效 stat 缓存
-	l.svcCtx.QueryCache.Delete("asset_stat")
-
-	return &types.BaseResp{Code: 0, Msg: "成功清空 " + strconv.FormatInt(deleted, 10) + " 条资产"}, nil
-}
-
-// DomainClearLogic 清空域名
-type DomainClearLogic struct {
-	logx.Logger
-	ctx    context.Context
-	svcCtx *svc.ServiceContext
-}
-
-func NewDomainClearLogic(ctx context.Context, svcCtx *svc.ServiceContext) *DomainClearLogic {
-	return &DomainClearLogic{
-		Logger: logx.WithContext(ctx),
-		ctx:    ctx,
-		svcCtx: svcCtx,
-	}
-}
-
-func (l *DomainClearLogic) DomainClear() (resp *types.BaseResp, err error) {
-	assetModel := model.NewAssetModel(l.svcCtx.MongoDB)
-	filter := bson.M{
-		"$or": []bson.M{
-			{"category": "domain"},
-			{"domain": bson.M{"$exists": true, "$ne": ""}},
-			{"source": "subfinder"},
-		},
-	}
-	deleted, _ := assetModel.DeleteByFilter(l.ctx, filter)
-
-	return &types.BaseResp{Code: 0, Msg: "成功清空 " + strconv.FormatInt(deleted, 10) + " 个域名"}, nil
-}
-
-// IPClearLogic 清空 IP
-type IPClearLogic struct {
-	logx.Logger
-	ctx    context.Context
-	svcCtx *svc.ServiceContext
-}
-
-func NewIPClearLogic(ctx context.Context, svcCtx *svc.ServiceContext) *IPClearLogic {
-	return &IPClearLogic{
-		Logger: logx.WithContext(ctx),
-		ctx:    ctx,
-		svcCtx: svcCtx,
-	}
-}
-
-func (l *IPClearLogic) IPClear() (resp *types.BaseResp, err error) {
-	assetModel := model.NewAssetModel(l.svcCtx.MongoDB)
-	filter := bson.M{
-		"$and": []bson.M{
-			{"host": bson.M{"$exists": true, "$ne": ""}},
-			{"host": bson.M{"$regex": `^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$`}},
-		},
-	}
-	deleted, _ := assetModel.DeleteByFilter(l.ctx, filter)
-
-	return &types.BaseResp{Code: 0, Msg: "成功清空 " + strconv.FormatInt(deleted, 10) + " 个 IP"}, nil
-}
-
-// SiteClearLogic 清空站点
-type SiteClearLogic struct {
-	logx.Logger
-	ctx    context.Context
-	svcCtx *svc.ServiceContext
-}
-
-func NewSiteClearLogic(ctx context.Context, svcCtx *svc.ServiceContext) *SiteClearLogic {
-	return &SiteClearLogic{
-		Logger: logx.WithContext(ctx),
-		ctx:    ctx,
-		svcCtx: svcCtx,
-	}
-}
-
-func (l *SiteClearLogic) SiteClear() (resp *types.BaseResp, err error) {
-	assetModel := model.NewAssetModel(l.svcCtx.MongoDB)
-	filter := bson.M{
-		"httpStatus": bson.M{"$exists": true, "$ne": ""},
-	}
-	deleted, _ := assetModel.DeleteByFilter(l.ctx, filter)
-
-	return &types.BaseResp{Code: 0, Msg: "成功清空 " + strconv.FormatInt(deleted, 10) + " 个站点"}, nil
-}
-
-// PortClearLogic 清空端口
-type PortClearLogic struct {
-	logx.Logger
-	ctx    context.Context
-	svcCtx *svc.ServiceContext
-}
-
-func NewPortClearLogic(ctx context.Context, svcCtx *svc.ServiceContext) *PortClearLogic {
-	return &PortClearLogic{
-		Logger: logx.WithContext(ctx),
-		ctx:    ctx,
-		svcCtx: svcCtx,
-	}
-}
-
-func (l *PortClearLogic) PortClear() (resp *types.BaseResp, err error) {
-	// 端口数据来源于资产，清空所有资产即可
-	// 但这里不删除资产本身，仅返回提示（端口是资产的聚合视图）
-	return &types.BaseResp{Code: 0, Msg: "端口数据为资产聚合视图，请通过清空资产来清理端口数据"}, nil
-}
-
-// ScreenshotsClearLogic 清空截图
-type ScreenshotsClearLogic struct {
-	logx.Logger
-	ctx    context.Context
-	svcCtx *svc.ServiceContext
-}
-
-func NewScreenshotsClearLogic(ctx context.Context, svcCtx *svc.ServiceContext) *ScreenshotsClearLogic {
-	return &ScreenshotsClearLogic{
-		Logger: logx.WithContext(ctx),
-		ctx:    ctx,
-		svcCtx: svcCtx,
-	}
-}
-
-func (l *ScreenshotsClearLogic) ScreenshotsClear() (resp *types.BaseResp, err error) {
-	assetModel := model.NewAssetModel(l.svcCtx.MongoDB)
-	result, err := assetModel.UpdateManyByFilter(l.ctx, bson.M{"screenshot": bson.M{"$exists": true, "$ne": ""}}, bson.M{"$set": bson.M{"screenshot": ""}})
-	if err != nil {
-		return &types.BaseResp{Code: 500, Msg: "清空截图失败"}, nil
-	}
-
-	return &types.BaseResp{Code: 0, Msg: "成功清空 " + strconv.FormatInt(result, 10) + " 条截图"}, nil
+	return deleteAssetSelection(l.ctx, l.svcCtx, req.Ids, bson.M{}, "资产"), nil
 }
 
 // AssetImportLogic 导入资产
@@ -711,106 +500,234 @@ func NewAssetImportLogic(ctx context.Context, svcCtx *svc.ServiceContext) *Asset
 	}
 }
 
+// Validate a manual import's ownership once, before writing any rows. Old
+// requests without attribution keep their original permissions and behavior.
+func (l *AssetImportLogic) importOwnership(req *types.AssetImportReq) *types.AssetImportResp {
+	if req.OrgId == "" && req.TaskId == "" && req.BusinessApp == "" && len(req.AddressBindings) == 0 {
+		return nil
+	}
+	if !canManageBusinessApps(l.ctx, l.svcCtx.UserModel) {
+		return &types.AssetImportResp{Code: 403, Msg: "仅允许内置管理员设置资产归属"}
+	}
+	validID := func(raw string) bool {
+		id, err := primitive.ObjectIDFromHex(raw)
+		return err == nil && !id.IsZero() && id.Hex() == raw
+	}
+	if !validID(req.OrgId) || (req.TaskId != "" && !validID(req.TaskId)) {
+		return &types.AssetImportResp{Code: 400, Msg: "请选择有效的组织和任务"}
+	}
+	org, err := l.svcCtx.OrganizationModel.FindById(l.ctx, req.OrgId)
+	if err != nil {
+		return &types.AssetImportResp{Code: 500, Msg: "无法核对组织"}
+	}
+	if org == nil || org.Status != model.StatusEnable || (req.BusinessApp != "" && !slices.Contains(org.BusinessApps, req.BusinessApp)) {
+		return &types.AssetImportResp{Code: 400, Msg: "组织不可用或业务应用未在该组织登记"}
+	}
+	if req.TaskId != "" {
+		task, err := l.svcCtx.GetMainTaskModel().FindById(l.ctx, req.TaskId)
+		if err != nil {
+			return &types.AssetImportResp{Code: 500, Msg: "无法核对任务"}
+		}
+		if task == nil || task.OrgId != req.OrgId {
+			return &types.AssetImportResp{Code: 400, Msg: "所选任务不属于该组织"}
+		}
+	}
+	return nil
+}
+
+// Validate the complete set before the first insert. An association belongs
+// only to an explicitly annotated target, never to its batch or its task.
+func importAddressBindings(req *types.AssetImportReq) (map[string]model.IPV4, error) {
+	if len(req.AddressBindings) == 0 {
+		return nil, nil
+	}
+	targets := make(map[string]bool, len(req.Targets))
+	for _, raw := range req.Targets {
+		targets[strings.TrimSpace(raw)] = true
+	}
+	bindings := make(map[string]model.IPV4, len(req.AddressBindings))
+	owners := make(map[string]string)
+	for i, binding := range req.AddressBindings {
+		target := strings.TrimSpace(binding.Target)
+		host, _, _, err := parseTarget(target)
+		host = strings.ToLower(host)
+		if !targets[target] || err != nil || net.ParseIP(host) != nil || strings.Trim(host, ".0123456789") == "" {
+			return nil, fmt.Errorf("第 %d 条 IP 关联需要指定本批次的域名或域名网址", i+1)
+		}
+		addr, err := netip.ParseAddr(binding.IP)
+		if err != nil || !addr.Is4() {
+			return nil, fmt.Errorf("第 %d 条 IP 关联的 IPv4 地址无效", i+1)
+		}
+		if prev, ok := owners[host]; ok && prev != binding.IP {
+			return nil, fmt.Errorf("第 %d 条 IP 关联与同一域名的其他记录冲突", i+1)
+		}
+		owners[host] = binding.IP
+		octets := addr.As4()
+		bindings[target] = model.IPV4{IPName: binding.IP, IPInt: binary.BigEndian.Uint32(octets[:])}
+	}
+	return bindings, nil
+}
+
 func (l *AssetImportLogic) AssetImport(req *types.AssetImportReq) (resp *types.AssetImportResp, err error) {
 	if len(req.Targets) == 0 {
 		return &types.AssetImportResp{Code: 400, Msg: "请输入要导入的目标"}, nil
+	}
+	if rejected := l.importOwnership(req); rejected != nil {
+		return rejected, nil
+	}
+	bindings, err := importAddressBindings(req)
+	if err != nil {
+		return &types.AssetImportResp{Code: 400, Msg: err.Error()}, nil
 	}
 
 	assetModel := l.svcCtx.GetAssetModel()
 	metaModel := l.svcCtx.GetAssetTargetMetaModel()
 	historyModel := l.svcCtx.GetAssetHistoryModel()
 
-	var newCount, skipCount, errorCount int
-	var errorDetails []string
-	total := 0
+	resp = &types.AssetImportResp{Rows: make([]types.AssetImportRow, 0, len(req.Targets))}
+	finish := func(asset *model.Asset, index int, status string) {
+		first := asset.PendingImport
+		if asset.Source != "import" || first.Source != "import" || first.Id.IsZero() || first.AssetId != asset.Id.Hex() {
+			resp.Rows = append(resp.Rows, types.AssetImportRow{Index: index, Status: "failed", Message: "无法确认首次历史归属，请核对原记录"})
+			return
+		}
+		err := historyModel.EnsureImportHistory(l.ctx, first)
+		if err == nil {
+			err = upsertAssetTargetMeta(l.ctx, metaModel, first.Host, first.Domain, nil)
+		}
+		if err == nil {
+			err = assetModel.CompleteImport(l.ctx, asset)
+		}
+		row := types.AssetImportRow{Index: index, Status: status}
+		if err != nil {
+			l.Logger.Errorf("[AssetImport] history pending: %T", err)
+			row.Status, row.Message = "pending", "主记录已保存，首次历史或目标资料尚未确认。重试只补齐原记录，保留原归属和地址关联"
+		} else if status == "repaired" {
+			row.Message = "已补齐原记录，保留原归属和地址关联"
+		}
+		resp.Rows = append(resp.Rows, row)
+		invalidateAssetTargetCaches(l.svcCtx, "")
+	}
 
-	for _, target := range req.Targets {
+	targetRows := make(map[string][]int)
+	for index, target := range req.Targets {
 		target = strings.TrimSpace(target)
 		if target == "" {
 			continue
 		}
-		total++
-
 		host, port, scheme, err := parseTarget(target)
+		if err == nil && model.InvalidInventoryAddress(host) {
+			err = fmt.Errorf("无效的数字地址，请填写完整的 IP 地址")
+		}
 		if err != nil {
-			errorCount++
-			errorDetails = append(errorDetails, fmt.Sprintf("%s: %s", target, err.Error()))
+			resp.Rows = append(resp.Rows, types.AssetImportRow{Index: index, Status: "failed", Message: err.Error()})
 			continue
 		}
 
-		// 检查是否已存在
-		existing, _ := assetModel.FindByHostPort(l.ctx, host, port)
-		if existing != nil {
-			// AssetImportReq 不携带 labels/memo，命中已存在时无需更新；保留 skip 计数语义
-			skipCount++
-			continue
-		}
-
-		// 创建新资产
+		now := time.Now()
 		authority := host + ":" + strconv.Itoa(port)
 		asset := &model.Asset{
-			Authority: authority,
-			Host:      host,
-			Port:      port,
-			Service:   scheme,
-			IsHTTP:    scheme == "http" || scheme == "https",
-			Source:    "import",
+			CreateTime: now, UpdateTime: now, IsNewAsset: true,
+			Authority:      authority,
+			Host:           host,
+			Port:           port,
+			Service:        scheme,
+			IsHTTP:         scheme == "http" || scheme == "https",
+			Source:         "import",
+			OrgId:          req.OrgId,
+			BusinessTaskID: &req.TaskId,
+			BusinessApp:    req.BusinessApp,
+		}
+		if bound, ok := bindings[target]; ok {
+			asset.Ip.IpV4 = []model.IPV4{bound}
+		}
+		if net.ParseIP(host) == nil {
+			asset.Domain = host
 		}
 
-		if err := assetModel.Insert(l.ctx, asset); err != nil {
-			errorCount++
-			errorDetails = append(errorDetails, fmt.Sprintf("%s: 保存失败", target))
+		saved, err := assetModel.InsertPendingImport(l.ctx, asset, "")
+		if err != nil {
+			resp.Rows = append(resp.Rows, types.AssetImportRow{Index: index, Status: "failed", Message: "保存失败"})
 			continue
 		}
-		newCount++
-
-		// 记录首次发现历史，确保时间线不为空
-		firstFound := model.SnapshotFromAsset(asset, "", time.Now(), nil)
-		if histErr := historyModel.Insert(l.ctx, firstFound); histErr != nil {
-			l.Logger.Errorf("[AssetImport] insert first-found history failed: %v", histErr)
+		switch {
+		case saved.Id == asset.Id:
+			resp.AssetIds = append(resp.AssetIds, saved.Id.Hex())
+			finish(saved, index, "created")
+		case saved.PendingImport != nil && saved.Source == "import":
+			finish(saved, index, "repaired")
+		default:
+			resp.Rows = append(resp.Rows, types.AssetImportRow{Index: index, Status: "skipped"})
 		}
-
-		// 同步创建/刷新顶层资产 meta，否则顶层资产列表（只读 {ws}_asset_target_meta）不会展示手动导入的资产
-		if err := upsertAssetTargetMeta(l.ctx, metaModel, host, "", nil); err != nil {
-			l.Logger.Errorf("[AssetImport] upsert target meta host=%s fail: %v", host, err)
-		}
-		invalidateAssetTargetCaches(l.svcCtx, "")
-	}
-
-	if total == 0 {
-		return &types.AssetImportResp{Code: 400, Msg: "没有有效的目标"}, nil
-	}
-
-	msg := "导入完成"
-	if newCount > 0 {
-		msg += fmt.Sprintf("，新增 %d 条", newCount)
-	}
-	if skipCount > 0 {
-		msg += fmt.Sprintf("，跳过 %d 条（已存在）", skipCount)
-	}
-	if errorCount > 0 {
-		msg += fmt.Sprintf("，失败 %d 条（格式错误）", errorCount)
-		// 最多显示前3个错误详情
-		if len(errorDetails) > 0 {
-			maxShow := 3
-			if len(errorDetails) < maxShow {
-				maxShow = len(errorDetails)
+		position := len(resp.Rows) - 1
+		if resp.Rows[position].Status != "failed" {
+			resp.Rows[position].TargetArchive = "unknown"
+			kind, value := model.ResolveAssetTarget(saved.Host, saved.Domain)
+			if kind == "" || value == "" {
+				continue
 			}
-			msg += "：" + strings.Join(errorDetails[:maxShow], "；")
-			if len(errorDetails) > maxShow {
-				msg += fmt.Sprintf("...等%d条", len(errorDetails))
-			}
+			id := model.EncodeTargetID(kind, value)
+			targetRows[id] = append(targetRows[id], position)
 		}
 	}
 
-	return &types.AssetImportResp{
-		Code:       0,
-		Msg:        msg,
-		Total:      total,
-		NewCount:   newCount,
-		SkipCount:  skipCount,
-		ErrorCount: errorCount,
-	}, nil
+	// 只读一次归档状态，不恢复目标，不改变已确认的写入及重试结果。
+	ids := make([]string, 0, len(targetRows))
+	for id := range targetRows {
+		ids = append(ids, id)
+	}
+	if targets, err := metaModel.FindArchiveFlags(l.ctx, ids); err != nil {
+		l.Error("[AssetImport] could not confirm archive status")
+	} else {
+		for _, target := range targets {
+			state := ""
+			if target.Archived {
+				state = "archived"
+			}
+			for _, pos := range targetRows[target.Id] {
+				resp.Rows[pos].TargetArchive = state
+			}
+		}
+	}
+	summarizeAssetImport(resp)
+	return resp, nil
+}
+
+func summarizeAssetImport(resp *types.AssetImportResp) {
+	resp.Total = len(resp.Rows)
+	for _, row := range resp.Rows {
+		switch row.Status {
+		case "created":
+			resp.NewCount++
+		case "skipped":
+			resp.SkipCount++
+		case "pending":
+			resp.PendingCount++
+		case "repaired":
+			resp.RepairedCount++
+		default:
+			resp.ErrorCount++
+		}
+	}
+	switch {
+	case resp.Total == 0:
+		resp.Code, resp.Msg = 400, "没有有效的目标"
+		return
+	case resp.PendingCount > 0:
+		resp.Code, resp.Msg = 207, "部分记录待补齐"
+	case resp.ErrorCount == resp.Total:
+		resp.Code, resp.Msg = 422, "导入失败"
+	case resp.ErrorCount > 0:
+		resp.Code, resp.Msg = 207, "部分记录导入失败"
+	case resp.SkipCount == resp.Total:
+		resp.Msg = "所有记录均已存在"
+	default:
+		resp.Msg = "导入完成"
+	}
+	resp.Msg += fmt.Sprintf("，新增 %d 条，已存在 %d 条，失败 %d 条", resp.NewCount, resp.SkipCount, resp.ErrorCount)
+	if resp.PendingCount+resp.RepairedCount > 0 {
+		resp.Msg += fmt.Sprintf("，待补齐 %d 条，已补齐 %d 条。补齐仅针对原记录，保留原归属和地址关联", resp.PendingCount, resp.RepairedCount)
+	}
 }
 
 // AssetSaveLogic 手动添加资产
@@ -836,11 +753,17 @@ func (l *AssetSaveLogic) AssetSave(req *types.AssetSaveReq) (resp *types.AssetSa
 	if req.Port <= 0 || req.Port > 65535 {
 		return nil, xerr.NewCodeErrorMsg(xerr.ParamError, "端口范围 1-65535")
 	}
-	if !isValidHost(host) {
+	if !model.ValidAssetHost(host) {
 		return nil, xerr.NewCodeErrorMsg(xerr.ParamError, "无效的主机名或IP")
 	}
 
-	protocol := strings.TrimSpace(strings.ToLower(req.Protocol))
+	var protocol, title string
+	if req.Protocol != nil {
+		protocol = strings.TrimSpace(strings.ToLower(*req.Protocol))
+	}
+	if req.Title != nil {
+		title = strings.TrimSpace(*req.Title)
+	}
 	service := protocol
 	isHTTP := protocol == "http" || protocol == "https"
 
@@ -852,53 +775,87 @@ func (l *AssetSaveLogic) AssetSave(req *types.AssetSaveReq) (resp *types.AssetSa
 		Port:      req.Port,
 		Service:   service,
 		IsHTTP:    isHTTP,
-		Title:     strings.TrimSpace(req.Title),
+		Title:     title,
 		Labels:    req.Labels,
-		Memo:      strings.TrimSpace(req.Memo),
-		Source:    "manual",
+	}
+	if req.Memo != nil {
+		asset.Memo = strings.TrimSpace(*req.Memo)
 	}
 
 	assetModel := l.svcCtx.GetAssetModel()
 	historyModel := l.svcCtx.GetAssetHistoryModel()
 
-	// 预读 existing 以驱动 helper 的 diff / 状态字段门控 / 历史写入
-	existing, _ := assetModel.FindByAuthorityOnly(l.ctx, authority)
-
-	opts := model.AssetWriteOptions{
-		IsManual:             true,
-		TaskId:               "",
-		IsDifferentTask:      false,
-		AllowClearUserFields: true,
+	existing, err := assetModel.FindByAuthorityOnly(l.ctx, authority)
+	if err != nil {
+		return nil, xerr.NewServerError("无法核对已有资产")
 	}
-	update, changes := model.BuildAssetUpdateDoc(asset, existing, opts)
-
-	if err := assetModel.UpsertByAuthority(l.ctx, authority, update); err != nil {
-		l.Errorf("[AssetSave] upsert failed: %v", err)
-		return nil, xerr.NewServerError("保存资产失败")
-	}
-
-	// 写入历史：仅当 existing 非空且存在实际变更时
-	if existing != nil && len(changes) > 0 {
-		history := model.SnapshotFromAsset(existing, existing.TaskId, existing.UpdateTime, changes)
-		if err := historyModel.Insert(l.ctx, history); err != nil {
-			l.Logger.Errorf("[AssetSave] insert history failed: %v", err)
+	if existing == nil {
+		// Preserve exact legacy addresses on edit. New registrations use
+		// the same unambiguous numeric addresses and DNS casing as imports.
+		if model.InvalidInventoryAddress(host) {
+			return nil, xerr.NewParamError("无效的数字地址，请填写完整的 IP 地址")
 		}
-	} else if existing == nil {
-		// 新资产：记录首次发现历史，确保时间线不为空
-		newAsset, _ := assetModel.FindByAuthorityOnly(l.ctx, authority)
-		if newAsset != nil {
-			firstFound := model.SnapshotFromAsset(newAsset, "", time.Now(), nil)
-			if err := historyModel.Insert(l.ctx, firstFound); err != nil {
-				l.Logger.Errorf("[AssetSave] insert first-found history failed: %v", err)
+		canonical := strings.ToLower(host)
+		if addr, err := netip.ParseAddr(host); err == nil {
+			canonical = addr.String()
+		}
+		if canonical != host {
+			asset.Host = canonical
+			asset.Authority = canonical + ":" + strconv.Itoa(req.Port)
+			existing, err = assetModel.FindByAuthorityOnly(l.ctx, asset.Authority)
+			if err != nil {
+				return nil, xerr.NewServerError("无法核对已有资产")
 			}
 		}
 	}
-
-	// 同步创建/刷新顶层资产 meta，否则顶层资产列表不会展示手动添加的资产
-	if err := upsertAssetTargetMeta(l.ctx, l.svcCtx.GetAssetTargetMetaModel(), host, "", req.Labels); err != nil {
-		l.Logger.Errorf("[AssetSave] upsert target meta host=%s fail: %v", host, err)
+	finish := func(doc *model.Asset) error {
+		if err := historyModel.EnsureManualHistory(l.ctx, doc); err != nil {
+			return err
+		}
+		if err := assetModel.CompleteManual(l.ctx, doc); err != nil {
+			return err
+		}
+		doc.PendingManual = nil
+		return nil
 	}
-	invalidateAssetTargetCaches(l.svcCtx, "")
+	if existing != nil {
+		if existing.PendingManual != nil {
+			if err := finish(existing); err != nil {
+				invalidateAssetTargetCaches(l.svcCtx, "")
+				l.Errorf("[AssetSave] previous save unconfirmed: %T", err)
+				return nil, xerr.NewServerError("原变更历史或目标资料尚未确认，请核对记录")
+			}
+		}
+		if existing.Host != "" {
+			asset.Host = existing.Host
+		}
+		err = assetModel.EditInventoryRecord(l.ctx, existing, asset, req.Memo != nil)
+	} else {
+		// A partial edit must not recreate a missing record. New records still require the full form.
+		if req.Title == nil || req.Protocol == nil || req.Labels == nil || req.Memo == nil {
+			return nil, xerr.NewParamError("未找到原记录，新增时请提交完整表单")
+		}
+		err = assetModel.CreateInventoryRecord(l.ctx, asset)
+		existing = asset
+	}
+	defer invalidateAssetTargetCaches(l.svcCtx, "")
+	if err == mongo.ErrNoDocuments {
+		return nil, xerr.NewCodeErrorMsg(409, "资产已变化或移除，请刷新后重试")
+	}
+	if err != nil {
+		l.Errorf("[AssetSave] write unconfirmed: %T", err)
+		return nil, xerr.NewServerError("无法确认保存结果，请刷新后核对")
+	}
+	if existing.PendingManual != nil {
+		err = finish(existing)
+	} else {
+		// A no-op save can still repair missing legacy target metadata.
+		err = upsertAssetTargetMeta(l.ctx, l.svcCtx.GetAssetTargetMetaModel(), asset.Host, existing.Domain, req.Labels)
+	}
+	if err != nil {
+		l.Errorf("[AssetSave] save receipt unconfirmed: %T", err)
+		return nil, xerr.NewServerError("修改已保存，但变更历史或目标资料尚未确认，请核对记录")
+	}
 
 	return &types.AssetSaveResp{Code: 0, Msg: "success"}, nil
 }
@@ -984,41 +941,28 @@ func parseTarget(target string) (host string, port int, scheme string, err error
 		return "", 0, "", fmt.Errorf("端口超出范围(1-65535)：%d", port)
 	}
 
+	// 手工登记只支持单个地址，完整、缩写的 IPv4 范围都不能当作域名入库。
+	if first, last, ok := strings.Cut(host, "-"); ok {
+		if address, err := netip.ParseAddr(first); err == nil && address.Is4() {
+			_, suffixErr := strconv.ParseUint(last, 10, 8)
+			if net.ParseIP(last) != nil || suffixErr == nil {
+				return "", 0, "", fmt.Errorf("不支持地址范围，请逐行输入单个地址")
+			}
+		}
+	}
 	// 校验主机名格式（IP或域名）
-	if !isValidHost(host) {
+	if !model.ValidAssetHost(host) {
 		return "", 0, "", fmt.Errorf("无效的主机名或IP：%s", host)
 	}
 
-	return host, port, scheme, nil
+	return strings.ToLower(host), port, scheme, nil
 }
 
 // upsertAssetTargetMeta 将手动导入/添加的资产归并到顶层资产 meta 集合。
 // 解析与 upsert 共用 model.AssetTargetMetaModel.EnsureForAsset，
 // 与扫描结果保存（Worker 直连 MongoDB）保持一致，避免顶层资产列表只见手动新增。
 //
-// labels 在 Upsert 时按 $set 覆盖；nil 则保留原值。
+// 子记录仅向顶层资产追加标签，不覆盖其他记录或用户设置的标签。
 func upsertAssetTargetMeta(ctx context.Context, metaModel *model.AssetTargetMetaModel, host, domain string, labels []string) error {
 	return metaModel.EnsureForAsset(ctx, host, domain, labels)
-}
-
-// isValidHost 校验主机名是否为有效的IP或域名
-func isValidHost(host string) bool {
-	if host == "" {
-		return false
-	}
-
-	// 检查是否为有效IP
-	if net.ParseIP(host) != nil {
-		return true
-	}
-
-	// 检查是否为有效域名
-	// 域名规则：由字母、数字、连字符组成，点分隔，每段不超过63字符
-	if len(host) > 253 {
-		return false
-	}
-
-	// 简单的域名格式校验
-	domainRegex := regexp.MustCompile(`^([a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?\.)*[a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?$`)
-	return domainRegex.MatchString(host)
 }

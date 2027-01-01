@@ -1,10 +1,11 @@
 import request from '@/api/request'
 
 // 获取资产清单
-export function getAssetInventory(data) {
+export function getAssetInventory(data, { signal } = {}) {
   return request({
     url: '/asset/inventory',
     method: 'post',
+    signal,
     data
   })
 }
@@ -42,54 +43,6 @@ export function deleteAsset(data) {
     url: '/asset/delete',
     method: 'post',
     data
-  })
-}
-
-// 清空资产
-export function clearAssets() {
-  return request({
-    url: '/asset/clear',
-    method: 'post'
-  })
-}
-
-// 清空域名
-export function clearDomains() {
-  return request({
-    url: '/asset/domain/clear',
-    method: 'post'
-  })
-}
-
-// 清空 IP
-export function clearIPs() {
-  return request({
-    url: '/asset/ip/clear',
-    method: 'post'
-  })
-}
-
-// 清空站点
-export function clearSites() {
-  return request({
-    url: '/asset/site/clear',
-    method: 'post'
-  })
-}
-
-// 清空端口
-export function clearPorts() {
-  return request({
-    url: '/asset/port/clear',
-    method: 'post'
-  })
-}
-
-// 清空截图
-export function clearScreenshots() {
-  return request({
-    url: '/asset/screenshots/clear',
-    method: 'post'
   })
 }
 
@@ -161,6 +114,7 @@ export function updateVulStatus(data) {
   return request({
     url: '/vul/updateStatus',
     method: 'post',
+    silentError: true,
     data
   })
 }
@@ -186,6 +140,10 @@ export function getAssetTargetDetail(data) {
     method: 'post',
     data
   })
+}
+
+export function getRegistrationHistory(data) {
+  return request({ url: '/asset/target/registration/history', method: 'post', data })
 }
 
 // 获取目标下的资产列表（服务级明细）
@@ -229,6 +187,7 @@ export function updateAssetTarget(data) {
   return request({
     url: '/asset/target/update',
     method: 'post',
+    silentError: true,
     data
   })
 }
@@ -242,10 +201,10 @@ export function rediscoverAssetTarget(data) {
   })
 }
 
-// 删除顶层资产（可选级联删除底层 asset + vul）
+// 仅归档或恢复目标。永久清理当前记录须预览并确认。
 export function deleteAssetTarget(data) {
   return request({
-    url: '/asset/target/delete',
+    url: '/asset/target/delete/review',
     method: 'post',
     data
   })

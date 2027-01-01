@@ -2,12 +2,9 @@ package logic
 
 import (
 	"context"
-	"fmt"
 
 	"cscan/api/internal/svc"
 	"cscan/api/internal/types"
-	"cscan/internal/model"
-	"cscan/pkg/xerr"
 )
 
 type AssetDirScansLogic struct {
@@ -24,30 +21,20 @@ func NewAssetDirScansLogic(ctx context.Context, svcCtx *svc.ServiceContext) *Ass
 
 // AssetDirScans retrieves directory scan results for a specific asset
 func (l *AssetDirScansLogic) AssetDirScans(req *types.AssetDirScansReq) (*types.AssetDirScansResp, error) {
-	// Validate asset ID
-	if req.AssetId == "" {
-		return nil, xerr.NewParamError("asset_id is required")
-	}
-
-	// Fetch asset to get authority, host, port
-	assetModel := model.NewAssetModel(l.svcCtx.MongoClient.Database(l.svcCtx.Config.Mongo.DbName))
-	asset, err := assetModel.FindById(l.ctx, req.AssetId)
-	if err != nil {
-		return nil, fmt.Errorf("查询资产失败: %w", err)
-	}
-	if asset == nil {
-		return nil, xerr.NewNotFoundError("asset not found")
+	asset, problem := summaryAsset(l.ctx, l.svcCtx, req.AssetId)
+	if problem != nil {
+		return nil, problem
 	}
 
 	// Create scan result service and fetch directory scan results
-	scanResultService := svc.NewScanResultService(l.svcCtx.MongoClient.Database(l.svcCtx.Config.Mongo.DbName))
+	scanResultService := svc.NewScanResultService(l.svcCtx.MongoDB)
 
 	scanReq := &svc.GetDirScanResultsReq{
 		Authority: asset.Authority,
-		Host:        asset.Host,
-		Port:        asset.Port,
-		Limit:       req.Limit,
-		Offset:      req.Offset,
+		Host:      asset.Host,
+		Port:      asset.Port,
+		Limit:     req.Limit,
+		Offset:    req.Offset,
 	}
 
 	scanResp, err := scanResultService.GetDirScanResults(l.ctx, scanReq)

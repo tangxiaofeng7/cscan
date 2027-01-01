@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"regexp"
-	"strings"
 	"time"
 
 	"cscan/api/internal/svc"
@@ -31,11 +30,8 @@ func NewScreenshotsLogic(ctx context.Context, svcCtx *svc.ServiceContext) *Scree
 
 // Screenshots 获取截图清单
 func (l *ScreenshotsLogic) Screenshots(req *types.ScreenshotsReq) (resp *types.ScreenshotsResp, err error) {
-	req.Page, req.PageSize = model.NormalizePage(req.Page, req.PageSize)
+	req.Page, req.PageSize = normalizeListPage(req.Page, req.PageSize)
 	l.Logger.Infof("Screenshots查询: page=%d, pageSize=%d", req.Page, req.PageSize)
-
-	// 用于存储所有截图
-	allScreenshots := make([]types.ScreenshotItem, 0)
 
 	assetModel := l.svcCtx.GetAssetModel()
 
@@ -110,29 +106,25 @@ func (l *ScreenshotsLogic) Screenshots(req *types.ScreenshotsReq) (resp *types.S
 	}
 
 	// 查询资产
-	assets, err := assetModel.FindWithScreenshot(l.ctx, filter, 0, 0)
+	assets, total, err := assetModel.ScreenshotPage(l.ctx, filter, req.Page, req.PageSize, req.SortBy == "name")
 	if err != nil {
-		l.Logger.Errorf("查询资产失败: %v", err)
+		return &types.ScreenshotsResp{Code: 500, Msg: "查询截图失败"}, nil
 	}
 
 	// 转换为截图格式
+	items := make([]types.ScreenshotItem, 0, len(assets))
 	for _, asset := range assets {
 		// 获取首个IP及所有IP列表
 		ip := ""
 		var ips []string
-		if true {
-			if len(asset.Ip.IpV4) > 0 {
-				ip = asset.Ip.IpV4[0].IPName
-			} else if len(asset.Ip.IpV6) > 0 {
-				ip = asset.Ip.IpV6[0].IPName
-			}
-
-			for _, v4 := range asset.Ip.IpV4 {
-				ips = append(ips, v4.IPName)
-			}
-			for _, v6 := range asset.Ip.IpV6 {
-				ips = append(ips, v6.IPName)
-			}
+		for _, v4 := range asset.Ip.IpV4 {
+			ips = append(ips, v4.IPName)
+		}
+		for _, v6 := range asset.Ip.IpV6 {
+			ips = append(ips, v6.IPName)
+		}
+		if len(ips) > 0 {
+			ip = ips[0]
 		}
 
 		// 转换技术栈（同一技术的来源后缀变体折叠为一条展示）
@@ -159,52 +151,18 @@ func (l *ScreenshotsLogic) Screenshots(req *types.ScreenshotsReq) (resp *types.S
 			UpdateTime:   formatScreenshotTime(asset.UpdateTime),
 			LastUpdated:  formatScreenshotTime(asset.UpdateTime),
 			Technologies: technologies,
-			HttpHeader:   asset.HttpHeader,
-			HttpBody:     asset.HttpBody,
 			Service:      asset.Service,
 			Authority:    asset.Authority,
 		}
-		allScreenshots = append(allScreenshots, item)
-	}
-
-	// 排序
-	sortScreenshots(allScreenshots, req.SortBy)
-
-	// 分页
-	total := len(allScreenshots)
-	start := (req.Page - 1) * req.PageSize
-	end := start + req.PageSize
-
-	if start >= total {
-		allScreenshots = []types.ScreenshotItem{}
-	} else {
-		if end > total {
-			end = total
-		}
-		allScreenshots = allScreenshots[start:end]
+		items = append(items, item)
 	}
 
 	return &types.ScreenshotsResp{
 		Code:  0,
 		Msg:   "success",
-		Total: total,
-		List:  allScreenshots,
+		Total: int(total),
+		List:  items,
 	}, nil
-}
-
-// sortScreenshots 对截图进行排序
-func sortScreenshots(screenshots []types.ScreenshotItem, sortBy string) {
-	if sortBy == "name" {
-		// 按主机名排序
-		for i := 0; i < len(screenshots)-1; i++ {
-			for j := i + 1; j < len(screenshots); j++ {
-				if strings.ToLower(screenshots[i].Name) > strings.ToLower(screenshots[j].Name) {
-					screenshots[i], screenshots[j] = screenshots[j], screenshots[i]
-				}
-			}
-		}
-	}
-	// 默认按时间排序（已经是最新的在前）
 }
 
 // formatScreenshotTime 格式化截图时间

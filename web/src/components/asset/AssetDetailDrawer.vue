@@ -1,5 +1,6 @@
 <template>
-  <el-drawer
+  <AppDrawer
+    read-only
     :model-value="visible"
     :title="drawerTitle"
     size="60%"
@@ -32,7 +33,7 @@
             <div class="detail-basic-info">
               <div class="info-row">
                 <span class="info-label">URL:</span>
-                <a :href="assetUrl" target="_blank" class="info-value link">
+                <a :href="assetUrl" target="_blank" rel="noopener noreferrer" class="info-value link">
                   {{ assetUrl }}
                 </a>
               </div>
@@ -121,10 +122,11 @@
         </el-tab-pane>
       </el-tabs>
     </div>
-  </el-drawer>
+  </AppDrawer>
 </template>
 
 <script setup>
+import AppDrawer from '@/components/common/AppDrawer.vue'
 import { computed, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { formatScreenshotUrl } from '@/utils/screenshot'
