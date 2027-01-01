@@ -1,0 +1,5 @@
+// Best-effort cleanup after a delivery outcome is already available.
+(net.Conn).Close
+(*crypto/tls.Conn).Close
+(*net/smtp.Client).Close
+(io.ReadCloser).Close

@@ -1,0 +1,308 @@
+76afc2b	工作台单一版本源失效时缺少回退	web	NavigationContracts	工作台读取汇总接口
+efd5b27	个人令牌明文存储及列表泄露	go	api/internal/logic	TestPersonalTokenOnlyDisclosedAtCreation
+00f08aa	子页面菜单授权丢失	web	AccountViews	编辑角色时勾选子页面
+324e5aa	工作台使用错误的汇总接口	web	NavigationContracts	工作台读取汇总接口
+ec9d3c8	任务配置传递时目录选项丢失	go	internal/scheduler	TestDirScanParseTaskConfigContract/ordinary_task_preserves_custom_values
+e3df099	多目标超时配置传递和执行权限异常	backout	-	-
+00c3447	报告导出缺少关联记录	go	api/internal/logic	TestReportOwnershipAndExport
+b929c48	导出各页的分页参数不一致	web	PaginationContracts	CSV 导出每页
+4e71d9b	不分页模式未识别零页码	go	internal/model	TestReportExportDoesNotTruncateAtPageSize
+9949083	用户列表权限、搜索词转义和角色分配校验	go	api/internal/logic	TestUserListAuthorizationAndLiteralSearch
+8fdb24c	任务级联删除与统计异常	go	internal/model	TestInventoryCountsAndTaskDeletion
+b00392a	正文提及的日志自定义角色检查实际在 8fdb24c 修复	duplicate	8fdb24c	-
+5206a4b	容器日志未换算本地时间导致日期和时间错误	go	api/internal/svc	TestContainerLogRestartAndRotation
+f5fd0d7	短时间突发消息超过原发送队列上限	go	worker/internal/worker	TestWSQueueBackpressure
+6a7b5ad	关闭注册后仍显示注册入口	web	AccountViews	登录页展示品牌，注册入口服从注册开关 false
+fca6c8f	登录页未采用品牌标题	web	AccountViews	登录页展示品牌，注册入口服从注册开关 false
+1fc32de	批量处理进程与错误回传异常	backout	-	-
+990519c	资产聚合统计错误地受分页上限约束	go	internal/model	TestInventoryPagingAndAggregateProjection
+8ee4356	排队与执行中的任务未共同计入容量	go	worker/internal/worker	TestWorkerPullTaskSlotCheckWithQueue/queue
+eac04d1	本地时间按 RFC3339 解析导致误判超时，空节点名另有回退检查	go	tools/guardrails	TestStateConsistency/stored-time
+366fe4b	ProTable 搜索翻页后旧请求覆盖新结果	web	PaginationContracts	分页和统计只使用最后一次请求的响应
+bff604c	批量处理共用超时导致提前结束	backout	-	-
+cd76b9f	空字符串规则被误判为命中	backout	-	-
+88dc99a	资产并发写入与统计口径不一致	go	api/internal/logic	TestTaskAssetScopeMongo/service_totals
+d0c7640	索引约束不当导致建索引失败	go	internal/model	TestIndexesSurviveLegacyDuplicatesAndDistinctDatabases
+d8b0709	多个模块共享超时上下文	backout	-	-
+81a791e	截图阶段开始前已耗尽超时预算	backout	-	-
+d3cdb7b	深色主题浮层样式失效	browser	theme-contrast	主题在加载应用前就绪
+03fd7e2	子域未归入根域，重复登记	go	pkg/utils	TestParseScanTargetRootDomain/多级子域归一到根域
+496fc2d	目标裁剪逻辑与默认值注释调整	backout	-	-
+c349a60	前端请求竞态和不安全的内容显示	web	LintContracts	no-restricted-syntax 拦截 src/views/Example.vue 中的 <script>ElMessageBox.alert
+4b3d06c	任务控制信号的发布与解析格式不一致	go	internal/scheduler	TestControlMessageCompatibility
+34d2a9f	截图性能问题	backout	-	-
+724f58e	阿里云单架构镜像推送产生不兼容的证明清单	web	ReleaseContracts	publishes native single-platform
+31edaaf	应用记录未去重	go	api/internal/logic	TestAppQueryDeduplicatesHostsAndBoundsPages
+65bad17	首次安装向导表单校验异常	web	AccountViews	首次安装表单校验失败
+7772742	WebSocket 并发写入和断线重连异常	go	worker/internal/worker	TestWSWritesAreSerialized
+d90d422	DNS 结果字段解析不完整	backout	-	-
+2066e5d	零页码仍被错误分页	go	internal/model	TestInventoryPagingAndAggregateProjection
+a541ce9	匿名注册请求被拦截	web	SessionContracts	未登录时允许注册
+73987de	接口和模型排版及超长行问题	static	gofmt	-
+6c8178d	首位注册用户的管理员身份和后续审核流程异常	go	api/internal/logic	TestFirstAccountAndRegistrationApproval/enable
+24badcb	停止后数据库连接池未关闭	go	worker/internal/worker	TestWorkerClosesDatabasePools
+aa2389e	子进程逻辑和取消处理错误，排版另有检查	backout	-	-
+aed832a	队列落盘大字段未限制，另有停止后进程挂起问题	go	worker/internal/worker	TestResultQueueBoundsStoredFields
+e50576b	组织名称接收空白、超长和危险输入	go	api/internal/logic	TestOrganizationNameValidation
+0ddc9fc	端口识别超时策略异常	backout	-	-
+3e07da3	配置与识别优化，未说明故障	unclear	-	-
+66e15dc	小内存部署的连接池与连接超时策略不当	go	tools/guardrails	TestAPIConnectionReserve/mongo
+9c9a3a3	Vue 模板使用未导入的 Plus 图标	web	LintContracts	vue/no-undef-components 拦截 src/views/Example.vue 中的 <template><el-icon>
+9bcb24c	端口未知时结果去重冲突	go	internal/model	TestRepeatedJSRecordMongo
+c0cf0db	nginx 基础镜像与运行环境不兼容	web	ReleaseContracts	pins the nginx
+598b0a7	在共享快照递增重试计数，过期时间另有回退检查	go	tools/guardrails	TestStateConsistency/retry-count
+ae50e89	结果队列文件名碰撞与类型识别错误	go	worker/internal/worker	TestResultQueueSameTick
+948ba52	工作节点空队列持续轮询	go	worker/internal/worker	TestIdleQueueWakesWithoutPolling
+e113d5d	连接被拒后未及时停止等待	backout	-	-
+90aa109	HTTP 重试和超时设置不当	go	worker/internal/worker	TestWorkerPeriodicRequestsDoNotRetry
+06d950f	WebSocket 写入失败未触发重连	go	worker/internal/worker	TestWSWriteFailureStartsReconnect/queued
+3cbc32e	CPU 调度频繁振荡	backout	-	-
+9dd7a1f	WebSocket 日志重复输出	go	tools/guardrails	TestWorkerLifecycle/log-echo
+53a5181	原生构建不必要地拉取 QEMU 导致超时	web	ReleaseContracts	avoids QEMU on native runners
+8856df9	已保存的并发设置未随心跳返回（#48），日志轮转另见 #45	go	api/internal/handler/worker	TestHeartbeatReturnsDesiredConcurrency
+04f386d	WebSocket 重连读操作与身份验证竞争导致崩溃	go	worker/internal/worker	TestWSReadPumpYieldsDuringAuthentication
+ca89744	WebSocket 重连时解引用空指针	go	worker/internal/worker	TestWSAuthenticationAfterClose
+5842118	截图组件重复关闭通道仍然崩溃	go	tools/guardrails	TestBrowserLifecycle/timeout
+85164ca	截图组件并发操作崩溃	go	tools/guardrails	TestBrowserLifecycle/limit
+20341ac	截图组件重复关闭通道导致崩溃	go	tools/guardrails	TestBrowserLifecycle/allocator
+190b317	截图页面默认分页大小错误	web	AdminViewContracts	全局截图列表每页默认十条
+e08d4d2	子任务计数公式及孤儿任务恢复异常	backout	-	-
+63b29f2	子任务尚未完成便增加完成计数	backout	-	-
+26ff8a1	外层上下文和执行超时策略不一致	backout	-	-
+2dd8483	应用清单请求字段名称不一致	go	api/internal/logic	TestAppQueryDeduplicatesHostsAndBoundsPages
+91bbb84	端口识别默认超时不正确	backout	-	-
+1f70472	工作节点容器缺少运行环境变量	gap	-	-
+2fcdb5b	CGO 构建缺少 libpcap 开发依赖	static	cgo	-
+9ae3f53	Go 接口代码排版和导入顺序问题	static	gofmt	-
+6538d1c	模块迁移及排版问题	static	gofmt	-
+9c25f1a	重复关闭停止通道及控制状态互斥失效	go	tools/guardrails	TestWorkerLifecycle/close-once
+810c925	恢复时忽略序列化错误，队列迁移非原子另有回退检查	go	tools/guardrails	TestScheduleEncoding
+2b6cb3c	出队时忽略序列化错误，状态变更非原子另有回退检查	go	tools/guardrails	TestScheduleEncoding
+32dbf79	清除 2b6cb3c 所涉文件最后一处未处理的编码错误	duplicate	2b6cb3c	-
+9e6b536	包装后的业务错误未被正确识别	go	pkg/response	TestErrorWrappedCodeDoesNotExposeContext
+214b64e	仅标明未使用参数，原版已使用独立通知上下文	other	-	-
+d248917	Webhook 发送忽略序列化错误	static	errcheck	-
+0fc96fc	所有通知渠道加载失败仍报告成功	go	pkg/notify	TestLoadConfigsReportsFailureAndClearsOldChannels
+463dc63	资产清单空字段误入组合筛选结果	go	api/internal/logic	TestInventoryExcludesEmptyEvidence
+864256f	令牌解析未限制签名方法	go	ci/privacy	TestPrivacyRules/jwt-method
+a77a848	工作节点鉴权中密钥比较方式不当	go	ci/privacy	TestPrivacyRules/key-comparison
+07253ec	安装密钥比较方式不当且日志暴露密钥	go	ci/privacy	TestPrivacyRules/key-in-log
+5b3c245	指纹匹配摘要计算与空间归属异常	backout	-	-
+20a9c2e	保存逻辑中缩进错误	static	gofmt	-
+1a7f9a6	域名解析失败后保留空地址记录	backout	-	-
+4c2648f	结果合并缺失且读取函数暴露内部数据	go	tools/guardrails	TestResourceLifecycle/snapshot
+091b059	重复日志与进程退出错误处理不完整	go	tools/guardrails	TestResourceLifecycle/wait
+174ab72	请求失败后服务类型标记错误	backout	-	-
+b5368c4	域名解析时没有排除 IP 地址	backout	-	-
+92d8ba7	全局自适应配置初始化存在并发问题	go	tools/guardrails	TestResourceLifecycle/singleton
+2985f64	多条回执中只有第一项失败便提前结束汇总	go	internal/model	TestSummaryRejectsEarlyFinalizationMongo/early_failure
+1a379e2	空条件下未合并全局过滤配置	go	internal/notification	TestNotificationFilterInheritance
+5cf6c5c	保存过滤配置时字段类型不符	go	api/internal/logic	TestNotificationSettingsRoundTrip
+6d930e5	重试消息直接打印，绕过日志分级	go	tools/guardrails	TestWorkerLifecycle/console
+b45b829	主题初始化时出现闪烁	browser	theme-contrast	主题在加载应用前就绪
+7e29777	全量资产重复保存	backout	-	-
+88d198b	嵌套回执中的通知过滤配置未回填	web	AccountViews	通知过滤页面读取嵌套配置
+6f28262	计划任务异常处理与校验不完整	go	api/internal/handler/task	TestCalendarRejectsInvalidStoredSchedules
+7cb3bdb	计划详情仅从缓存读取，遗漏持久化配置	go	api/internal/handler/task	TestCronNamePreservationMongo/rename_checks_both_the_detail_revision_and_current_role_permissions
+6ae65ec	工作节点日志导出无上限导致内存不足	go	api/internal/handler/worker	TestWorkerLogExportHasOneGlobalLimit
+69a4bd8	一处循环缩进错误，未改资源释放	static	gofmt	-
+2d05677	临时配置使用共享文件名且未及时清理	go	tools/guardrails	TestTemporaryFileOwnership/internal/shared-name
+dfa497c	HTTP 客户端并发竞争和协程积压	backout	-	-
+b268e86	子进程泄漏和覆盖率计算除零	backout	-	-
+1b7b962	模型索引结构体字面量混用具名字段和位置字段	static	vet	-
+3f8b547	未定义处理器，提交本身只增加空包文件	duplicate	931f48c	-
+931f48c	8d00b89 引用未定义的处理器，补全实现	static	vet	-
+0200bbb	计划保存请求可选字段与空间删除校验错误	go	api/internal/handler/task	TestCalendarOptionalFields
+314f57b	下游步骤未使用独立超时	backout	-	-
+f92b936	任务状态标签取值拼写错误导致颜色与文字不符	web	TaskPartialStatus	状态标签的颜色和文字取自同一行
+e8a17cf	新建任务时高级设置未完整保留	web	TaskDraftGuard	自定义模板 回填端口参数后，表单、偏好与草稿逐字段一致
+aa9d0d1	计划回填遗漏历史配置字段	web	CronTaskDraftGuard	旧计划无模式时保留两类手选数据及已保存的筛选条件
+179a4c4	目标 URL 规范化不完整	backout	-	-
+b7bc6ee	端口统计包含无效零值	go	internal/model	TestInventoryCountsAndTaskDeletion
+ce6649a	仅调整 LICENSE 末尾换行	other	-	-
+bda7205	结果处理时丢失元数据	go	api/internal/logic	TestInventoryRecordsMongo/finding_metadata
+9a64d4f	节点上传时字段丢失	backout	-	-
+246b1f2	资产分组及跨工作空间处理异常	go	api/internal/logic	TestImportedAssetIdentity/domain_grouping
+553bbbd	在线导入域名解析及分页异常	go	api/internal/logic	TestImportedAssetIdentity/host_from_URL
+c58daa3	资产筛选依赖查询语法	go	api/internal/logic	TestInventoryStatusAndFiltersRoundTrip
+dbb6fa2	资产查询排序与类别校验异常	go	internal/model	TestInventoryPagingAndAggregateProjection
+fc817bc	清理自定义内容，未说明故障	other	-	-
+97096c8	清理自定义内容，未说明故障	other	-	-
+af4a3f9	仅改变查询参数时重新挂载整个页面	web	NavigationContracts	只改变查询参数和锚点
+e6f3726	截图和通用表格 CSV 导出问题	web	PaginationContracts	CSV 导出每页
+51c39fc	历史指纹规则大量误报	gap	-	-
+f96ebe8	全部工作空间模式清理不生效	go	api/internal/logic	TestReviewedGlobalClearMongo
+8fdceba	切换工作空间缺少国际化文案	web	LocaleContracts	脚本与模板直接引用
+4d08fcb	Go 未使用的导入导致编译失败	static	vet	-
+0db348f	简单指纹规则大量误报	gap	-	-
+0e439e8	调度器将非常量错误文本直接当作格式串	static	vet	-
+e1779e2	后端不可用时未提供正确的网络错误提示	web	SessionContracts	连接错误 ERR_NETWORK
+2fea969	状态码筛选查不到已有资产	go	api/internal/logic	TestInventoryStatusAndFiltersRoundTrip
+e8b278e	数据源密钥格式提示不正确	backout	-	-
+de63bea	依赖升级及新增数据源，未说明故障	unclear	-	-
+c75cbe2	目录模块替换与配置调整，未说明故障	unclear	-	-
+b25f3be	按标签个数误判多级公共后缀的根域名	go	pkg/utils	TestIsSubdomain/多级公共后缀的根域名
+dcd6fe1	平台功能优化，未说明故障	unclear	-	-
+870aaf0	密码存储缺少独立盐值和自适应成本	go	internal/model	TestHashPassword
+0048088	多级公共后缀的根域名被截断	go	pkg/utils	TestGetRootDomain/英国域名
+8913608	失效会话未退出	web	SessionContracts	并发请求同时失效时
+6fcf960	仅修改版本号	other	-	-
+f81b6c9	工作台风险卡片跳转到未注册路由	web	NavigationContracts	工作台读取汇总接口
+a51d13d	前端域名校验与格式化异常	web	HistoricalInputContracts	多行域名逐项校验，只标记格式错误的域名和所在行
+880986a	旧资产标签为 null、筛选无效	go	api/internal/logic	TestInventoryLegacyLabels
+bedb62d	浅色模式工作台样式异常	browser	theme-contrast	浅色工作台卡片标题
+edf74c7	浅色主题纯白色板前景与背景对比不足	browser	theme-contrast	浅色主题各色板
+d5c78da	生产压缩缺少 Terser 依赖	static	build	-
+c16e529	只删除早期性能文档及辅助工具	other	-	-
+206e673	清单默认页长和输入防抖异常	web	PaginationContracts	清单首屏请求十行
+d19339d	缺少每秒速率和阈值说明的双语文案	web	LocaleContracts	脚本与模板直接引用
+1314bd3	任务策略和启用模块等文案缺失	web	LocaleContracts	脚本与模板直接引用
+17d6f99	任务配置重试与预热说明等文案缺失	web	LocaleContracts	脚本与模板直接引用
+2a1d664	调用不存在的 logx.Warnf 导致构建错误	static	vet	-
+95cd054	Go 构建镜像版本过低，不能满足 go.mod	web	ReleaseContracts	uses Go builders
+eea8fba	国际化示例中的双竖线未转义导致消息编译失败	web	LocaleContracts	每条翻译都能由 vue-i18n 编译
+8f5bc7c	Web 镜像未传入当前构建标识	web	ReleaseContracts	invalidates web cache
+78bd460	仅删除配置注释，未说明故障	other	-	-
+d7a2378	README 表格多出一列后被丢弃	static	markdown	-
+8f52b55	恢复 d7a2378 引入的 README 表头与数据列数不一致问题	duplicate	d7a2378	-
+c85a1bd	仅修改版本号	other	-	-
+25cde75	Web 发布使用旧的构建缓存	web	ReleaseContracts	invalidates web cache
+f93009e	报告榜单没有排序及条数限制	go	api/internal/logic	TestReportRankings
+61c95ec	任务拆分调整，未说明故障	unclear	-	-
+b2e5f74	旧 Windows 更新脚本确认变量展开错误	backout	-	-
+eca0acd	旧 Windows 更新脚本重复确认	backout	-	-
+dc9c444	旧记录的 fingerprints 字段无法读回	go	api/internal/logic	TestInventoryLegacyLabels
+761ea87	文档 HTTPS 地址错误，另涉及 #18 和 #19	web	ReleaseContracts	keeps the redirect
+38f5b09	README 地址出现两个冒号，后由 761ea87 修复	duplicate	761ea87	-
+f0b50ea	路由组件的分包载入失败时缺少恢复处理	web	NavigationContracts	布局分包先加载成功时
+eb7ef8c	Compose 应用镜像名称把标签误写成镜像名后缀	web	ReleaseContracts	publishes the exact
+f5b27d2	类型错误的身份字段传入上下文	go	api/internal/middleware	TestJWTIdentityTypes/userId
+f5848ff	多项应用名称导入时被合并成一个值	go	api/internal/logic	TestImportedAssetIdentity/product_list
+276c648	域名校验未接受连字符	go	pkg/utils	TestIsValidDomain/带连字符
+5b8c4b0	组织列表创建时间未转成本地时间	go	api/internal/logic	TestOrganizationListUsesLocalTime
+7e0b54c	历史报告空业务编号的归属异常	go	api/internal/logic	TestReportWithoutLegacyIdExcludesUnassignedRows
+9b368a0	PR #1/#2 中提到的取消信号未中断当前上下文	go	worker/internal/worker	TestOwnedControlCancellation
+3e19813	列表在应用内全量聚合导致内存过高	go	api/internal/logic	TestInventoryListReadBudgetMongo/domains
+dde502d	重复通知及进程退出清理	backout	-	-
+6eb56b5	日志增量查询时间字段类型不一致	go	api/internal/svc	TestTaskLogCursorAndIsolation
+64bca03	循环块缩进错误，三处改动均与 gofmt 一致	static	gofmt	-
+1254e92	表单预填的台账记录被旧偏好覆盖	web	TaskDraftGuard	显式选择的台账记录不会被随后读取的旧偏好覆盖
+7abe12e	路由图标与空菜单渲染错误	web	AdminViewContracts	菜单随权限变化移除空分组
+6bbcfbe	连接失败时误报	backout	-	-
+8e6bc79	状态写入与大量数据写入共用同一连接池	go	worker/internal/worker	TestDatabasePoolIsolationMongo
+cc6a8ad	存储挂起导致写入阻塞	go	worker/internal/worker	TestAsyncWriterDeadline
+a347e28	用户输入未按字面量过滤等问题	go	ci/privacy	TestPrivacyRules/regex-input
+1618cd3	缓存键格式串参数个数不符	static	vet	-
+0a88b8c	已有浏览器的子会话重复使用分配选项导致崩溃	go	tools/guardrails	TestBrowserLifecycle/browser-options
+4027f58	动态调整并发上限时存在读写竞争，另涉及停止时的日志刷新	go	worker/internal/worker	TestWorkerPullTaskSlotDuringResize
+3ec0a5c	JSON 格式和进程清理等问题	backout	-	-
+ea38789	部署密码不应固化到镜像	web	ReleaseContracts	keeps database ports private
+a4fcb8f	注册和审核的状态与时间不一致	go	api/internal/logic	TestFirstAccountAndRegistrationApproval/enable
+39a618d	进程内依赖内存耗尽	backout	-	-
+b02f18b	重构时同步清除引用已删除符号的旧测试，父版与修复版均一致	static	vet	-
+b863e55	容器替换导致本地队列文件丢失	go	worker/internal/worker	TestResultQueueSurvivesReplacement
+86539cb	表单默认值覆盖模板	backout	-	-
+c7253b1	重复建立日志实例导致缓冲区丢失	go	worker/internal/worker	TestTaskLoggerLifetime
+7bb79d3	任务计数公式冲突和孤儿状态	backout	-	-
+d9545cc	任务详情使用的翻译键缺失	web	LocaleContracts	脚本与模板直接引用
+a70065b	缩进与导入排序	static	gofmt	-
+65832df	结果记录缩进及状态拼写	static	gofmt	-
+83d33a3	字段匹配和引号提取不完整	backout	-	-
+40c737f	结构体字段排版错误	static	gofmt	-
+233ad4d	初始化失败直接 panic	go	api/internal/svc	TestNewServiceContext_InvalidMongoUri_ReturnsError
+3625436	删除旧记录前未合并元数据	go	internal/model	TestObservationBaseMetadataMongo
+0791cdf	历史多空间数据归属错误	backout	-	-
+86a4d5e	规则误报	gap	-	-
+e345aec	密码哈希异常未处理	go	internal/model	TestHashPasswordRejectsUnrepresentableInput
+91ad17b	低配资源调度振荡	backout	-	-
+a891acd	签名密钥依赖硬编码	go	api/internal/config	TestLoadSecretFromEnv/JWT
+2e8ce22	修复 f92b936 引入的行状态拼写错误	duplicate	f92b936	-
+9ddca2a	初始化与后续处理共用超时	backout	-	-
+e45ece5	通知等级翻译和字段类型错误	go	api/internal/logic	TestNotificationChannelTemplateAndTypes
+86b7975	配置反序列化类型不一致及 BSON 字段名缺失	go	api/internal/logic	TestNotificationSettingsRoundTrip
+2f7db04	RPC 构建缺少 CGO 依赖	static	cgo	-
+38fd1d5	重复创建索引	go	internal/model	TestConcurrentIndexInitialization
+5cfc04a	合并 #4，与 7e0b54c 记录重叠	duplicate	7e0b54c	-
+47ef97f	非创建者可查看他人的任务日志	go	api/internal/logic	TestTaskLogRoleAndOwnership/member-viewer
+b52943f	关闭后状态错误、空指针及反向区间异常	go	pkg/geolocation	TestClosedProviderIsUnavailable
+0e79ee9	资产清单查询直接采用用户的正则表达式	go	ci/privacy	TestPrivacyRules/regex-input
+40fcb6b	安装密钥使用普通比较并且查询未转义	go	ci/privacy	TestPrivacyRules/key-comparison
+1324ad1	分页偏移未按限定后的页长计算	go	internal/model	TestPageParamsClampBeforeCalculatingOffset
+cb560cc	升级请求缺少来源校验	go	api/internal/handler/worker	TestWorkerOriginBeforeUpgrade/other_host
+f7f4472	存储故障误报身份过期	go	api/internal/middleware	TestWorkerAuthDistinguishesRedisOutage/unavailable
+6baede0	循环内延迟释放导致响应积压	go	tools/guardrails	TestRequestCleanup/worker/defer-body
+d7f89b4	非法计划表达式解析失败引发崩溃	go	tools/guardrails	TestScheduleParsing/parse-error
+797efe6	临时状态缺少过期时间	go	tools/guardrails	TestTransientStateExpiry/scripts
+bd54e99	写入失败后仍返回成功	go	internal/model	TestBatchWriteFailureReceiptMongo
+e139455	临时文件未清理	go	tools/guardrails	TestTemporaryFileOwnership/internal/cleanup
+a8c4f22	兼容接口路由别名丢失	go	api/internal/handler	TestCompatibilityRouteAliases//api/v1/organization/create
+d751e0f	大响应在代理层写入临时文件	web	ReleaseContracts	does not log query strings
+65b8977	旧筛选的统计请求晚到后覆盖新一页的数字	web	PaginationContracts	分页和统计只使用最后一次请求的响应
+a0bd466	把存量记录读取错误当作不存在并尝试插入	go	internal/model	TestObservationReadFailureMongo
+4c92fcc	旧角色缺少菜单字段时没有默认权限，迁移也不能覆盖主动清空的菜单	go	internal/model	TestLegacyRoleMenusMongo
+c65dbc2	全量读取调用受列表默认页长限制	backout	-	-
+a9eef19	测试环境中带行键的真实表格挂载崩溃	web	AssetInventoryCardView	目标行渲染标签/备注/颜色标记
+cd07bbd	BUG-001 未登录时仍发出私有请求	web	RequestSession	会话已切换或未登录时不发送私有请求
+8a2e654	同一批数据重复回写时误报全部写入失败	go	internal/model	TestObservationHistoryMongo/replay
+9493c97	一体化部署数据库的文件描述符上限过低	web	ReleaseContracts	gives MongoDB the required soft and hard file limits
+a45000c	一体化部署缺少可调的数据库内存上限	web	ReleaseContracts	bounds MongoDB memory with an adjustable nonzero default
+b741e30	读取没有款式字段的旧配置时重置现有配色	web	themePreferences	首次安装和恢复默认使用同一份应用配置
+fe46676	将尚未确认的输入提前写入正式台账	go	tools/guardrails	TestDraftInventoryBoundary
+6818dcf	账号查询失败被模型层当成账号不存在	go	api/internal/logic	TestAccountStoreFailure/unavailable
+b761936	登录服务返回 503 时未保留可区分的错误回执	web	SessionContracts	首次进入登录页时服务不可用或匿名请求被拒绝
+c0ada5a	普通角色能执行管理员专属的节点管理操作	go	api/internal/middleware	TestConsoleWorkerAdministration/install/command
+642c3f2	旧记录缺少类型标记导致后续被跳过	backout	-	-
+fa31d7d	计数时遗漏一个已启用的模块	backout	-	-
+5d2dce8	一项超时连带取消其他项	backout	-	-
+b491eba	旧版自定义通知模板丢失详情	go	pkg/notify	TestLegacyNotificationTemplate
+8768bea	并发更新共享记录时缺少互斥保护	backout	-	-
+e0a68b6	早期已完成的数据因后续处理超时而丢失	backout	-	-
+f99bfa5	同一时间修复另一入口的数据丢失，与 e0a68b6 同因	duplicate	e0a68b6	-
+f06c1e9	后台加载的未捕获异常导致进程退出	backout	-	-
+07fed39	单项处理异常引发整个进程退出	go	tools/guardrails	TestTaskPanicBoundary
+1518c73	并发递增使已完成计数越过总数	go	internal/model	TestConcurrentReceiptCountsMongo/last_slot
+6cb6b3e	共享父上下文取消波及其他操作	backout	-	-
+b68b558	依赖不可用时日志没有备用输出	go	worker/internal/worker	TestTaskLoggerLifetimeWithoutDatabase
+a90b1ba	开发数据库和缓存监听所有网卡	static	compose	-
+34469ff	明确提交空备注或空颜色时被当作未修改	go	api/internal/logic	TestInventoryExplicitClear/omitted_and_empty
+be308ad	详情中两个已启用的模块未计入卡片统计	web	TaskPartialStatus	详情中的模块计数与实际启用卡片一致
+db40cce	工作台曾把已修复记录计入待处理扣分	web	DashboardSummary	已修复记录不计入待处理风险的扣分
+c06f669	直接输入受限路由时未核对角色	browser	navigation	无菜单账号登录只进入个人中心
+bb859fe	旧研判筛选与列表条件不一致，现已移除，仅保留有效条件	web	ReviewConsent	脚本 历史链接仅按有效条件读取列表 · 组合条件
+c71940e	未携带租约的回执通过参数校验	go	api/internal/handler/worker	TestUnownedReceiptRejected
+116767a	重复提交同一阶段回执可能重复增加完成数	go	internal/model	TestConcurrentReceiptCountsMongo/duplicate
+16c43eb	旧 Linux 卸载脚本遗漏独立 Worker 容器及镜像	backout	-	-
+5a0e6a5	旧 Windows 卸载脚本遗漏独立 Worker 容器及镜像	backout	-	-
+3a5de71	超时后未保留之前产生的部分记录	backout	-	-
+3758631	H-9 外部验证报错后被误标为已修复	gap	-	-
+5818e7b	标题提到解除循环依赖，父版与修复版均未发现包导入环	other	-	-
+9bf1479	新增调度入口时包含 H-8 防护，第一父版尚无该调度入口	other	-	-
+239cc3e	Windows 兼容性调整，未证实旧版故障现象	unclear	-	-
+dfc47ac	相邻 Windows 兼容性调整，未说明旧版故障现象	unclear	-	-
+136c5fa	提前结束的记录没有计入总数，状态长期停留在进行中	backout	-	-
+665ee61	增加新模块后再次漏计已启用项，与 fa31d7d 分属两次变更	backout	-	-
+dae4029	配置读取因开发环境或轮换后的凭据不同步而中断	backout	-	-
+#5	执行异常，原因未证实	gap	-	-
+#6	参数长度故障，作者确认修复	gap	-	-
+#8	依赖下载超时，重新拉取恢复	gap	-	-
+#9	任务进度停滞，作者称重新打包后恢复	gap	-	-
+#10	任务无法启动，作者提示遗漏部署	web	ReleaseContracts	includes the default worker
+#16	快速开始访问地址与部署不一致，标签 invalid 仍留存	duplicate	761ea87	-
+#17	导入中断后需反复重试，仅核对已确认批次和未确认数量	web	TemplateImport	断开时保留上一批成功数，分开列出未知与未提交的数量
+#18	报告未展示归属于它的目录记录	go	api/internal/logic	TestReportOwnershipAndExport
+#19	外部接口变更后仍要求邮箱，标签 enhancement	gap	-	-
+#31	任务停滞，仅有截图，无法与 #9 确认同一根因	gap	-	-
+#32	控制台卡顿、侧栏无法滚动、分页遮挡，三种现象	browser	navigation	小屏桌面可以滚动
+#34	输入格式兼容，后续评论 3963703720 重复 #35	go	pkg/utils	TestParseTarget/完整URL
+#35	执行兼容问题，重复 #34 评论	gap	-	-
+#36	正文中的公共后缀误判与修复一致	duplicate	b25f3be	-
+#38	结果缺失，作者指出未配置选项，另一个现象无结论	gap	-	-
+#39	API 不可用时登录页误报过期，仅验证提示	web	SessionContracts	首次进入登录页时服务不可用
+#43	结果不完整，无法确定与 #44 是同一根因	gap	-	-
+#44	结果不完整，作者提议更新，仍有反馈	gap	-	-
+#45	Docker 默认日志无限增长，涉及三份 Compose	web	ReleaseContracts	bounds log storage for every service in docker-compose.yaml
+#48	定时任务执行时配置重置，与 #45 同一提交但根因独立	duplicate	8856df9	-
+#50	任务下发异常、截图显示 0B，已测存量图片展示，未证实根因	gap	-	-
+#52	执行超时，根因未证实	gap	-	-
+#54	执行超时，与 #55 现象重叠	gap	-	-
+#55	执行超时和回退问题，与 #54 部分重叠	gap	-	-
