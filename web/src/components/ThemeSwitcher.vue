@@ -1,239 +1,157 @@
 <template>
-  <el-popover
-    placement="bottom-end"
-    :width="520"
-    trigger="click"
-    popper-class="theme-switcher-popover"
-    :show-arrow="false"
-    :offset="8"
-  >
-    <template #reference>
-      <div class="theme-switch-btn" :title="$t('theme.settings')">
-        <el-icon v-if="themeStore.isDark">
-          <Moon />
-        </el-icon>
-        <el-icon v-else>
-          <Sunny />
-        </el-icon>
+  <button v-if="showSwitch" type="button" class="theme-switch-btn" :title="switchLabel"
+    :aria-label="switchLabel" @click="theme.toggleTheme">
+    <component :is="theme.isDark ? Moon : Sun" :size="17" aria-hidden="true" />
+  </button>
+  <button type="button" class="app-settings-btn" :title="t('theme.settings')" :aria-label="t('theme.settings')"
+    aria-haspopup="dialog" :aria-expanded="open" @click="show">
+    <Settings :size="17" :stroke-width="1.7" aria-hidden="true" />
+  </button>
+  <AppDrawer v-model="open" class="appearance-drawer" :title="t('theme.settings')" size="896px"
+    append-to-body destroy-on-close :show-close="false" :locked="saving" @close="cancel">
+    <template #header="{ close, titleId }">
+      <div class="settings-heading">
+        <div>
+          <h2 :id="titleId">{{ t('theme.settings') }}</h2>
+          <p>{{ t('appearance.hint') }}</p>
+        </div>
+        <button type="button" :disabled="saving" :aria-label="t('common.close')" @click="close">
+          <X :size="16" aria-hidden="true" />
+        </button>
       </div>
     </template>
-    
-    <div class="theme-switcher">
-      <!-- 主题模式选择 -->
-      <div class="theme-section">
-        <div class="section-title">{{ $t('theme.mode') }}</div>
-        <div class="mode-options">
-          <div
-            v-for="mode in themeModes"
-            :key="mode.value"
-            class="mode-option"
-            :class="{ active: themeStore.theme === mode.value }"
-            @click="themeStore.setTheme(mode.value)"
-          >
-            <el-icon :size="18">
-              <component :is="mode.icon" />
-            </el-icon>
-            <span>{{ $t(mode.label) }}</span>
-          </div>
+    <ApplicationSettings v-model:language="language" :inert="saving" />
+    <template #footer>
+      <div class="settings-footer">
+        <p>{{ t(canApplyShared ? 'theme.shared' : 'appearance.localHint') }}</p>
+        <div class="settings-actions">
+          <button type="button" class="copy" :disabled="saving" @click="copy">
+            <component :is="clipboard.has('copy') ? Check : Clipboard" :size="16" aria-hidden="true" />{{ t(clipboard.has('copy') ? 'feedback.copied' : 'appearance.copy') }}
+          </button>
+          <button type="button" :disabled="saving" @click="reset">{{ t('theme.reset') }}</button>
+          <button type="button" :disabled="saving" @click="finish(false)">{{ t('appearance.local') }}</button>
+          <button v-if="canApplyShared" type="button" :disabled="saving" @click="finish(true)">
+            {{ t('theme.apply') }}
+          </button>
         </div>
       </div>
-      
-      <!-- 款式选择 -->
-      <div class="theme-section">
-        <div class="section-title">{{ $t('theme.styleTitle') }}</div>
-        <div class="style-options">
-          <div
-            v-for="style in themeStore.THEME_STYLES"
-            :key="style.value"
-            class="style-option"
-            :class="{ active: themeStore.themeStyle === style.value }"
-            @click="themeStore.setThemeStyle(style.value)"
-          >
-            <div class="style-color-dot" :style="{ background: style.primaryColor }"></div>
-            <div class="style-info">
-              <span class="style-label">{{ $t(style.label) }}</span>
-              <span class="style-desc">{{ $t(style.description) }}</span>
-            </div>
-            <el-icon v-if="themeStore.themeStyle === style.value" class="style-check">
-              <Check />
-            </el-icon>
-          </div>
-        </div>
-      </div>
-    </div>
-  </el-popover>
+    </template>
+  </AppDrawer>
 </template>
 
 <script setup>
+import { useCopyFeedback } from '@/composables/useCopyFeedback'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { useI18n } from 'vue-i18n'
+import { clearFeedback, feedback } from '@/utils/feedback'
+import { Check, Clipboard, Moon, Settings, Sun, X } from 'lucide-vue-next'
+import { showSaveError } from '@/views/settings/saveFeedback'
 import { useThemeStore } from '@/stores/theme'
-import { Sunny, Moon, Monitor, Check } from '@element-plus/icons-vue'
+import { useLocaleStore } from '@/stores/locale'
+import { useAppearanceStore } from '@/stores/appearance'
+import { locale as defaultLocale } from '@/config/application-defaults.json'
+import ApplicationSettings from './appearance/ApplicationSettings.vue'
+import AppDrawer from './common/AppDrawer.vue'
 
-const themeStore = useThemeStore()
+defineProps({ showSwitch: { type: Boolean, default: true } })
 
-const themeModes = [
-  { value: 'light', label: 'theme.light', icon: Sunny },
-  { value: 'dark', label: 'theme.dark', icon: Moon },
-  { value: 'system', label: 'theme.system', icon: Monitor },
-]
+const { t } = useI18n()
+const clipboard = useCopyFeedback({ successMessage: () => t('appearance.copied') })
+const theme = useThemeStore()
+const canApplyShared = computed(() => theme.canApplyShared())
+const locale = useLocaleStore()
+const appearance = useAppearanceStore()
+const switchLabel = computed(() => t(theme.isDark ? 'theme.switchToLight' : 'theme.switchToDark'))
+const open = ref(false)
+const saving = ref(false)
+const language = ref(defaultLocale)
+let original
+
+function show() {
+  if (open.value) return
+  original = { theme: theme.startEditing(), layout: { ...appearance.options } }
+  try {
+    language.value = localStorage.getItem('locale') || defaultLocale
+  } catch {
+    language.value = locale.currentLocale
+  }
+  open.value = true
+}
+
+function cancel() {
+  if (!original) return
+  clipboard.reset()
+  open.value = false
+  saving.value = false
+  theme.restore(original.theme)
+  Object.assign(appearance.options, original.layout)
+  original = undefined
+}
+// 已打开的试色和保存都属于原登录和权限，恢复权限也不能重新启用旧回执。
+watch(() => theme.accessRevision, cancel, { flush: 'sync' })
+onBeforeUnmount(cancel)
+
+function reset() {
+  theme.reset()
+  appearance.reset()
+  language.value = defaultLocale
+}
+
+function copy() {
+  if (!original || saving.value) return
+  const config = { ...theme.snapshot(), layout: appearance.options, locale: language.value }
+  return clipboard.copy(JSON.stringify(config, null, 2))
+}
+
+async function finish(shared) {
+  if (!original || saving.value) return
+  if (shared && !theme.canApplyShared()) return cancel()
+  const editor = original
+  const saveLocal = values => appearance.save(values, () => locale.changeLocale(language.value))
+  let localSaved = true
+  saving.value = true
+  try {
+    if (shared) {
+      clearFeedback('shared-theme')
+      const accepted = await theme.apply(saveLocal)
+      if (original !== editor) return
+      if (!accepted || !theme.canApplyShared()) return cancel()
+      localSaved = accepted.localSaved
+      if (!localSaved) Object.assign(appearance.options, editor.layout)
+    } else {
+      theme.applyLocal(saveLocal)
+    }
+    clipboard.reset()
+    original = undefined
+    open.value = false
+    if (!localSaved) feedback.warning(t('theme.sharedOnly'), 'shared-theme')
+    else if (shared) feedback.banner(t('feedback.theme'), 'shared-theme')
+    else feedback.success(t('appearance.saved'), 'local-theme')
+  } catch (error) {
+    if (original !== editor) return
+    if (shared) showSaveError(t, error, { fallback: 'theme.failed', operation: 'shared-theme' })
+    else feedback.error(t('theme.localFailed'), 'local-theme')
+  } finally {
+    if (!original || original === editor) saving.value = false
+  }
+}
 </script>
 
-<style lang="scss" scoped>
-.theme-switch-btn {
-  width: 36px;
-  height: 36px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  border-radius: 8px;
+<style scoped>
+.theme-switch-btn, .app-settings-btn {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
   cursor: pointer;
-  color: hsl(var(--muted-foreground));
-  transition: all 0.3s;
-
-  &:hover {
-    background: hsl(var(--accent));
-    color: hsl(var(--primary));
-  }
-
-  .el-icon {
-    font-size: 18px;
-  }
+  padding: 0;
+  color: var(--ui-text);
+  background: transparent;
+  border: 0;
+  border-radius: var(--style-radius-btn);
 }
-
-.theme-switcher {
-  .theme-section {
-    margin-bottom: 14px;
-    
-    &:last-child {
-      margin-bottom: 0;
-    }
-  }
-  
-  .section-title {
-    font-size: 12px;
-    font-weight: 600;
-    color: hsl(var(--muted-foreground));
-    margin-bottom: 8px;
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
-  }
-  
-  .mode-options {
-    display: flex;
-    gap: 8px;
-    
-    .mode-option {
-      flex: 1;
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      gap: 4px;
-      padding: 10px 8px;
-      border-radius: 8px;
-      cursor: pointer;
-      border: 2px solid transparent;
-      background: hsl(var(--muted));
-      color: hsl(var(--muted-foreground));
-      transition: all 0.2s;
-      
-      &:hover {
-        background: hsl(var(--accent));
-        color: hsl(var(--foreground));
-      }
-      
-      &.active {
-        border-color: hsl(var(--primary));
-        background: hsl(var(--primary) / 0.1);
-        color: hsl(var(--primary));
-      }
-      
-      span {
-        font-size: 12px;
-        font-weight: 500;
-      }
-    }
-  }
-  
-  .style-options {
-    display: grid;
-    grid-template-columns: repeat(2, 1fr);
-    gap: 6px;
-
-    .style-option {
-      position: relative;
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      padding: 8px 10px;
-      border-radius: 8px;
-      cursor: pointer;
-      border: 2px solid transparent;
-      background: hsl(var(--muted));
-      transition: all 0.2s;
-
-      &:hover {
-        background: hsl(var(--accent));
-      }
-
-      &.active {
-        border-color: hsl(var(--primary));
-        background: hsl(var(--primary) / 0.06);
-      }
-
-      .style-color-dot {
-        flex-shrink: 0;
-        width: 16px;
-        height: 16px;
-        border-radius: 50%;
-        border: 2px solid hsl(var(--border));
-        box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.06);
-      }
-
-      .style-info {
-        display: flex;
-        flex-direction: column;
-        gap: 0;
-        min-width: 0;
-        flex: 1;
-      }
-
-      .style-label {
-        font-size: 12px;
-        font-weight: 600;
-        color: hsl(var(--foreground));
-        line-height: 1.3;
-      }
-
-      .style-desc {
-        font-size: 10px;
-        color: hsl(var(--muted-foreground));
-        line-height: 1.3;
-        white-space: nowrap;
-        overflow: hidden;
-        text-overflow: ellipsis;
-        min-width: 0;
-      }
-
-      .style-check {
-        position: absolute;
-        top: 4px;
-        right: 4px;
-        width: 14px;
-        height: 14px;
-        background: hsl(var(--primary));
-        border-radius: 50%;
-        color: hsl(var(--primary-foreground));
-        font-size: 8px;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-      }
-    }
-  }
-}
+.theme-switch-btn:hover, .app-settings-btn:hover { background: var(--ui-soft); }
+.app-settings-btn svg { transition: transform .3s ease-out; }
+.app-settings-btn:hover svg { transform: rotate(45deg); }
 </style>
-
-<style>
-.theme-switcher-popover {
-  padding: 14px !important;
-}
-</style>
+<style lang="scss" src="./appearance/settings.scss"></style>

@@ -2,12 +2,18 @@ package logic
 
 import (
 	"context"
+	"errors"
+	"strings"
 
 	"cscan/api/internal/svc"
+	"cscan/api/internal/types"
+	"cscan/internal/model"
 
 	"github.com/zeromicro/go-zero/core/logx"
 	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
+	"go.mongodb.org/mongo-driver/mongo/readpref"
 )
 
 const firstDeployCompletedKey = "first_deploy_completed"
@@ -36,54 +42,112 @@ func NewSystemStatusLogic(ctx context.Context, svcCtx *svc.ServiceContext) *Syst
 	}
 }
 
-// Check 检查系统是否已有用户（公开接口，无需认证）
-func (l *SystemStatusLogic) Check() (*SystemStatusResp, error) {
-	// 注册开关：登录页据此决定是否展示注册入口
-	registerEnabled := loadRegistrationConfig(l.ctx, l.svcCtx).Enabled
+// Read the marker and the user count on the primary. An empty user collection
+// cannot override a completed deployment, even after accounts are removed.
+func primaryDatabase(s *svc.ServiceContext) *mongo.Database {
+	return s.MongoClient.Database(s.Config.Mongo.DbName, options.Database().SetReadPreference(readpref.Primary()))
+}
 
-	// 先检查是否有首装完成标记
-	collection := l.svcCtx.MongoClient.Database(l.svcCtx.Config.Mongo.DbName).Collection("system_config")
-	var flagDoc struct {
-		Value bool `bson:"value"`
-	}
-	err := collection.FindOne(l.ctx, bson.M{"key": firstDeployCompletedKey}).Decode(&flagDoc)
-	if err == nil && flagDoc.Value {
-		// 已完成首装，恒返回 hasUsers=true
-		return &SystemStatusResp{
-			Code:            0,
-			Msg:             "success",
-			HasUsers:        true,
-			IsFirstDeploy:   false,
-			RegisterEnabled: registerEnabled,
-		}, nil
-	}
+type registrationDecision struct {
+	types.RegistrationConfig
+	first    bool
+	markerID bson.RawValue
+}
 
-	// 未标记，查询用户数
-	count, err := l.svcCtx.UserModel.Count(l.ctx, bson.M{})
+func (policy *registrationDecision) deploymentCompleted(ctx context.Context, db *mongo.Database) (bool, error) {
+	c, err := db.Collection("system_config").Find(ctx, settingIdentity(firstDeployCompletedKey), options.Find().SetLimit(2))
 	if err != nil {
-		logx.Errorf("[SystemStatus] count users failed: %v", err)
-		return &SystemStatusResp{Code: 500, Msg: "系统错误"}, nil
+		return false, err
+	}
+	var rows []bson.Raw
+	if err := c.All(ctx, &rows); err != nil {
+		return false, err
+	}
+	if len(rows) == 0 {
+		return false, nil
+	}
+	if len(rows) != 1 {
+		return false, errors.New("ambiguous setup state")
 	}
 
-	hasUsers := count > 0
-	if hasUsers {
-		// 写入首装完成标记（upsert，文档不存在时创建），后续请求免全表 Count
-		_, err := collection.UpdateOne(l.ctx,
-			bson.M{"key": firstDeployCompletedKey},
-			bson.M{"$set": bson.M{"key": firstDeployCompletedKey, "value": true}},
-			options.Update().SetUpsert(true),
-		)
-		if err != nil {
-			logx.Errorf("[SystemStatus] mark first deploy completed failed: %v", err)
+	// BSON decoding into a bool may coerce a number or silently accept null.
+	// Reject duplicate fields and array-valued keys matched by MongoDB equality.
+	fields, err := rows[0].Elements()
+	if err != nil {
+		return false, err
+	}
+	values := make(map[string]bson.RawValue, 3)
+	for _, field := range fields {
+		name := strings.ToLower(field.Key())
+		switch name {
+		case "_id", "key", "value":
+			if name != field.Key() || values[name].Type != 0 {
+				return false, errors.New("ambiguous setup field")
+			}
+			values[name] = field.Value()
 		}
 	}
+	stored, keyOK := values["key"].StringValueOK()
+	done, flagOK := values["value"].BooleanOK()
+	if !keyOK || stored != firstDeployCompletedKey || !flagOK || !validSettingID(values["_id"], firstDeployCompletedKey) {
+		return false, errors.New("invalid setup state")
+	}
+	policy.markerID = values["_id"]
+	return done, nil
+}
 
+func (policy registrationDecision) markDeploymentCompleted(ctx context.Context, db *mongo.Database) {
+	// Create only the reserved marker. A pre-existing marker can be sealed
+	// only if the same record still has the exact scalar key and false flag.
+	create := policy.markerID.Type == 0
+	filter := bson.M{"key": firstDeployCompletedKey, "_id": "system_config:" + firstDeployCompletedKey}
+	update := bson.M{"$setOnInsert": bson.M{"value": true}}
+	if !create {
+		filter["_id"] = policy.markerID
+		filter["$expr"] = bson.M{"$eq": bson.A{bson.A{"$key", "$value"}, bson.A{firstDeployCompletedKey, false}}}
+		update = bson.M{"$set": bson.M{"value": true}}
+	}
+	_, err := db.Collection("system_config").UpdateOne(ctx, filter, update, options.Update().SetUpsert(create))
+	if err != nil {
+		// The user already exists. Do not report an unsuccessful registration
+		// or invite another insert. A subsequent status check retries the write.
+		logx.Errorf("[SystemStatus] mark first deploy completed failed: %T", err)
+	}
+}
+
+func registrationPolicy(ctx context.Context, s *svc.ServiceContext) (registrationDecision, error) {
+	cfg, _, err := loadRegistrationConfig(ctx, s)
+	policy := registrationDecision{RegistrationConfig: cfg}
+	if err != nil {
+		return policy, err
+	}
+	db := primaryDatabase(s)
+	done, err := policy.deploymentCompleted(ctx, db)
+	if err != nil || done {
+		return policy, err
+	}
+	count, err := model.NewUserModel(db).Count(ctx, bson.M{})
+	if err != nil {
+		return policy, err
+	}
+	policy.first = count == 0
+	if !policy.first {
+		policy.markDeploymentCompleted(ctx, db)
+	}
+	return policy, nil
+}
+
+// Check 检查系统是否已有用户（公开接口，无需认证）
+func (l *SystemStatusLogic) Check() (*SystemStatusResp, error) {
+	policy, err := registrationPolicy(l.ctx, l.svcCtx)
+	if err != nil {
+		return &SystemStatusResp{Code: 500, Msg: "系统状态读取失败"}, nil
+	}
 	return &SystemStatusResp{
-		Code:          0,
-		Msg:           "success",
-		HasUsers:      hasUsers,
-		IsFirstDeploy: !hasUsers,
-		// 首装无用户时注册必然可用（首位 superadmin 创建不受开关限制）
-		RegisterEnabled: hasUsers == false || registerEnabled,
+		Code:            0,
+		Msg:             "success",
+		HasUsers:        !policy.first,
+		IsFirstDeploy:   policy.first,
+		RegisterEnabled: policy.first || policy.Enabled,
 	}, nil
 }

@@ -2,14 +2,14 @@ package logic
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"cscan/api/internal/svc"
 	"cscan/api/internal/types"
+	"cscan/internal/model"
 
 	"github.com/zeromicro/go-zero/core/logx"
-	"go.mongodb.org/mongo-driver/bson"
-	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
 const themeConfigKey = "theme_config"
@@ -30,29 +30,15 @@ func NewThemeConfigGetLogic(ctx context.Context, svcCtx *svc.ServiceContext) *Th
 }
 
 func (l *ThemeConfigGetLogic) ThemeConfigGet() (*types.ThemeConfigResp, error) {
-	collection := l.svcCtx.MongoClient.Database(l.svcCtx.Config.Mongo.DbName).Collection("system_config")
-
-	var result struct {
-		Key    string            `bson:"key"`
-		Config types.ThemeConfig `bson:"config"`
-	}
-
-	err := collection.FindOne(l.ctx, bson.M{"key": themeConfigKey}).Decode(&result)
+	setting, err := loadManagedSetting(l.ctx, l.svcCtx, themeConfigKey)
 	if err != nil {
-		// 如果没有配置，返回默认配置
-		return &types.ThemeConfigResp{
-			Code: 0,
-			Msg:  "success",
-			Config: &types.ThemeConfig{
-				Theme: "system",
-			},
-		}, nil
+		return &types.ThemeConfigResp{Code: 500, Msg: "读取主题配置失败"}, nil
 	}
 
 	return &types.ThemeConfigResp{
 		Code:   0,
 		Msg:    "success",
-		Config: &result.Config,
+		Config: &setting.theme,
 	}, nil
 }
 
@@ -71,8 +57,24 @@ func NewThemeConfigSaveLogic(ctx context.Context, svcCtx *svc.ServiceContext) *T
 	}
 }
 
+func validSharedTheme(theme, style string) bool {
+	if theme != "light" && theme != "dark" && theme != "system" {
+		return false
+	}
+	switch style {
+	case "", "classic", "console", "fantastic":
+		return true
+	}
+	// The current client stores a small JSON palette. Bound the shared payload
+	// while allowing future palette keys without a coordinated API release.
+	raw, ok := strings.CutPrefix(style, "fantastic:")
+	return ok && len(raw) <= 4096 && !model.RestrictedConfig(raw)
+}
+
 func (l *ThemeConfigSaveLogic) ThemeConfigSave(req *types.ThemeConfigSaveReq) (*types.ThemeConfigResp, error) {
-	collection := l.svcCtx.MongoClient.Database(l.svcCtx.Config.Mongo.DbName).Collection("system_config")
+	if !validSharedTheme(req.Theme, req.ThemeStyle) {
+		return &types.ThemeConfigResp{Code: 400, Msg: "主题或界面款式无效"}, nil
+	}
 
 	config := types.ThemeConfig{
 		Theme:      req.Theme,
@@ -80,21 +82,14 @@ func (l *ThemeConfigSaveLogic) ThemeConfigSave(req *types.ThemeConfigSaveReq) (*
 		UpdateTime: time.Now().Format("2006-01-02 15:04:05"),
 	}
 
-	// 使用upsert更新或插入配置
-	filter := bson.M{"key": themeConfigKey}
-	update := bson.M{
-		"$set": bson.M{
-			"key":    themeConfigKey,
-			"config": config,
-		},
+	_, code := saveManagedSetting(l.ctx, l.svcCtx, themeConfigKey, "", config)
+	if code == 409 {
+		return &types.ThemeConfigResp{Code: 409, Msg: "主题配置已变化，请重新加载"}, nil
 	}
-
-	opts := options.Update().SetUpsert(true)
-	_, err := collection.UpdateOne(l.ctx, filter, update, opts)
-	if err != nil {
+	if code != 0 {
 		return &types.ThemeConfigResp{
 			Code: 500,
-			Msg:  "保存失败: " + err.Error(),
+			Msg:  "保存主题配置失败",
 		}, nil
 	}
 

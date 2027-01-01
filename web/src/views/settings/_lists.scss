@@ -1,0 +1,239 @@
+// Import into scoped views so the shared layout never affects unrelated tools.
+@mixin _stack-when($width, $by-container) {
+  @if $by-container {
+    @container (max-width: #{$width}) { @content; }
+  } @else {
+    @media (max-width: $width) { @content; }
+  }
+}
+
+@mixin management($stack-width: 767px, $by-container: false) {
+  .management-card {
+    min-width: 0;
+    @if $by-container { container-type: inline-size; }
+    :deep(.el-table) {
+      font-size: 14px;
+      border: 1px solid var(--ui-border);
+      border-radius: 8px;
+      overflow: hidden;
+    }
+    :deep(.el-table .row-actions .cell) {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px 14px;
+    }
+    :deep(.row-actions .el-button) { font-size: 13px; margin: 0; }
+  }
+  .management-toolbar {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: var(--ui-gap);
+    .el-input { width: min(280px, 100%); }
+    .el-select { width: min(172px, 100%); }
+    :deep(.el-input__prefix-inner > svg) { margin-right: 8px; }
+  }
+  .management-pagination {
+    display: flex;
+    justify-content: flex-end;
+    margin-top: var(--ui-gap);
+  }
+  .field-label { display: none; }
+  @include _stack-when($stack-width, $by-container) {
+    // Reflow existing rows so actions remain visible, with a single set of controls.
+    .stacked-rows {
+      :deep(.el-table), :deep(.el-table .el-scrollbar__wrap) { max-height: none !important; }
+      :deep(.el-table__header-wrapper) {
+        position: absolute;
+        clip-path: inset(50%);
+        height: 1px;
+        overflow: hidden;
+      }
+      :deep(.el-table .el-scrollbar__view),
+      :deep(.el-table__body),
+      :deep(.el-table__empty-block),
+      :deep(.el-table__body tbody) {
+        display: block;
+        width: 100% !important;
+      }
+      :deep(.el-table__body colgroup) { display: none; }
+      :deep(.el-table__row) {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) auto;
+        padding: 14px;
+        gap: 8px;
+        border-bottom: 1px solid var(--ui-border);
+      }
+      :deep(.el-table__row.hover-row) { background: var(--el-table-row-hover-bg-color); }
+      :deep(.el-table .el-table__row td.el-table__cell) {
+        display: block;
+        grid-column: 1 / -1;
+        padding: 0;
+        border: none;
+        background: transparent;
+        min-width: 0;
+        .cell {
+          padding: 0;
+          font-size: 13px;
+          white-space: normal;
+          overflow-wrap: anywhere;
+        }
+        &:first-child { grid-column: 1; }
+        &.row-status { grid-area: 1 / 2; align-self: center; }
+        &.row-actions { padding-top: 4px; }
+      }
+      .field-label {
+        display: inline;
+        margin-right: 8px;
+        color: var(--ui-muted);
+      }
+    }
+  }
+  @media (max-width: 600px) {
+    .management-toolbar {
+      gap: 8px;
+      .el-input, .el-select { width: 100%; }
+    }
+    .management-pagination { justify-content: center; }
+  }
+}
+
+@mixin progress {
+  .persistent-task-bar {
+    margin-bottom: var(--ui-gap);
+  }
+
+  .persistent-task-card {
+    border-inline-start: 4px solid var(--ui-primary);
+    :deep(.el-card__body) {
+      padding: 12px var(--ui-gap);
+    }
+  }
+
+  .persistent-task-content,
+  .persistent-task-info,
+  .persistent-task-progress,
+  .persistent-task-result,
+  .persistent-task-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    min-width: 0;
+    gap: 8px;
+  }
+
+  .persistent-task-content { gap: 12px; }
+  .persistent-task-info { flex: 1 1 260px; }
+  .persistent-task-title { font-size: 14px; font-weight: 600; }
+  .persistent-task-url, .persistent-task-stat {
+    color: var(--ui-muted);
+    font-size: 13px;
+    overflow-wrap: anywhere;
+  }
+  .persistent-task-progress {
+    flex: 1 1 280px;
+    .el-progress { flex: 1 1 120px; min-width: 0; }
+  }
+  .persistent-task-actions { margin-inline-start: auto; }
+  @media (prefers-reduced-motion: no-preference) {
+    .rotating { animation: task-spin 1.5s linear infinite; }
+    @keyframes task-spin { to { transform: rotate(360deg); } }
+  }
+}
+
+@mixin library {
+  @include progress;
+
+  // Reserve space beside the tab strip for its action, keeping the panels full-width.
+  .tabs-with-action {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 12px;
+  }
+  .flex-grow-tabs {
+    display: contents;
+    > :deep(.el-tabs__header) {
+      min-width: 0;
+      margin-bottom: 0;
+    }
+    // 一次翻动一整屏可能始终截断同一个标签。按标签换行，选中线跟随所在行。
+    > :deep(.el-tabs__header .el-tabs__nav) {
+      float: none;
+      flex-wrap: wrap;
+      column-gap: 40px;
+      @media (max-width: 760px) { column-gap: 16px; }
+    }
+    > :deep(.el-tabs__header .el-tabs__item) { padding-inline: 0; }
+    > :deep(.el-tabs__header .el-tabs__active-bar) { display: none; }
+    > :deep(.el-tabs__header .el-tabs__item.is-active) {
+      border-bottom: 2px solid var(--el-color-primary);
+    }
+    > :deep(.el-tabs__content) {
+      grid-column: 1 / -1;
+      min-width: 0;
+    }
+  }
+  .tabs-action-buttons {
+    grid-area: 1 / 2;
+    align-self: center;
+  }
+
+  .card-header, .header-actions, .stats-bar, .filter-form {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+  .card-header > span:first-child {
+    font-size: 16px;
+    font-weight: 600;
+    color: var(--ui-text);
+    overflow-wrap: anywhere;
+  }
+  .card-header-hint {
+    color: var(--ui-muted);
+    font-weight: normal;
+    margin-left: 0;
+  }
+  .header-actions { margin-inline-start: auto; }
+  .header-actions .el-button + .el-button { margin-left: 0; }
+  .header-actions, .tabs-action-buttons {
+    .el-button { min-height: 30px; }
+    .el-button :deep(.el-icon:first-child) { margin-inline-end: 4px; }
+  }
+  .filter-form .el-form-item { margin: 0; }
+  .filter-form, .stats-bar { margin-bottom: 16px; }
+  .tip-text {
+    margin: 0 0 16px;
+    padding: 10px 12px;
+    background: var(--el-fill-color-lighter);
+    border-radius: 6px;
+    border-inline-start: 3px solid var(--el-color-primary-light-5);
+    color: var(--ui-muted);
+    font-size: 13px;
+    line-height: 1.6;
+    overflow-wrap: anywhere;
+  }
+  .pagination {
+    margin-top: 16px;
+    justify-content: flex-end;
+  }
+
+  @media (max-width: 760px) {
+    .header-actions {
+      width: 100%;
+      margin-inline-start: 0;
+    }
+    .filter-form .el-form-item {
+      width: 100%;
+      :deep(.el-form-item__label) { min-width: 64px; justify-content: start; }
+      .el-input, .el-select { flex: 1; min-width: 0; }
+    }
+  }
+  @media (max-width: 480px) {
+    .tabs-with-action { grid-template-columns: minmax(0, 1fr); }
+    .tabs-action-buttons { grid-area: 1 / 1; justify-self: end; }
+  }
+}
