@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"cscan/internal/egress"
 	"cscan/pkg/geolocation"
 
 	"github.com/zeromicro/go-zero/core/logx"
@@ -39,12 +40,15 @@ const (
 // Stable Nmap reason codes. Callers aggregate these codes rather than matching
 // process or XML error text.
 const (
-	NmapReasonLaunchError  = "nmap_launch_error"
-	NmapReasonNonzeroExit  = "nmap_nonzero_exit"
-	NmapReasonXMLParse     = "nmap_xml_parse_error"
-	NmapReasonTimeout      = "nmap_timeout"
-	NmapReasonCanceled     = "nmap_canceled"
-	NmapReasonNoHostRecord = "nmap_no_host_record"
+	NmapReasonLaunchError   = "nmap_launch_error"
+	NmapReasonNonzeroExit   = "nmap_nonzero_exit"
+	NmapReasonXMLParse      = "nmap_xml_parse_error"
+	NmapReasonTimeout       = "nmap_timeout"
+	NmapReasonCanceled      = "nmap_canceled"
+	NmapReasonNoHostRecord  = "nmap_no_host_record"
+	NmapReasonEgressFailure = "egress_failure"
+	// NmapReasonNoAnswer 代理已应答连接成功，但其应答不可信，目标也没有返回数据。
+	NmapReasonNoAnswer = "egress_no_answer"
 )
 
 // PortIdentifyResult is the one-for-one result of dispatching a normalized
@@ -255,13 +259,13 @@ func (s *NmapScanner) Scan(ctx context.Context, config *ScanConfig) (*ScanResult
 		}
 	}
 
-	// 确保并发数至少为1，最大不超过5（避免过度并发）
+	// 确保并发数至少为1，最大不超过可同时运行的进程数
 	if opts.Concurrent <= 0 {
 		opts.Concurrent = 1
 	}
-	if opts.Concurrent > 5 {
-		logWarn("Nmap concurrent %d exceeds maximum 5, limiting to 5", opts.Concurrent)
-		opts.Concurrent = 5
+	if limit := toolSlots.capacity(systemToolMemoryMB); opts.Concurrent > limit {
+		logWarn("Nmap concurrent %d exceeds maximum %d, limiting to %d", opts.Concurrent, limit, limit)
+		opts.Concurrent = limit
 	}
 
 	// 端口识别超时以用户配置为准（默认 30s，来源于 scheduler.PortIdentifyConfig.Timeout）。
@@ -290,12 +294,8 @@ func (s *NmapScanner) Scan(ctx context.Context, config *ScanConfig) (*ScanResult
 	}
 
 	// 解析目标
-	targetParseResult := ParseTargetsForPortScan(config.Target)
-	for _, t := range config.Targets {
-		res := ParseTargetsForPortScan(t)
-		targetParseResult.WithPort = append(targetParseResult.WithPort, res.WithPort...)
-		targetParseResult.WithoutPort = append(targetParseResult.WithoutPort, res.WithoutPort...)
-	}
+	targetParseResult := ParsePortScanTargets(config.Target, config.Targets)
+	dropped := LogTruncatedTargets(func(_ string, format string, args ...interface{}) { logWarn(format, args...) }, targetParseResult)
 
 	var cleanTargets []string
 	seenTarget := make(map[string]bool)
@@ -328,7 +328,25 @@ func (s *NmapScanner) Scan(ctx context.Context, config *ScanConfig) (*ScanResult
 	opts.Ports = portsToString(ports)
 
 	// 执行nmap扫描
-	assets, identifyResults := s.runNmapWithLogger(ctx, targets, opts, config.OnTargetDone, config.OnProgress, logInfo, logWarn, logError, logDebug)
+	var assets []*Asset
+	var identifyResults []PortIdentifyResult
+	if egress.FromContext(ctx) != nil {
+		// nmap 的 --proxies 对端口扫描无效；出口启用时逐个 host:port 经出口做 TCP 连接探测，不退回直连。
+		logInfo("扫描出口已启用，nmap 无法经代理工作，改用经出口的 TCP 连接探测")
+		identifyResults = identifyThroughEgress(ctx, normalizeNmapTargets(targets), uniqueNmapPorts(parsePorts(opts.Ports)), opts)
+		assets = portIdentifyResultsToAssets(identifyResults, logInfo)
+		silent := 0
+		for _, identify := range identifyResults {
+			if identify.ErrorCode == NmapReasonNoAnswer {
+				silent++
+			}
+		}
+		if silent > 0 {
+			logWarn("%s", unansweredNotice(len(assets), silent))
+		}
+	} else {
+		assets, identifyResults = s.runNmapWithLogger(ctx, targets, opts, config.OnTargetDone, config.OnProgress, logInfo, logWarn, logError, logDebug)
+	}
 	if config.EventLogger != nil {
 		for _, identify := range identifyResults {
 			config.EventLogger(EventNmapPortResult, "nmap", string(identify.Outcome), map[string]interface{}{
@@ -342,6 +360,7 @@ func (s *NmapScanner) Scan(ctx context.Context, config *ScanConfig) (*ScanResult
 		MainTaskId:          config.MainTaskId,
 		Assets:              assets,
 		PortIdentifyResults: identifyResults,
+		Diagnostic:          TruncationDiagnostic("portscan", len(cleanTargets), dropped),
 	}, nil
 }
 
@@ -451,7 +470,16 @@ func (s *NmapScanner) scanSinglePortWithLevelLogger(ctx context.Context, targets
 	if opts.Args != "" {
 		args = append(args, strings.Fields(opts.Args)...)
 	}
+	// Everything after "--" is a host, so a target can never be read as an option.
+	args = append(args, "--")
 	args = append(args, targets...)
+
+	release, err := toolSlots.acquire(ctx, systemToolMemoryMB)
+	if err != nil {
+		logError("Nmap: canceled while waiting for process slot")
+		return uniformPortIdentifyResults(targets, port, PortCanceled, NmapReasonCanceled)
+	}
+	defer release()
 
 	timeout := time.Duration(opts.Timeout) * time.Second
 	if timeout <= 0 {
@@ -459,15 +487,6 @@ func (s *NmapScanner) scanSinglePortWithLevelLogger(ctx context.Context, targets
 	}
 	portCtx, portCancel := context.WithTimeout(ctx, timeout)
 	defer portCancel()
-
-	if !acquireProcessSlot(portCtx) {
-		if errors.Is(portCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
-			return uniformPortIdentifyResults(targets, port, PortTimeout, NmapReasonTimeout)
-		}
-		logError("Nmap: canceled while waiting for process slot")
-		return uniformPortIdentifyResults(targets, port, PortCanceled, NmapReasonCanceled)
-	}
-	defer releaseProcessSlot()
 
 	logInfo("系统执行命令：%s", FormatCommandLine("nmap", args))
 	runner := s.commandRunner
@@ -505,11 +524,10 @@ func (s *NmapScanner) scanSinglePortWithLevelLogger(ctx context.Context, targets
 
 func runNmapCommand(ctx context.Context, args []string) nmapCommandResult {
 	cmd := exec.CommandContext(ctx, "nmap", args...)
-	setSysProcAttr(cmd)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	if err := cmd.Start(); err != nil {
+	if err := startTool(cmd); err != nil {
 		return nmapCommandResult{StartErr: err}
 	}
 
@@ -521,8 +539,72 @@ func runNmapCommand(ctx context.Context, args []string) nmapCommandResult {
 		<-done
 		return nmapCommandResult{Stdout: stdout.Bytes(), Stderr: stderr.Bytes(), WaitErr: ctx.Err()}
 	case err := <-done:
-		return nmapCommandResult{Stdout: stdout.Bytes(), Stderr: stderr.Bytes(), WaitErr: err}
+		return nmapCommandResult{Stdout: stdout.Bytes(), Stderr: stderr.Bytes(), WaitErr: explainExit("nmap", err)}
 	}
+}
+
+// identifyThroughEgress 逐个 host:port 经任务出口做 TCP 连接探测，产出与 Nmap 相同结构的识别结果，按端口分组排列。
+func identifyThroughEgress(ctx context.Context, targets []string, ports []int, opts *NmapOptions) []PortIdentifyResult {
+	if len(targets) == 0 || len(ports) == 0 {
+		return nil
+	}
+	results := make([]PortIdentifyResult, len(targets)*len(ports))
+	for index := range results {
+		results[index] = PortIdentifyResult{Host: targets[index%len(targets)], Port: ports[index/len(targets)], Outcome: PortCanceled, ErrorCode: NmapReasonCanceled}
+	}
+	concurrent := min(max(opts.Concurrent, 1), 5)
+	jobs := make(chan int)
+	var wg sync.WaitGroup
+	for i := 0; i < concurrent; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for index := range jobs {
+				results[index] = probeThroughEgress(ctx, targets[index%len(targets)], ports[index/len(targets)], opts.Timeout)
+			}
+		}()
+	}
+	// 未派发的探测保持取消状态。
+dispatch:
+	for index := range results {
+		select {
+		case <-ctx.Done():
+			break dispatch
+		case jobs <- index:
+		}
+	}
+	close(jobs)
+	wg.Wait()
+	return results
+}
+
+// probeThroughEgress 经任务出口判定单个端口，未设置出口时直连。代理应答成功但不能证明连通时，改按目标是否返回数据判定。
+// 出口自身的故障（不可达、认证被拒）记为执行失败，其余连接失败与代理拒绝转发都视为端口关闭。
+func probeThroughEgress(ctx context.Context, host string, port, timeoutSec int) PortIdentifyResult {
+	timeout := time.Duration(timeoutSec) * time.Second
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	proven, err := egress.FromContext(ctx).ProbePort(ctx, host, port, timeout)
+	if err == nil && !proven {
+		return confirmThroughEgress(ctx, host, port)
+	}
+	result := PortIdentifyResult{Host: host, Port: port}
+	var failure *egress.Error
+	var slow net.Error
+	switch {
+	case err == nil:
+		result.Outcome = PortOpen
+	case ctx.Err() != nil:
+		result.Outcome, result.ErrorCode = PortCanceled, NmapReasonCanceled
+	case errors.As(err, &failure) && failure.Kind != egress.Denied:
+		result.Outcome, result.ErrorCode = PortExecError, NmapReasonEgressFailure
+	case errors.As(err, &slow) && slow.Timeout():
+		result.Outcome, result.ErrorCode = PortTimeout, NmapReasonTimeout
+	default:
+		result.Outcome = PortClosed
+	}
+	return result
 }
 
 func normalizeNmapTargets(targets []string) []string {
@@ -544,6 +626,10 @@ func normalizeNmapTargets(targets []string) []string {
 
 func normalizeNmapHost(host string) string {
 	host = strings.TrimSpace(host)
+	// nmap would parse a leading '-' as an option; such a value never names a host.
+	if strings.HasPrefix(host, "-") {
+		return ""
+	}
 	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
 		host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
 	}

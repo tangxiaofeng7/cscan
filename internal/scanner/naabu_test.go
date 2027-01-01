@@ -209,10 +209,13 @@ func requireFlagValue(t *testing.T, args []string, flag, want string) {
 }
 
 func TestEffectiveNaabuProcessConcurrency(t *testing.T) {
+	previous := toolSlots
+	t.Cleanup(func() { toolSlots = previous })
 	tests := []struct {
 		name        string
 		workers     int
 		targetCount int
+		memory      uint64
 		want        int
 	}{
 		{name: "no targets", workers: 50, targetCount: 0, want: 0},
@@ -222,10 +225,13 @@ func TestEffectiveNaabuProcessConcurrency(t *testing.T) {
 		{name: "limited by target count", workers: 4, targetCount: 2, want: 2},
 		{name: "limited by process cap", workers: 50, targetCount: 20, want: 5},
 		{name: "configured workers", workers: 3, targetCount: 20, want: 3},
+		{name: "limited by memory", workers: 50, targetCount: 20, memory: 2 << 30, want: 2},
+		{name: "at least one on tiny nodes", workers: 50, targetCount: 20, memory: 256 << 20, want: 1},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			toolSlots = newProcessSlots(tt.memory)
 			if got := EffectiveNaabuProcessConcurrency(tt.workers, tt.targetCount); got != tt.want {
 				t.Fatalf("EffectiveNaabuProcessConcurrency(%d, %d)=%d, want %d", tt.workers, tt.targetCount, got, tt.want)
 			}

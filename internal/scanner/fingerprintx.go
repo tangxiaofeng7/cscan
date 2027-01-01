@@ -3,10 +3,13 @@ package scanner
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
 	"time"
+
+	"cscan/internal/egress"
 
 	"github.com/zeromicro/go-zero/core/logx"
 )
@@ -192,12 +195,21 @@ func (s *FingerprintxScanner) scanSingleTarget(
 	opts *FingerprintxOptions,
 	taskLog func(level, format string, args ...interface{}),
 ) {
-	target := fmt.Sprintf("%s:%d", asset.Host, asset.Port)
-	args := []string{"-json", "-timeout", fmt.Sprintf("%d", opts.Timeout)}
-	if opts.FastMode {
-		args = append(args, "-fast")
+	if egress.FromContext(ctx) != nil {
+		s.scanSingleTargetThroughEgress(ctx, asset, opts, taskLog)
+		return
 	}
-	args = append(args, target)
+	target := fmt.Sprintf("%s:%d", asset.Host, asset.Port)
+	timeoutMs := opts.Timeout * 1000
+	if timeoutMs <= 0 {
+		timeoutMs = 2000
+	}
+	// 官方 fingerprintx v1.1.19（pflag/cobra）：--json 无短横别名，--timeout 单位为毫秒，
+	// 目标必须经 -t 传入（位置参数会报 "missing input of targets"）。
+	args := []string{"--json", "--timeout", fmt.Sprintf("%d", timeoutMs), "-t", target}
+	if opts.FastMode {
+		args = append(args, "-f")
+	}
 
 	taskLog("INFO", "[Fingerprintx] CLI: %s %s", "fingerprintx", strings.Join(args, " "))
 
@@ -228,8 +240,14 @@ func (s *FingerprintxScanner) scanSingleTarget(
 			taskLog("DEBUG", "[Fingerprintx] JSON parse failed line=%d: %v, line=%s", lineCount, err, line)
 			continue
 		}
-		key := fmt.Sprintf("%s:%d", fxr.Host, fxr.Port)
-		resultMap[key] = &fxr
+		// IP 目标时 fingerprintx 省略 host 字段（只填 ip），域名目标才回填 host。
+		// 两种键都登记，确保无论 asset.Host 是 IP 还是域名都能命中。
+		if fxr.Host != "" {
+			resultMap[fmt.Sprintf("%s:%d", fxr.Host, fxr.Port)] = &fxr
+		}
+		if fxr.IP != "" {
+			resultMap[fmt.Sprintf("%s:%d", fxr.IP, fxr.Port)] = &fxr
+		}
 	}
 	taskLog("DEBUG", "[Fingerprintx] %s: lines=%d parseFail=%d results=%d", target, lineCount, parseFailCount, len(resultMap))
 
@@ -274,6 +292,32 @@ func (s *FingerprintxScanner) scanSingleTarget(
 		}
 	}
 	asset.IsHTTP = IsHTTPService(asset.Service, asset.Port)
+	taskLog("DEBUG", "[Fingerprintx] %s result: service=%s app=%v bannerLen=%d isHTTP=%v",
+		target, asset.Service, asset.App, len(asset.Banner), asset.IsHTTP)
+}
+
+// scanSingleTargetThroughEgress 在进程内运行 fingerprintx 插件：CLI 没有代理参数，连接改经任务出口建立。
+func (s *FingerprintxScanner) scanSingleTargetThroughEgress(
+	ctx context.Context,
+	asset *Asset,
+	opts *FingerprintxOptions,
+	taskLog func(level, format string, args ...interface{}),
+) {
+	target := fmt.Sprintf("%s:%d", asset.Host, asset.Port)
+	taskLog("INFO", "[Fingerprintx] 经扫描出口探测 %s", target)
+	service, err := fingerprintThroughEgress(ctx, asset.Host, asset.Port, time.Duration(opts.Timeout)*time.Second, opts.FastMode)
+	if err != nil {
+		level := "DEBUG"
+		if errors.Is(err, errPluginPanic) {
+			level = "WARN"
+		}
+		taskLog(level, "[Fingerprintx] %s 未能识别: %v", target, err)
+		asset.IsHTTP = IsHTTPService(asset.Service, asset.Port)
+		return
+	}
+	if service != nil {
+		applyService(asset, service)
+	}
 	taskLog("DEBUG", "[Fingerprintx] %s result: service=%s app=%v bannerLen=%d isHTTP=%v",
 		target, asset.Service, asset.App, len(asset.Banner), asset.IsHTTP)
 }

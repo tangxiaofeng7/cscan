@@ -11,6 +11,8 @@ import (
 	"sync"
 	"time"
 
+	"cscan/internal/egress"
+
 	"github.com/zeromicro/go-zero/core/logx"
 )
 
@@ -186,62 +188,145 @@ func (s *MasscanScanner) Scan(ctx context.Context, config *ScanConfig) (*ScanRes
 		}
 	}
 
-	// 检查masscan是否安装
-	if !checkMasscanInstalled() {
-		logFn("ERROR", "masscan not installed, falling back to tcp scan")
-		// 回退到 TCP 扫描时必须把已解析的 Masscan 配置显式转换为
-		// PortScanOptions；PortScanner 不识别 MasscanOptions 或 scheduler 配置。
-		if fallbackOptions == nil {
-			fallbackOptions = &PortScanOptions{Tool: "tcp"}
-		}
-		// 使用 Masscan 解析后的有效值覆盖 fallback，确保 scheduler 配置、
-		// 旧 PortScanOptions 和默认值在 TCP 路径上保持一致。
-		fallbackOptions.Tool = "tcp"
-		fallbackOptions.Ports = opts.Ports
-		fallbackOptions.Rate = opts.Rate
-		fallbackOptions.Timeout = opts.Timeout
-		fallbackOptions.PortThreshold = opts.PortThreshold
-		fallbackOptions.SkipHostDiscovery = opts.SkipHostDiscovery
-		fallbackOptions.ExcludeHosts = opts.ExcludeHosts
-		if fallbackOptions.Concurrent <= 0 {
-			fallbackOptions.Concurrent = fallbackConcurrent
-		}
-		fallbackConfig := *config
-		fallbackConfig.Options = fallbackOptions
-		tcpScanner := NewPortScanner()
-		return tcpScanner.Scan(ctx, &fallbackConfig)
-	}
-
-	// 解析目标
+	// masscan has no "--" separator, so a target that reads as an option must be refused
+	// before any scan path consumes it.
 	targets := parseTargets(config.Target)
 	if len(config.Targets) > 0 {
 		targets = append(targets, config.Targets...)
 	}
+	if err := ValidatePositionalTargets(targets); err != nil {
+		logFn("ERROR", "[Masscan] refusing to scan: %v", err)
+		return nil, err
+	}
+
+	// masscan 以原始 SYN 包探测，无法经代理工作；出口启用时改用经出口的 TCP 连接扫描，不退回直连。
+	if egress.FromContext(ctx) != nil {
+		logFn("INFO", "扫描出口已启用，masscan 无法经代理工作，改用经出口的 TCP 连接扫描")
+		return tcpFallback(ctx, config, opts, fallbackOptions, fallbackConcurrent)
+	}
+
+	// 检查masscan是否安装
+	if !checkMasscanInstalled() {
+		logFn("ERROR", "masscan not installed, falling back to tcp scan")
+		return tcpFallback(ctx, config, opts, fallbackOptions, fallbackConcurrent)
+	}
 
 	// 执行masscan扫描（传入阈值参数）
-	assets := s.runMasscan(ctx, targets, opts, logFn)
+	assets, diagnostic := s.runMasscan(ctx, targets, opts, logFn)
 
 	return &ScanResult{
 		MainTaskId:   config.MainTaskId,
 		Assets:       assets,
 		SkippedHosts: s.collectSkippedHosts(),
+		Diagnostic:   diagnostic,
 	}, nil
 }
 
+// masscanDiagnostic 根据实际执行情况产出端口扫描诊断。masscan 不设诊断时会被上层当作 COMPLETE，
+// 因此拿不到进程槽、被超时掐断、启动失败或非零退出时必须显式报告失败/超时，
+// 避免把"零端口"误判为"扫描完成"。runErr 为进程启动或等待错误（nil 表示正常结束）。
+func masscanDiagnostic(ctx context.Context, targets int, ran bool, assets int, runErr error) *ScanDiagnostic {
+	diag := &ScanDiagnostic{Phase: "masscan", Coverage: Coverage{Input: targets}}
+	switch {
+	case ctx.Err() == context.Canceled:
+		diag.Status = PhaseCanceled
+		diag.Coverage.Skipped = targets
+		diag.WarningCodes = []string{ReasonCanceled}
+	case ctx.Err() == context.DeadlineExceeded:
+		diag.setMasscanIncomplete(targets, assets, ReasonTimeout)
+	case !ran || runErr != nil:
+		// 进程槽获取失败、启动失败或非零退出：不是超时，按执行失败处理。
+		diag.setMasscanIncomplete(targets, assets, ReasonExecutionError)
+	default:
+		diag.Status = PhaseComplete
+		diag.Coverage.Attempted, diag.Coverage.Succeeded = targets, targets
+	}
+	return diag
+}
+
+// setMasscanIncomplete 标记未完成：有部分资产记为 PARTIAL，否则按给定原因记为 FAILED。
+func (diag *ScanDiagnostic) setMasscanIncomplete(targets, assets int, reason string) {
+	if assets > 0 {
+		diag.Status = PhasePartial
+		diag.Coverage.Attempted, diag.Coverage.Succeeded = targets, targets
+		diag.WarningCodes = []string{ReasonPartialOutput}
+		return
+	}
+	diag.Status = PhaseFailed
+	if reason == ReasonTimeout {
+		diag.Coverage.TimedOut = targets
+	} else {
+		diag.Coverage.Failed = targets
+	}
+	diag.WarningCodes = []string{reason}
+}
+
+// tcpFallback 把 Masscan 解析后的有效配置转换为 PortScanOptions 交给 TCP 扫描器；
+// masscan 未安装或扫描出口启用时使用，TCP 扫描器经 ctx 携带的任务出口连接目标。
+func tcpFallback(ctx context.Context, config *ScanConfig, opts *MasscanOptions, fallbackOptions *PortScanOptions, fallbackConcurrent int) (*ScanResult, error) {
+	// 回退到 TCP 扫描时必须把已解析的 Masscan 配置显式转换为
+	// PortScanOptions；PortScanner 不识别 MasscanOptions 或 scheduler 配置。
+	if fallbackOptions == nil {
+		fallbackOptions = &PortScanOptions{Tool: "tcp"}
+	}
+	// 使用 Masscan 解析后的有效值覆盖 fallback，确保 scheduler 配置、
+	// 旧 PortScanOptions 和默认值在 TCP 路径上保持一致。
+	fallbackOptions.Tool = "tcp"
+	fallbackOptions.Ports = opts.Ports
+	fallbackOptions.Rate = opts.Rate
+	fallbackOptions.Timeout = opts.Timeout
+	fallbackOptions.PortThreshold = opts.PortThreshold
+	fallbackOptions.SkipHostDiscovery = opts.SkipHostDiscovery
+	fallbackOptions.ExcludeHosts = opts.ExcludeHosts
+	if fallbackOptions.Concurrent <= 0 {
+		fallbackOptions.Concurrent = fallbackConcurrent
+	}
+	fallbackConfig := *config
+	fallbackConfig.Options = fallbackOptions
+	return NewPortScanner().Scan(ctx, &fallbackConfig)
+}
+
+// attributeMasscanHost 把 masscan 输出的一个开放端口归属到主机：
+// IP 来自某个域名目标的解析结果时用该域名作为 Host（并记录其 IPv4），否则按 IP 记录
+func attributeMasscanHost(ipToDomain map[string]string, ip string, port int) *Asset {
+	asset := &Asset{
+		Authority: fmt.Sprintf("%s:%d", ip, port),
+		Host:      ip,
+		Port:      port,
+		Category:  getCategory(ip),
+	}
+	if domain, ok := ipToDomain[ip]; ok {
+		asset.Authority = fmt.Sprintf("%s:%d", domain, port)
+		asset.Host, asset.Category = domain, "domain"
+		asset.IPV4 = []IPInfo{{IP: ip}}
+	}
+	return asset
+}
+
 // runMasscan 运行masscan
-func (s *MasscanScanner) runMasscan(ctx context.Context, targets []string, opts *MasscanOptions, logFn func(level, format string, args ...interface{})) []*Asset {
+func (s *MasscanScanner) runMasscan(ctx context.Context, targets []string, opts *MasscanOptions, logFn func(level, format string, args ...interface{})) ([]*Asset, *ScanDiagnostic) {
 	var assets []*Asset
 
 	// 实时端口阈值检测：记录每个主机的开放端口数量和是否已超过阈值
 	hostPortCount := make(map[string]int)
 	skippedHosts := make(map[string]bool)
 
-	// 查找域名目标（masscan会将域名解析为IP）
-	var domainTarget string
+	// masscan 输出只有 IP。域名目标先解析为 IP 建立 IP→域名 映射，结果按 IP 归属回对应域名；
+	// 纯 IP 目标或解析结果不一致的 IP 按原 IP 记录，不能全部算到第一个域名上
+	ipToDomain := make(map[string]string)
 	for _, target := range targets {
-		if getCategory(target) == "domain" {
-			domainTarget = target
-			break
+		if getCategory(target) != "domain" {
+			continue
+		}
+		ips, err := egress.LookupIP(ctx, target)
+		if err != nil {
+			logFn("WARN", "[Masscan] resolve %s failed, its results will be recorded by IP: %v", target, err)
+			continue
+		}
+		for _, ip := range ips {
+			if _, exists := ipToDomain[ip.String()]; !exists {
+				ipToDomain[ip.String()] = target
+			}
 		}
 	}
 
@@ -268,24 +353,23 @@ func (s *MasscanScanner) runMasscan(ctx context.Context, targets []string, opts 
 	// 仅记录非敏感执行摘要，不记录完整命令参数。
 	logFn("INFO", "[Masscan] CLI: targets=%d ports_configured=%t", len(targets), opts.Ports != "")
 
-	// 全局信号量：与 CmdExecutor 共用，限制所有扫描模块并发外部进程数
-	if !acquireProcessSlot(ctx) {
+	release, err := toolSlots.acquire(ctx, systemToolMemoryMB)
+	if err != nil {
 		logFn("INFO", "Masscan canceled while waiting for process slot")
-		return assets
+		return assets, masscanDiagnostic(ctx, len(targets), false, 0, err)
 	}
-	defer releaseProcessSlot()
+	defer release()
 
 	cmd := exec.CommandContext(ctx, "masscan", args...)
-	setSysProcAttr(cmd)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		logFn("ERROR", "masscan stdout pipe error: %v", err)
-		return assets
+		return assets, masscanDiagnostic(ctx, len(targets), false, 0, err)
 	}
 
-	if err := cmd.Start(); err != nil {
+	if err := startTool(cmd); err != nil {
 		logFn("ERROR", "masscan start error: %v", err)
-		return assets
+		return assets, masscanDiagnostic(ctx, len(targets), false, 0, err)
 	}
 
 	// goroutine for cmd.Wait() — ensures process is reaped even if scanner blocks
@@ -312,11 +396,8 @@ func (s *MasscanScanner) runMasscan(ctx context.Context, targets []string, opts 
 			continue
 		}
 
-		// 确定主机标识（用于阈值检测）
+		// 确定主机标识（用于阈值检测）：阈值按实际 IP 统计
 		hostKey := result.IP
-		if domainTarget != "" {
-			hostKey = domainTarget
-		}
 
 		// 如果该主机已被标记为跳过，直接忽略后续结果
 		if skippedHosts[hostKey] {
@@ -348,38 +429,23 @@ func (s *MasscanScanner) runMasscan(ctx context.Context, targets []string, opts 
 					continue
 				}
 
-				// 如果原始目标是域名，使用域名作为Authority和Host
-				host := result.IP
-				authority := fmt.Sprintf("%s:%d", result.IP, port.Port)
-				category := getCategory(result.IP)
-
-				if domainTarget != "" {
-					host = domainTarget
-					authority = fmt.Sprintf("%s:%d", domainTarget, port.Port)
-					category = "domain"
-				}
-
-				asset := &Asset{
-					Authority: authority,
-					Host:      host,
-					Port:      port.Port,
-					Category:  category,
-				}
-				assets = append(assets, asset)
+				// 归属到解析出该 IP 的域名；未命中映射的按 IP 记录
+				assets = append(assets, attributeMasscanHost(ipToDomain, result.IP, port.Port))
 			}
 		}
 	}
 
-	if err := <-done; err != nil {
+	waitErr := <-done
+	if waitErr != nil {
 		if ctx.Err() != nil {
 			logFn("INFO", "Masscan canceled for targets")
 		} else {
-			logFn("ERROR", "Masscan command failed: %v", err)
+			logFn("ERROR", "Masscan command failed: %v", waitErr)
 		}
 	}
 
 	logFn("DEBUG", "[Masscan] completed: assets=%d parseFail=%d", len(assets), parseFailCount)
-	return assets
+	return assets, masscanDiagnostic(ctx, len(targets), true, len(assets), explainExit("masscan", waitErr))
 }
 
 // checkMasscanInstalled 检查masscan是否安装

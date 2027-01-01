@@ -2,12 +2,15 @@ package scanner
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"cscan/internal/egress"
 	"cscan/pkg/geolocation"
 	"cscan/pkg/utils"
 
@@ -85,15 +88,27 @@ func (o *PortScanOptions) Validate() error {
 	return nil
 }
 
+// defaultPortProbeTimeoutSeconds 单次端口探测的默认超时；零超时等于无限等待
+const defaultPortProbeTimeoutSeconds = 5
+
 // Scan 执行端口扫描
 func (s *PortScanner) Scan(ctx context.Context, config *ScanConfig) (*ScanResult, error) {
 	opts, ok := config.Options.(*PortScanOptions)
 	if !ok {
 		opts = &PortScanOptions{
 			Ports:      "21,22,23,25,80,443,3306,3389,6379,8080",
-			Timeout:    5,
+			Timeout:    defaultPortProbeTimeoutSeconds,
 			Concurrent: 1,
 		}
+	}
+	if err := opts.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid port scan options: %w", err)
+	}
+	// 零超时等于无限等待：配置未给出时回落到默认值，不修改调用方的选项对象
+	if opts.Timeout <= 0 {
+		normalized := *opts
+		normalized.Timeout = defaultPortProbeTimeoutSeconds
+		opts = &normalized
 	}
 
 	logFn := func(level, format string, args ...interface{}) {
@@ -115,12 +130,8 @@ func (s *PortScanner) Scan(ctx context.Context, config *ScanConfig) (*ScanResult
 		config.Target, opts.Tool, opts.Ports, opts.Timeout, opts.Concurrent)
 
 	// 解析目标
-	targetParseResult := ParseTargetsForPortScan(config.Target)
-	for _, t := range config.Targets {
-		res := ParseTargetsForPortScan(t)
-		targetParseResult.WithPort = append(targetParseResult.WithPort, res.WithPort...)
-		targetParseResult.WithoutPort = append(targetParseResult.WithoutPort, res.WithoutPort...)
-	}
+	targetParseResult := ParsePortScanTargets(config.Target, config.Targets)
+	dropped := LogTruncatedTargets(logFn, targetParseResult)
 
 	logFn("INFO", "PortScanner(CLI): parsed targets: withoutPort=%d withPort=%d", len(targetParseResult.WithoutPort), len(targetParseResult.WithPort))
 
@@ -159,21 +170,99 @@ func (s *PortScanner) Scan(ctx context.Context, config *ScanConfig) (*ScanResult
 	logFn("INFO", "PortScanner(CLI): final targets=%d ports=%d", len(targets), len(ports))
 
 	// 执行扫描
-	assets := s.scanPorts(ctx, targets, ports, opts)
+	found, err := s.scanPorts(ctx, targets, ports, opts, connectProbe(opts.Timeout))
+	if err != nil {
+		return nil, err
+	}
+	found.report("端口扫描", logFn)
 
-	logFn("INFO", "PortScanner(CLI): scan completed, found %d open ports", len(assets))
+	logFn("INFO", "PortScanner(CLI): scan completed, found %d open ports", len(found.assets))
 
+	diagnostic := TruncationDiagnostic("portscan", len(targets), dropped)
+	if egress.FromContext(ctx) != nil {
+		diagnostic = found.diagnostic(ctx, len(targets))
+		ApplyTruncation(diagnostic, dropped)
+	}
 	return &ScanResult{
 		MainTaskId: config.MainTaskId,
-		Assets:     assets,
+		Assets:     found.assets,
+		Diagnostic: diagnostic,
 	}, nil
 }
 
-// scanPorts 扫描端口
-func (s *PortScanner) scanPorts(ctx context.Context, targets []string, ports []int, opts *PortScanOptions) []*Asset {
-	var assets []*Asset
+const (
+	minConfirmConcurrency = 5
+	maxConfirmConcurrency = 50
+)
+
+// portProbe 判定单个端口。
+type portProbe func(ctx context.Context, host string, port int) PortIdentifyResult
+
+// connectProbe 先连接端口再按需核实，timeoutSec 是单次连接的等待秒数。
+func connectProbe(timeoutSec int) portProbe {
+	return func(ctx context.Context, host string, port int) PortIdentifyResult {
+		return probeThroughEgress(ctx, host, port, timeoutSec)
+	}
+}
+
+var errProxyLost = errors.New("代理未受理连接（不可用或超过其并发限制）")
+
+// connectScan 进程内端口扫描的结果。
+type connectScan struct {
+	assets     []*Asset
+	silent     int      // 代理应答成功但目标没有返回数据的端口数
+	expired    int      // 连接超时的端口数
+	lost       int      // 因代理未受理连接而没有结论的端口数
+	unresolved []string // 无法解析、不能确认是否属于排除目标而跳过的域名
+}
+
+// report 说明没有按开放或关闭下结论的端口，subject 是日志中的目标或阶段名。
+func (r connectScan) report(subject string, logFn func(level, format string, args ...interface{})) {
+	if r.silent > 0 {
+		logFn("WARN", "%s：%s", subject, unansweredNotice(len(r.assets), r.silent))
+	}
+	if r.lost > 0 {
+		logFn("ERROR", "%s：%v，%d 个端口没有结论", subject, errProxyLost, r.lost)
+	}
+	if len(r.unresolved) > 0 {
+		logFn("ERROR", "%s：无法解析 %s，不能确认是否属于排除目标，已跳过", subject, strings.Join(r.unresolved, "，"))
+	}
+}
+
+// failure 返回使部分端口没有结论的原因，nil 表示全部已有结论。
+func (r connectScan) failure() error {
+	switch {
+	case r.lost > 0:
+		return errProxyLost
+	case len(r.unresolved) > 0:
+		return errors.New("目标无法解析")
+	}
+	return nil
+}
+
+// diagnostic 没有结论的端口须写进诊断，不设诊断会被上层当作扫描完成。
+func (r connectScan) diagnostic(ctx context.Context, targets int) *ScanDiagnostic {
+	diagnostic := masscanDiagnostic(ctx, targets, true, len(r.assets), r.failure())
+	diagnostic.Phase = "portscan"
+	return diagnostic
+}
+
+// scanPorts 在进程内用 probe 逐个判定目标的端口。外部工具自行跳过排除目标，经出口代替它们时须在连接之前剔除。
+func (s *PortScanner) scanPorts(ctx context.Context, targets []string, ports []int, opts *PortScanOptions, probe portProbe) (connectScan, error) {
+	var found connectScan
+	var allowed []string
 	var mu sync.Mutex
 	var wg sync.WaitGroup
+
+	route := egress.FromContext(ctx)
+	var excluded *utils.BlacklistMatcher
+	if route != nil {
+		var err error
+		if excluded, err = utils.NewExcludeHostsMatcher(opts.ExcludeHosts); err != nil {
+			return found, fmt.Errorf("排除目标无效: %w", err)
+		}
+	}
+	isExcluded := func(host string) bool { return excluded != nil && excluded.IsBlacklisted(host) }
 
 	// 预先解析域名的 IP 和地理位置（避免每个端口重复解析）
 	type targetInfo struct {
@@ -183,7 +272,11 @@ func (s *PortScanner) scanPorts(ctx context.Context, targets []string, ports []i
 	}
 	targetIPMap := make(map[string]*targetInfo)
 	for _, target := range targets {
+		if isExcluded(target) {
+			continue
+		}
 		if utils.IsIPAddress(target) {
+			allowed = append(allowed, target)
 			// 目标本身就是 IP
 			locStr, _ := ipLocator.Locate(target)
 			location := geolocation.NormalizeLocation(locStr)
@@ -195,7 +288,15 @@ func (s *PortScanner) scanPorts(ctx context.Context, targets []string, ports []i
 			continue
 		}
 		// 域名：DNS 解析
-		ips, err := net.LookupIP(target)
+		ips, err := egress.LookupIP(ctx, target)
+		if excluded != nil && len(ips) == 0 {
+			found.unresolved = append(found.unresolved, target)
+			continue
+		}
+		if slices.ContainsFunc(ips, func(ip net.IP) bool { return isExcluded(ip.String()) }) {
+			continue
+		}
+		allowed = append(allowed, target)
 		if err != nil || len(ips) == 0 {
 			continue
 		}
@@ -214,21 +315,21 @@ func (s *PortScanner) scanPorts(ctx context.Context, targets []string, ports []i
 		targetIPMap[target] = info
 	}
 
+	concurrent := min(max(opts.Concurrent, 1), 5)
+	if route != nil {
+		// 连接数由出口统一限制；需要核实的端口大多在等待目标应答，按配置的线程数同时进行。
+		concurrent = min(max(opts.Concurrent, minConfirmConcurrency), maxConfirmConcurrency)
+		ports = commonPortsFirst(ports)
+	}
+
 	// 创建任务通道
 	taskChan := make(chan struct {
 		target string
 		port   int
-	}, opts.Concurrent)
-
-	if opts.Concurrent <= 0 {
-		opts.Concurrent = 1
-	}
-	if opts.Concurrent > 5 {
-		opts.Concurrent = 5
-	}
+	}, concurrent)
 
 	// 启动工作协程
-	for i := 0; i < opts.Concurrent; i++ {
+	for i := 0; i < concurrent; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -237,7 +338,10 @@ func (s *PortScanner) scanPorts(ctx context.Context, targets []string, ports []i
 				case <-ctx.Done():
 					return
 				default:
-					if isPortOpenWithContext(ctx, task.target, task.port, opts.Timeout) {
+					result := probe(ctx, task.target, task.port)
+					mu.Lock()
+					switch {
+					case result.Outcome == PortOpen:
 						asset := &Asset{
 							Authority: utils.BuildTargetWithPort(task.target, task.port),
 							Host:      task.target,
@@ -249,23 +353,28 @@ func (s *PortScanner) scanPorts(ctx context.Context, targets []string, ports []i
 							asset.IPV4 = info.ipv4
 							asset.IPV6 = info.ipv6
 						}
-						mu.Lock()
-						assets = append(assets, asset)
-						mu.Unlock()
+						found.assets = append(found.assets, asset)
+					case result.ErrorCode == NmapReasonNoAnswer:
+						found.silent++
+					case result.ErrorCode == NmapReasonTimeout:
+						found.expired++
+					case result.ErrorCode == NmapReasonEgressFailure:
+						found.lost++
 					}
+					mu.Unlock()
 				}
 			}
 		}()
 	}
 
 	// 分发任务
-	for _, target := range targets {
+	for _, target := range allowed {
 		for _, port := range ports {
 			select {
 			case <-ctx.Done():
 				close(taskChan)
 				wg.Wait()
-				return assets
+				return found, nil
 			case taskChan <- struct {
 				target string
 				port   int
@@ -277,25 +386,17 @@ func (s *PortScanner) scanPorts(ctx context.Context, targets []string, ports []i
 	close(taskChan)
 	wg.Wait()
 
-	return assets
+	// 代理受理连接后不再答复时，端口同样等到超时，看起来与目标丢弃数据包无异。
+	if route != nil && found.expired > 0 && !proxyAnswers(ctx, route) && ctx.Err() == nil {
+		found.lost += found.expired
+	}
+	return found, nil
 }
 
 // isPortOpen 检查端口是否开放
 func isPortOpen(host string, port int, timeout int) bool {
 	address := net.JoinHostPort(host, fmt.Sprintf("%d", port))
 	conn, err := net.DialTimeout("tcp", address, time.Duration(timeout)*time.Second)
-	if err != nil {
-		return false
-	}
-	conn.Close()
-	return true
-}
-
-// isPortOpenWithContext 检查端口是否开放（支持 context 取消）
-func isPortOpenWithContext(ctx context.Context, host string, port int, timeout int) bool {
-	address := net.JoinHostPort(host, fmt.Sprintf("%d", port))
-	d := net.Dialer{Timeout: time.Duration(timeout) * time.Second}
-	conn, err := d.DialContext(ctx, "tcp", address)
 	if err != nil {
 		return false
 	}

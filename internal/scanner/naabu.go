@@ -5,14 +5,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"cscan/internal/egress"
 	"cscan/pkg/geolocation"
 	"cscan/pkg/utils"
 
@@ -29,7 +32,9 @@ const (
 	DefaultPortScanTargetTimeoutSeconds = 120
 	// DefaultNaabuProbeTimeoutMilliseconds 是 naabu 单次端口探测的默认等待时间。
 	DefaultNaabuProbeTimeoutMilliseconds = 1000
-	maxNaabuProcessConcurrency           = 5
+	// minNaabuConnectPasses 是直连 CONNECT 扫描的最少探测轮数（-retries）：单次等待通常短于内核重发间隔，
+	// 只探测一轮时丢一个包就会漏掉开放端口。
+	minNaabuConnectPasses = 2
 )
 
 // naabuSem 已移除：全局并发限制统一在 CmdExecutor.Execute/StreamLines 中实现，
@@ -57,17 +62,7 @@ func EffectiveNaabuProcessConcurrency(workers, targetCount int) int {
 	if targetCount <= 0 {
 		return 0
 	}
-	concurrency := workers
-	if concurrency <= 0 {
-		concurrency = 1
-	}
-	if concurrency > maxNaabuProcessConcurrency {
-		concurrency = maxNaabuProcessConcurrency
-	}
-	if concurrency > targetCount {
-		concurrency = targetCount
-	}
-	return concurrency
+	return min(max(workers, 1), toolSlots.capacity(ToolConfigs["naabu"].MemoryLimitMB), targetCount)
 }
 
 // CountNaabuProcessTargets 返回 Naabu 实际会启动的目标进程数。
@@ -336,12 +331,8 @@ func (s *NaabuScanner) Scan(ctx context.Context, config *ScanConfig) (*ScanResul
 		return nil, err
 	}
 
-	targetParseResult := ParseTargetsForPortScan(config.Target)
-	for _, t := range config.Targets {
-		res := ParseTargetsForPortScan(t)
-		targetParseResult.WithPort = append(targetParseResult.WithPort, res.WithPort...)
-		targetParseResult.WithoutPort = append(targetParseResult.WithoutPort, res.WithoutPort...)
-	}
+	targetParseResult := ParsePortScanTargets(config.Target, config.Targets)
+	dropped := LogTruncatedTargets(logFn, targetParseResult)
 
 	var cleanTargets []string
 	seenHost := make(map[string]bool)
@@ -377,7 +368,13 @@ func (s *NaabuScanner) Scan(ctx context.Context, config *ScanConfig) (*ScanResul
 		return &ScanResult{MainTaskId: config.MainTaskId, Assets: []*Asset{}}, nil
 	}
 
+	// naabu 只支持 SOCKS5 代理；HTTP 出口下逐个目标改用经出口的 TCP 连接扫描，不退回直连。
+	if !egress.CanLaunch(ctx, "naabu") {
+		logFn("INFO", "扫描出口为 HTTP 代理，naabu 仅支持 SOCKS5，改用经出口的 TCP 连接扫描")
+	}
+
 	assets, thresholdExceeded, diagnostic := s.runNaabuCLI(ctx, config, opts, logFn)
+	ApplyTruncation(diagnostic, dropped)
 	result := &ScanResult{
 		MainTaskId:   config.MainTaskId,
 		Assets:       assets,
@@ -388,6 +385,64 @@ func (s *NaabuScanner) Scan(ctx context.Context, config *ScanConfig) (*ScanResul
 		return result, ErrPortThresholdExceeded
 	}
 	return result, nil
+}
+
+// scanInProcess 在时限内用 probe 逐个判定目标的端口，返回开放端口与执行结论。
+func (s *NaabuScanner) scanInProcess(ctx context.Context, target string, ports []int, limit time.Duration, opts *PortScanOptions, probe portProbe, logFn func(level, format string, args ...interface{})) ([]*Asset, string) {
+	targetCtx, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+	found, err := NewPortScanner().scanPorts(targetCtx, []string{target}, ports, opts, probe)
+	if err != nil {
+		logFn("ERROR", "%s：%v", target, err)
+		return nil, "exit_error"
+	}
+	found.report(target, logFn)
+	outcome := classifyNaabuProcessOutcome(ctx, targetCtx.Err(), 0)
+	switch {
+	case outcome == "timeout":
+		logFn("WARN", "%s：已到单目标时限，部分端口没有结论，仅保留已确认的 %d 个开放端口", target, len(found.assets))
+	case outcome == "success" && found.failure() != nil:
+		outcome = "exit_error"
+	}
+	return found.assets, outcome
+}
+
+// settle 按端口阈值收下目标的开放端口：超过阈值的目标不产出资产，诊断保留完整计数。
+func (r *naabuTargetResult) settle(assets []*Asset, threshold int, logFn func(level, format string, args ...interface{})) {
+	r.diagnostic.Stats.AcceptedPorts = len(assets)
+	r.thresholdExceeded = exceedsNaabuPortThreshold(r.diagnostic.Stats, threshold)
+	if r.thresholdExceeded {
+		logFn("WARN", "Naabu(CLI)：目标=%s 开放端口数 %d 超过阈值 %d", r.target, len(assets), threshold)
+		return
+	}
+	r.assets = assets
+	if len(assets) > 0 {
+		logFn("INFO", "开放端口：%s -> %s", r.target, portsToString(portsOf(assets)))
+	}
+}
+
+// provenByExit 报告 naabu 经出口连通的端口是否确实开放，直连时恒为真。naabu 刚用大量连接扫完，代理可能一时繁忙，连不上时再试。
+func provenByExit(ctx context.Context, route *egress.Route, target string, ports []int) bool {
+	if route == nil {
+		return true
+	}
+	for attempt := range 3 {
+		if attempt > 0 && !waitRetry(ctx) {
+			return false
+		}
+		if proven, err := route.ProbePort(ctx, target, ports[attempt%len(ports)], egress.Timeout); err == nil {
+			return proven
+		}
+	}
+	return false
+}
+
+func portsOf(assets []*Asset) []int {
+	ports := make([]int, len(assets))
+	for i, asset := range assets {
+		ports[i] = asset.Port
+	}
+	return ports
 }
 
 func (s *NaabuScanner) runNaabuCLI(ctx context.Context, config *ScanConfig, opts *NaabuOptions, logFn func(level, format string, args ...interface{})) ([]*Asset, bool, *ScanDiagnostic) {
@@ -402,12 +457,7 @@ func (s *NaabuScanner) runNaabuCLI(ctx context.Context, config *ScanConfig, opts
 		portsStr = optimizePortsForNaabu(opts.Ports)
 	}
 
-	targetParseResult := ParseTargetsForPortScan(config.Target)
-	for _, t := range config.Targets {
-		res := ParseTargetsForPortScan(t)
-		targetParseResult.WithPort = append(targetParseResult.WithPort, res.WithPort...)
-		targetParseResult.WithoutPort = append(targetParseResult.WithoutPort, res.WithoutPort...)
-	}
+	targetParseResult := ParsePortScanTargets(config.Target, config.Targets)
 
 	var cleanTargets []string
 	seenHost := make(map[string]bool)
@@ -567,10 +617,16 @@ func (s *NaabuScanner) scanTargetCLI(ctx context.Context, target, portsStr strin
 		result.diagnostic.DurationMs = time.Since(startedAt).Milliseconds()
 		emitNaabuParseEvent(eventLog, target, result.diagnostic)
 	}()
-	// 单目标 Context 是 Web targetTimeout 的真正执行边界；等待全局进程槽也计入该预算。
+	// Web targetTimeout 是单目标的执行边界，由执行器从进程启动时开始计时，不含排队等待。
 	targetTimeout := opts.targetTimeoutDuration()
-	targetCtx, targetCancel := context.WithTimeout(ctx, targetTimeout)
-	defer targetCancel()
+
+	if !egress.CanLaunch(ctx, "naabu") {
+		assets, outcome := s.scanInProcess(ctx, target, parsePorts(opts.Ports), targetTimeout,
+			&PortScanOptions{Concurrent: opts.Workers, ExcludeHosts: opts.ExcludeHosts}, connectProbe(max((opts.ProbeTimeoutMs+999)/1000, 1)), logFn)
+		result.diagnostic = NaabuTargetDiagnostic{Source: NaabuParseSourceNone, ProcessOutcome: outcome, OutputFileEmpty: true}
+		result.settle(assets, opts.PortThreshold, logFn)
+		return result
+	}
 
 	tmpFile, err := os.CreateTemp("", "naabu-*.json")
 	if err != nil {
@@ -582,14 +638,26 @@ func (s *NaabuScanner) scanTargetCLI(ctx context.Context, target, portsStr strin
 	tmpFile.Close()
 	defer os.Remove(tmpPath)
 
-	args := buildNaabuArgs(target, portsStr, tmpPath, opts)
+	route := egress.FromContext(ctx)
+	trusted := route.Trusted()
+	launch := *opts
+	if !trusted {
+		launch.PortThreshold = 0 // 代理可能对每个端口都应答成功，阈值留到核实之后判断
+	}
+	if route != nil {
+		// naabu 经代理时最多等待 2 倍 -timeout，其中还包含代理握手；等待过短会漏掉慢速出口后的开放端口。
+		launch.ProbeTimeoutMs = max(launch.ProbeTimeoutMs, int(egress.Timeout/time.Millisecond)/2)
+	} else if launch.ScanType == "c" {
+		launch.Retries = max(launch.Retries, minNaabuConnectPasses)
+	}
+	args := buildNaabuArgs(target, portsStr, tmpPath, &launch)
 	logFn("INFO", "系统执行命令：%s", s.executor.CommandLine(args))
 
-	execResult, execErr := s.executor.Execute(targetCtx, args, ExecuteOpts{Timeout: targetTimeout, LogFn: logFn})
+	execResult, execErr := s.executor.Execute(ctx, args, ExecuteOpts{Timeout: targetTimeout, LogFn: logFn})
 	if execResult == nil {
 		execResult = &ExecuteResult{}
 	}
-	processOutcome := classifyNaabuProcessOutcome(ctx, targetCtx, execErr, execResult.ExitCode)
+	processOutcome := classifyNaabuProcessOutcome(ctx, execErr, execResult.ExitCode)
 	if processOutcome == "canceled" {
 		// 用户取消时不将残留文件作为已完成结果回调给 Worker。
 		result.diagnostic = NaabuTargetDiagnostic{Source: NaabuParseSourceNone, ProcessOutcome: processOutcome, ExitCode: execResult.ExitCode, OutputFileEmpty: true}
@@ -624,21 +692,18 @@ func (s *NaabuScanner) scanTargetCLI(ctx context.Context, target, portsStr strin
 	if readErr != nil && source == NaabuParseSourceNone {
 		result.diagnostic.ProcessOutcome = "exit_error"
 	}
-	result.thresholdExceeded = exceedsNaabuPortThreshold(stats, opts.PortThreshold)
-	if result.thresholdExceeded {
-		logFn("WARN", "Naabu(CLI)：目标=%s 开放端口数 %d 超过阈值 %d", target, stats.AcceptedPorts, opts.PortThreshold)
-		// 保持既有阈值语义：被跳过的目标不产出部分资产，但诊断保留完整计数。
-		return result
-	}
-	result.assets = assets
-
-	if len(assets) > 0 {
-		ports := make([]string, 0, len(assets))
-		for _, asset := range assets {
-			ports = append(ports, strconv.Itoa(asset.Port))
+	filtered := trusted && exceedsNaabuPortThreshold(stats, opts.PortThreshold) // naabu 已提前停止，目标将被过滤
+	if len(assets) > 0 && !filtered && !provenByExit(ctx, route, target, portsOf(assets)) {
+		// naabu 报告的端口只说明代理受理了连接，用剩余时间逐个核实；排除目标已由 naabu 跳过。
+		confirmed, outcome := s.scanInProcess(ctx, target, portsOf(assets), targetTimeout-execResult.Duration,
+			&PortScanOptions{Concurrent: opts.Workers}, confirmThroughEgress, logFn)
+		open := portsOf(confirmed)
+		assets = slices.DeleteFunc(assets, func(asset *Asset) bool { return !slices.Contains(open, asset.Port) })
+		if result.diagnostic.ProcessOutcome == "success" {
+			result.diagnostic.ProcessOutcome = outcome
 		}
-		logFn("INFO", "开放端口：%s -> %s", target, strings.Join(ports, ","))
 	}
+	result.settle(assets, opts.PortThreshold, logFn)
 	return result
 }
 
@@ -667,11 +732,11 @@ func emitNaabuParseEvent(eventLog ScanEventLogger, target string, diagnostic Naa
 	})
 }
 
-func classifyNaabuProcessOutcome(parentCtx, targetCtx context.Context, execErr error, exitCode int) string {
-	if parentCtx.Err() == context.Canceled || targetCtx.Err() == context.Canceled {
+func classifyNaabuProcessOutcome(ctx context.Context, execErr error, exitCode int) string {
+	if ctx.Err() == context.Canceled {
 		return "canceled"
 	}
-	if targetCtx.Err() == context.DeadlineExceeded {
+	if errors.Is(execErr, context.DeadlineExceeded) {
 		return "timeout"
 	}
 	if execErr != nil || exitCode != 0 {
@@ -820,36 +885,25 @@ func (s *NaabuScanner) collectSkippedHosts() []string {
 	return result
 }
 
-// optimizePortsForNaabu 优化端口参数
+// optimizePortsForNaabu 把端口表达式整理成 -p 的取值。naabu 拒绝含 0 号端口的表达式，逐个列出全部端口又会超出
+// 命令行单个参数的长度上限，因此统一钳位到 1-65535 并合并为范围；没有有效端口时原样交给 naabu 报错。
 func optimizePortsForNaabu(portStr string) string {
-	portStr = strings.TrimSpace(portStr)
-	if portStr == "top100" {
-		return portsToString(GetTop100Ports())
+	ports := slices.Sorted(slices.Values(parsePorts(portStr)))
+	if len(ports) == 0 {
+		return strings.TrimSpace(portStr)
 	}
-	if portStr == "top1000" {
-		return portsToString(GetTop1000Ports())
-	}
-	parts := strings.Split(portStr, ",")
-	if len(parts) == 1 && strings.Contains(parts[0], "-") {
-		return portStr
-	}
-	hasLargeRange := false
-	for _, part := range parts {
-		part = strings.TrimSpace(part)
-		if strings.Contains(part, "-") {
-			rParts := strings.Split(part, "-")
-			if len(rParts) == 2 {
-				start, _ := strconv.Atoi(strings.TrimSpace(rParts[0]))
-				end, _ := strconv.Atoi(strings.TrimSpace(rParts[1]))
-				if end-start > 1000 {
-					hasLargeRange = true
-					break
-				}
-			}
+	var ranges []string
+	for start := 0; start < len(ports); {
+		end := start
+		for end+1 < len(ports) && ports[end+1] == ports[end]+1 {
+			end++
 		}
+		if start == end {
+			ranges = append(ranges, strconv.Itoa(ports[start]))
+		} else {
+			ranges = append(ranges, fmt.Sprintf("%d-%d", ports[start], ports[end]))
+		}
+		start = end + 1
 	}
-	if hasLargeRange {
-		return portStr
-	}
-	return portsToString(parsePorts(portStr))
+	return strings.Join(ranges, ",")
 }
