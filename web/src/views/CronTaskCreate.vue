@@ -7,16 +7,34 @@
           <ArrowLeft />
         </el-icon>{{ $t('common.back') || '返回' }}
       </el-button>
-      <h2 class="page-title">{{ isEdit ? ($t('cronTask.editCronTask') || '编辑定时扫描') : ($t('cronTask.newCronTask') ||
-        '新建定时扫描') }}</h2>
+      <h1 class="page-title">{{ t(isEdit ? 'cronTask.editCronTask' : 'cronTask.newCronTask') }}</h1>
+      <TaskCreationNav v-if="!isEdit && !isAccessIssue(formIssue)" :current="accessPath" />
     </div>
 
+    <el-alert v-if="formIssue" type="error" show-icon :closable="false" :title="taskReadMessage(formIssue, t)">
+      <el-button v-if="formIssue === 'failed'" link type="primary" @click="loadForm">
+        {{ t('task.reloadDetail') }}
+      </el-button>
+    </el-alert>
+    <el-skeleton v-if="formLoading" animated :rows="6" />
+    <template v-if="!formIssue">
+    <div v-show="!formLoading" v-sync-number-disabled="formDisabled" class="record-workspace">
+    <TaskSaveReview plan :name="form.name" :editing="isEdit" :changes="changes" :review="review" :save-issue="saveIssue"
+      :notice-key="saveHint" :metadata-only="metadataOnly" :original-name="originalName">
+      <template v-if="!metadataOnly && form.targetMode === 'asset'" #plan-selection>
+        <div>
+          <dt>{{ t('task.scopeLabel') }}</dt>
+          <dd>{{ !form.orgId ? t('task.scopeAll') : selectionReady ? selectedOrg?.name : t('task.reviewOrgUnknown') }}</dd>
+          <dd>{{ t('cronTask.selectedCount', { count: form.assetIds.length }) }}</dd>
+        </div>
+      </template>
+    </TaskSaveReview>
     <el-card class="create-card">
-      <el-form ref="formRef" :model="form" :rules="rules" label-width="120px" class="cron-task-form">
-        <!-- 基本信息 -->
-        <el-form-item :label="$t('cronTask.cronTaskName')" prop="name">
-          <el-input v-model="form.name" :placeholder="$t('cronTask.pleaseEnterName')" />
-        </el-form-item>
+      <el-form ref="formRef" :model="form" :rules="rules" :disabled="formDisabled" label-width="120px" class="cron-task-form" @submit.prevent>
+        <TaskRecordFields v-model="form.name" :label="t('cronTask.cronTaskName')" :placeholder="t('cronTask.pleaseEnterName')" :dirty="dirty" />
+        <template v-if="!metadataOnly">
+        <TaskRegistrationReminder @review-change="review = $event" :targets="form.targetMode === 'manual' ? form.target : ''"
+          :asset-ids="form.targetMode === 'asset' ? form.assetIds : []" />
 
         <!-- 目标选择区域 -->
         <el-form-item :label="$t('cronTask.scanTarget')" required>
@@ -25,6 +43,10 @@
             <el-radio-button label="asset">{{ $t('cronTask.targetSourceAsset') }}</el-radio-button>
           </el-radio-group>
         </el-form-item>
+        <div v-if="orgsUnavailable" role="alert" class="scope-issue organization-issue">
+          {{ t('task.orgUnavailable') }}
+          <el-button link @click="retryScope">{{ t('readState.retry') }}</el-button>
+        </div>
 
         <!-- 手动输入模式 -->
         <el-form-item v-if="form.targetMode === 'manual'" :label="$t('cronTask.targetContent')" prop="target">
@@ -35,30 +57,40 @@
         <!-- 选择资产模式 -->
         <el-form-item v-if="form.targetMode === 'asset'" :label="$t('cronTask.targetSourceAsset')" prop="assetIds">
           <div class="asset-selector">
-            <!-- 组织筛选 + 全选按钮 -->
             <div class="asset-selector-toolbar">
-              <el-select v-model="form.orgId" :placeholder="$t('cronTask.allOrgs')" clearable filterable
-                style="width: 240px" @change="loadAssetTargets">
-                <el-option v-for="org in organizationList" :key="org.id" :label="org.name" :value="org.id" />
+              <el-select v-model="form.orgId" :placeholder="t('task.scopeLabel')" clearable filterable
+                :loading="loadingOrgs" :disabled="orgsUnavailable" :aria-label="t('task.scopeLabel')"
+                style="width: min(100%, 240px)">
+                <el-option v-for="org in organizationList" :key="org.id" :label="org.name" :value="org.id"
+                  :disabled="org.status !== 'enable'" />
               </el-select>
               <el-input v-model="assetTargetFilter.keyword" :placeholder="$t('cronTask.searchIpDomainTag')" clearable
-                style="width: 240px; margin-left: 10px" @keyup.enter="loadAssetTargets" @clear="loadAssetTargets">
+                style="width: 240px; margin-left: 10px" @keyup.enter="reloadScope" @clear="reloadScope">
                 <template #append>
-                  <el-button @click="loadAssetTargets">{{ $t('common.search') }}</el-button>
+                  <el-button @click="reloadScope">{{ $t('common.search') }}</el-button>
                 </template>
               </el-input>
-              <el-button type="primary" link style="margin-left: 10px" @click="selectAllAssets">{{
+              <el-button type="primary" link style="margin-left: 10px" :loading="isSelectingAllAssets" :disabled="!canSelectAll" @click="selectAllAssets">{{
                 $t('cronTask.selectAll')
               }}</el-button>
-              <el-button type="warning" link @click="clearAssetSelection" v-if="form.assetIds.length > 0">{{
+              <el-button type="warning" link @click="clearAssetSelection" v-if="form.assetIds.length > 0 || incomplete">{{
                 $t('cronTask.clearSelection') }}</el-button>
               <span class="selected-count-hint">{{ $t('cronTask.selectedCount', { count: form.assetIds.length })
               }}</span>
             </div>
+            <div class="form-hint" role="status">
+              {{ t(form.orgId ? 'task.scopeHint' : 'task.scopeAll') }}
+            </div>
+            <div v-if="!orgsUnavailable && selectionIssue" role="alert" class="scope-issue">
+              {{ selectionIssue }}
+              <el-button v-if="!incomplete" link @click="retryScope">{{ t('readState.retry') }}</el-button>
+              <el-button v-else link @click="resumeManualSelection">{{ t('task.scopeResumeManual') }}</el-button>
+            </div>
             <!-- 资产列表表格 -->
-            <el-table ref="assetTargetTableRef" :data="assetTargetList" v-loading="assetTargetLoading" max-height="320"
-              border class="asset-target-table" @selection-change="handleAssetSelectionChange" row-key="id">
-              <el-table-column type="selection" width="45" :reserve-selection="true" />
+            <el-table ref="assetTargetTableRef" :data="assetTargetList" v-loading="assetTargetLoading || isSelectingAllAssets" max-height="320"
+              border class="asset-target-table" :class="{ 'individual-only': !form.orgId }"
+              @select="handleAssetSelectionChange" @select-all="handleAssetSelectionChange" row-key="id">
+              <el-table-column type="selection" width="45" :selectable="() => selectionReady" />
               <el-table-column prop="type" :label="$t('cronTask.type')" width="80">
                 <template #default="{ row }">
                   <el-tag :type="row.type === 'domain' ? 'success' : 'primary'" size="small">
@@ -151,30 +183,36 @@
         <el-form-item v-if="form.configSource === 'template'" :label="$t('cronTask.selectTemplate')" prop="templateId">
           <el-select v-model="form.templateId" :placeholder="$t('cronTask.selectTemplatePlaceholder')"
             style="width: 100%" filterable @change="onTemplateSelect">
-            <el-option v-for="tpl in scanTemplateList" :key="tpl.id" :label="tpl.name" :value="tpl.id">
+            <el-option v-for="tpl in scanTemplateList" :key="tpl.id" :label="tpl.restricted ? t('task.restrictedRecord') : tpl.name"
+              :value="tpl.id" :disabled="tpl.restricted">
               <div class="template-option">
-                <span class="template-name">{{ tpl.name }}</span>
+                <span class="template-name">{{ tpl.restricted ? t('task.restrictedRecord') : tpl.name }}</span>
                 <span v-if="tpl.category" class="template-category">{{ tpl.category }}</span>
               </div>
             </el-option>
           </el-select>
-          <div class="form-hint" v-if="form.templateId">
-            {{ $t('cronTask.templateSelectedHint') }}
-            <el-button type="primary" link size="small" @click="previewTemplateConfig" v-if="selectedTemplateConfig">{{
-              $t('cronTask.viewConfig') }}</el-button>
-          </div>
+          <template v-if="form.templateId">
+            <span v-if="templateLoading" role="status">{{ t('common.loading') }}</span>
+            <div v-else-if="selectedTemplateConfig?.id === form.templateId" class="form-hint">
+              {{ t('cronTask.templateSelectedHint') }}
+              <el-button type="primary" link size="small" aria-controls="template-preview"
+                :aria-expanded="!!templatePreview" @click="previewTemplateConfig">
+                {{ t(templatePreview ? 'feedback.hideConfig' : 'cronTask.viewConfig') }}
+              </el-button>
+              <pre v-show="templatePreview" id="template-preview" tabindex="0"
+                :aria-label="t('cronTask.viewConfig')">{{ templatePreview }}</pre>
+            </div>
+            <div v-else class="scope-issue template-issue" role="alert">{{ t('cronTask.templateUnavailable') }}</div>
+          </template>
         </el-form-item>
 
         <!-- 扫描配置折叠面板（自定义配置模式） -->
-        <el-collapse v-if="form.configSource === 'custom'" v-model="activeCollapse" class="config-collapse">
+        <div v-if="form.configSource === 'custom'" class="config-collapse">
           <!-- 子域名扫描 -->
-          <el-collapse-item name="domainscan">
-            <template #title>
-              <div class="collapse-title-wrapper">
-                <span class="collapse-title">{{ $t('task.subdomainScan') }}</span>
-                <span v-if="form.domainscanEnable" class="config-summary">{{ domainscanSummary }}</span>
-                <el-switch v-model="form.domainscanEnable" size="small" @click.stop />
-              </div>
+          <DisclosureSection v-model="activeCollapse" name="domainscan" :label="$t('task.subdomainScan')"
+            :summary="form.domainscanEnable ? domainscanSummary : ''">
+            <template #control="{ label }">
+              <el-switch v-model="form.domainscanEnable" size="small" :aria-label="label" />
             </template>
             <p class="module-desc">{{ $t('task.subdomainEnumHint') }}</p>
             <template v-if="form.domainscanEnable">
@@ -199,13 +237,13 @@
                     </div>
                     <template v-if="form.domainscanSubfinder">
                       <el-form-item :label="$t('task.timeoutSeconds')">
-                        <el-input-number v-model="form.domainscanTimeout" :min="60" :max="3600" style="width:100%" />
+                        <el-input-number :precision="0" v-model="form.domainscanTimeout" :min="60" :max="3600" style="width:100%" />
                       </el-form-item>
                       <el-form-item :label="$t('task.maxEnumTime') + '(' + $t('task.minutes') + ')'">
-                        <el-input-number v-model="form.domainscanMaxEnumTime" :min="1" :max="60" style="width:100%" />
+                        <el-input-number :precision="0" v-model="form.domainscanMaxEnumTime" :min="1" :max="60" style="width:100%" />
                       </el-form-item>
                       <el-form-item :label="$t('task.rateLimit')">
-                        <el-input-number v-model="form.domainscanRateLimit" :min="0" :max="1000" style="width:100%" />
+                        <el-input-number :precision="0" v-model="form.domainscanRateLimit" :min="0" :max="1000" style="width:100%" />
                         <span class="form-hint">0={{ $t('task.noLimit') }}</span>
                       </el-form-item>
                       <el-form-item :label="$t('task.scanOptions')">
@@ -253,7 +291,7 @@
                     </el-form-item>
                     <template v-if="form.domainscanBruteforce">
                       <el-form-item :label="$t('task.bruteforceTimeout') + ' (' + $t('task.minutes') + ')'">
-                        <el-input-number v-model="form.domainscanBruteforceTimeout" :min="1" :max="120"
+                        <el-input-number :precision="0" v-model="form.domainscanBruteforceTimeout" :min="1" :max="120"
                           style="width:100%" />
                         <span class="form-hint">{{ $t('task.ksubdomainTimeoutHint') }}</span>
                       </el-form-item>
@@ -261,7 +299,7 @@
                     <template v-if="form.domainscanBruteforce">
                       <el-form-item :label="$t('task.enhancedFeatures')">
                         <div style="display: flex; flex-direction: column; gap: 8px;">
-                          <div style="display: flex; align-items: center; gap: 8px;">
+                          <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
                             <el-checkbox v-model="form.domainscanRecursiveBrute"
                               :disabled="!form.recursiveDictIds || !form.recursiveDictIds.length">{{
                                 $t('task.recursiveBrute') }}</el-checkbox>
@@ -296,16 +334,13 @@
                 </el-col>
               </el-row>
             </template>
-          </el-collapse-item>
+          </DisclosureSection>
 
           <!-- 端口扫描 -->
-          <el-collapse-item name="portscan">
-            <template #title>
-              <div class="collapse-title-wrapper">
-                <span class="collapse-title">{{ $t('task.portScan') }}</span>
-                <span v-if="form.portscanEnable" class="config-summary">{{ portscanSummary }}</span>
-                <el-switch v-model="form.portscanEnable" size="small" @click.stop />
-              </div>
+          <DisclosureSection v-model="activeCollapse" name="portscan" :label="$t('task.portScan')"
+            :summary="form.portscanEnable ? portscanSummary : ''">
+            <template #control="{ label }">
+              <el-switch v-model="form.portscanEnable" size="small" :aria-label="label" />
             </template>
             <template v-if="form.portscanEnable">
               <el-form-item :label="$t('task.scanTool')">
@@ -315,7 +350,7 @@
                 </el-radio-group>
               </el-form-item>
               <el-form-item :label="$t('task.portRange')">
-                <el-select v-model="form.ports" filterable allow-create default-first-option style="width: 100%">
+                <el-select v-model="form.ports" filterable allow-create default-first-option style="width: 100%" @change="applyPortPreset(form, $event)">
                   <el-option :label="$t('task.top100Ports')" value="top100" />
                   <el-option :label="$t('task.top1000Ports')" value="top1000" />
                   <el-option :label="'80,443,8080,8443 - ' + $t('task.webCommon')" value="80,443,8080,8443" />
@@ -325,13 +360,13 @@
               <el-row :gutter="20">
                 <el-col :span="12">
                   <el-form-item :label="$t('task.scanRate')">
-                    <el-input-number v-model="form.portscanRate" :min="100" :max="100000" style="width:100%" />
+                    <el-input-number :precision="0" v-model="form.portscanRate" :min="100" :max="100000" style="width:100%" />
                     <span class="form-hint">{{ $t('task.packetsPerSecond') }}</span>
                   </el-form-item>
                 </el-col>
                 <el-col :span="12">
                   <el-form-item :label="$t('task.portThreshold')">
-                    <el-input-number v-model="form.portThreshold" :min="0" :max="65535" style="width:100%" />
+                    <el-input-number :precision="0" v-model="form.portThreshold" :min="0" :max="65535" style="width:100%" />
                     <span class="form-hint">{{ $t('task.skipIfExceeded') }}</span>
                   </el-form-item>
                 </el-col>
@@ -339,13 +374,13 @@
               <el-row :gutter="20" v-if="form.portscanTool === 'naabu'">
                 <el-col :span="12">
                   <el-form-item :label="$t('task.workers')">
-                    <el-input-number v-model="form.portscanWorkers" :min="10" :max="500" style="width:100%" />
+                    <el-input-number :precision="0" v-model="form.portscanWorkers" :min="10" :max="500" style="width:100%" />
                     <span class="form-hint">{{ $t('task.internalThreads') }}</span>
                   </el-form-item>
                 </el-col>
                 <el-col :span="12">
                   <el-form-item :label="$t('task.retries')">
-                    <el-input-number v-model="form.portscanRetries" :min="0" :max="5" style="width:100%" />
+                    <el-input-number :precision="0" v-model="form.portscanRetries" :min="0" :max="5" style="width:100%" />
                     <span class="form-hint">{{ $t('task.retryCount') }}</span>
                   </el-form-item>
                 </el-col>
@@ -361,7 +396,7 @@
                 </el-col>
                 <el-col :span="12">
                   <el-form-item :label="$t('task.portscanTargetTimeout')">
-                    <el-input-number v-model="form.portscanTargetTimeout" :min="5" :max="3600" style="width:100%" />
+                    <el-input-number :precision="0" v-model="form.portscanTargetTimeout" :min="5" :max="3600" style="width:100%" />
                     <span class="form-hint">{{ $t('task.portscanTargetTimeoutHint') }}</span>
                   </el-form-item>
                 </el-col>
@@ -369,7 +404,7 @@
               <el-row :gutter="20" v-if="form.portscanTool === 'naabu'">
                 <el-col :span="12">
                   <el-form-item :label="$t('task.naabuProbeTimeoutMs')">
-                    <el-input-number v-model="form.portscanProbeTimeoutMs" :min="50" :max="10000" :step="50" style="width:100%" />
+                    <el-input-number :precision="0" v-model="form.portscanProbeTimeoutMs" :min="50" :max="10000" :step="50" style="width:100%" />
                     <span class="form-hint">{{ $t('task.naabuProbeTimeoutHint') }}</span>
                   </el-form-item>
                 </el-col>
@@ -377,7 +412,7 @@
               <el-row :gutter="20" v-if="form.portscanTool === 'naabu'">
                 <el-col :span="12">
                   <el-form-item :label="$t('task.warmUpTime')">
-                    <el-input-number v-model="form.portscanWarmUpTime" :min="0" :max="10" style="width:100%" />
+                    <el-input-number :precision="0" v-model="form.portscanWarmUpTime" :min="0" :max="10" style="width:100%" />
                     <span class="form-hint">{{ $t('task.warmUpTimeHint') }}</span>
                   </el-form-item>
                 </el-col>
@@ -403,16 +438,13 @@
                 <span class="form-hint">{{ $t('task.excludeTargetsHint') }}</span>
               </el-form-item>
             </template>
-          </el-collapse-item>
+          </DisclosureSection>
 
           <!-- 端口识别 -->
-          <el-collapse-item name="portidentify">
-            <template #title>
-              <div class="collapse-title-wrapper">
-                <span class="collapse-title">{{ $t('task.portIdentify') }}</span>
-                <span v-if="form.portidentifyEnable" class="config-summary">{{ portidentifySummary }}</span>
-                <el-switch v-model="form.portidentifyEnable" size="small" @click.stop />
-              </div>
+          <DisclosureSection v-model="activeCollapse" name="portidentify" :label="$t('task.portIdentify')"
+            :summary="form.portidentifyEnable ? portidentifySummary : ''">
+            <template #control="{ label }">
+              <el-switch v-model="form.portidentifyEnable" size="small" :aria-label="label" />
             </template>
             <template v-if="form.portidentifyEnable">
               <!-- 强制扫描：仅在端口扫描未启用时显示 -->
@@ -427,11 +459,11 @@
                 </el-radio-group>
               </el-form-item>
               <el-form-item :label="$t('task.timeoutSeconds')">
-                <el-input-number v-model="form.portidentifyTimeout" :min="5" :max="300" />
+                <el-input-number :precision="0" v-model="form.portidentifyTimeout" :min="5" :max="300" />
                 <span class="form-hint">{{ $t('task.singleHostTimeout') }}</span>
               </el-form-item>
               <el-form-item v-if="form.portidentifyTool === 'fingerprintx'" :label="$t('task.concurrent')">
-                <el-input-number v-model="form.portidentifyConcurrency" :min="1" :max="100" />
+                <el-input-number :precision="0" v-model="form.portidentifyConcurrency" :min="1" :max="100" />
               </el-form-item>
               <el-form-item v-if="form.portidentifyTool === 'nmap'" :label="$t('task.nmapParams')">
                 <el-input v-model="form.portidentifyArgs" placeholder="-sV --version-intensity 5" />
@@ -443,16 +475,13 @@
                 <el-switch v-model="form.portidentifyFastMode" />
               </el-form-item>
             </template>
-          </el-collapse-item>
+          </DisclosureSection>
 
           <!-- 指纹识别 -->
-          <el-collapse-item name="fingerprint">
-            <template #title>
-              <div class="collapse-title-wrapper">
-                <span class="collapse-title">{{ $t('task.fingerprintScan') }}</span>
-                <span v-if="form.fingerprintEnable" class="config-summary">{{ fingerprintSummary }}</span>
-                <el-switch v-model="form.fingerprintEnable" size="small" @click.stop />
-              </div>
+          <DisclosureSection v-model="activeCollapse" name="fingerprint" :label="$t('task.fingerprintScan')"
+            :summary="form.fingerprintEnable ? fingerprintSummary : ''">
+            <template #control="{ label }">
+              <el-switch v-model="form.fingerprintEnable" size="small" :aria-label="label" />
             </template>
             <template v-if="form.fingerprintEnable">
               <!-- 强制扫描：仅在端口扫描和端口识别均未启用时显示 -->
@@ -489,28 +518,25 @@
               <el-row :gutter="20">
                 <el-col :span="12">
                   <el-form-item :label="$t('task.timeoutSeconds')">
-                    <el-input-number v-model="form.fingerprintTimeout" :min="5" :max="120" style="width:100%" />
+                    <el-input-number :precision="0" v-model="form.fingerprintTimeout" :min="5" :max="120" style="width:100%" />
                     <span class="form-hint">{{ $t('task.concurrentByWorker') }}</span>
                   </el-form-item>
                 </el-col>
                 <el-col :span="12" v-if="form.fingerprintActiveScan">
                   <el-form-item :label="$t('task.activeTimeoutSeconds')">
-                    <el-input-number v-model="form.fingerprintActiveTimeout" :min="5" :max="60" style="width:100%" />
+                    <el-input-number :precision="0" v-model="form.fingerprintActiveTimeout" :min="5" :max="60" style="width:100%" />
                     <span class="form-hint">{{ $t('task.activeProbeTimeout') }}</span>
                   </el-form-item>
                 </el-col>
               </el-row>
             </template>
-          </el-collapse-item>
+          </DisclosureSection>
 
           <!-- 弱口令扫描 -->
-          <el-collapse-item name="brutescan">
-            <template #title>
-              <div class="collapse-title-wrapper">
-                <span class="collapse-title">{{ $t('task.weakpassScan') }}</span>
-                <span v-if="form.brutescanEnable" class="config-summary">{{ brutescanSummary }}</span>
-                <el-switch v-model="form.brutescanEnable" size="small" @click.stop />
-              </div>
+          <DisclosureSection v-model="activeCollapse" name="brutescan" :label="$t('task.weakpassScan')"
+            :summary="form.brutescanEnable ? brutescanSummary : ''">
+            <template #control="{ label }">
+              <el-switch v-model="form.brutescanEnable" size="small" :aria-label="label" />
             </template>
             <p class="module-desc">{{ $t('task.weakpassScanHint') }}</p>
             <template v-if="form.brutescanEnable">
@@ -534,16 +560,13 @@
                 <el-checkbox v-model="form.brutescanStopOnFirst">{{ $t('task.stopOnFirstFound') }}</el-checkbox>
               </el-form-item>
             </template>
-          </el-collapse-item>
+          </DisclosureSection>
 
           <!-- 目录扫描 -->
-          <el-collapse-item name="dirscan">
-            <template #title>
-              <div class="collapse-title-wrapper">
-                <span class="collapse-title">{{ $t('task.dirScan') }}</span>
-                <span v-if="form.dirscanEnable" class="config-summary">{{ dirscanSummary }}</span>
-                <el-switch v-model="form.dirscanEnable" size="small" @click.stop />
-              </div>
+          <DisclosureSection v-model="activeCollapse" name="dirscan" :label="$t('task.dirScan')"
+            :summary="form.dirscanEnable ? dirscanSummary : ''">
+            <template #control="{ label }">
+              <el-switch v-model="form.dirscanEnable" size="small" :aria-label="label" />
             </template>
             <p class="module-desc">{{ $t('task.dirScanHint') }}</p>
             <template v-if="form.dirscanEnable">
@@ -589,31 +612,28 @@
                 <el-switch v-model="form.dirscanRecursion" />
               </el-form-item>
               <el-form-item v-if="form.dirscanRecursion" :label="$t('task.recursionDepth')">
-                <el-input-number v-model="form.dirscanRecursionDepth" :min="1" :max="10" style="width:100%" />
+                <el-input-number :precision="0" v-model="form.dirscanRecursionDepth" :min="1" :max="10" style="width:100%" />
               </el-form-item>
             </template>
-          </el-collapse-item>
+          </DisclosureSection>
 
           <!-- JS扫描 -->
-          <el-collapse-item name="jsfinder">
-            <template #title>
-              <div class="collapse-title-wrapper">
-                <span class="collapse-title">{{ $t('task.jsfinderScan') }}</span>
-                <span v-if="form.jsfinderEnable" class="config-summary">{{ jsfinderSummary }}</span>
-                <el-switch v-model="form.jsfinderEnable" size="small" @click.stop />
-              </div>
+          <DisclosureSection v-model="activeCollapse" name="jsfinder" :label="$t('task.jsfinderScan')"
+            :summary="form.jsfinderEnable ? jsfinderSummary : ''">
+            <template #control="{ label }">
+              <el-switch v-model="form.jsfinderEnable" size="small" :aria-label="label" />
             </template>
             <p class="module-desc">{{ $t('task.jsfinderScanHint') }}</p>
             <template v-if="form.jsfinderEnable">
               <el-row :gutter="20">
                 <el-col :span="12">
                   <el-form-item :label="$t('task.concurrentThreads')">
-                    <el-input-number v-model="form.jsfinderThreads" :min="1" :max="100" style="width:100%" />
+                    <el-input-number :precision="0" v-model="form.jsfinderThreads" :min="1" :max="100" style="width:100%" />
                   </el-form-item>
                 </el-col>
                 <el-col :span="12">
                   <el-form-item :label="$t('task.requestTimeoutSeconds')">
-                    <el-input-number v-model="form.jsfinderTimeout" :min="1" :max="60" style="width:100%" />
+                    <el-input-number :precision="0" v-model="form.jsfinderTimeout" :min="1" :max="60" style="width:100%" />
                   </el-form-item>
                 </el-col>
               </el-row>
@@ -626,16 +646,13 @@
                 <span class="form-hint">{{ $t('task.enableUnauthCheckHint') }}</span>
               </el-form-item>
             </template>
-          </el-collapse-item>
+          </DisclosureSection>
 
           <!-- 漏洞扫描 -->
-          <el-collapse-item name="pocscan">
-            <template #title>
-              <div class="collapse-title-wrapper">
-                <span class="collapse-title">{{ $t('task.vulScan') }}</span>
-                <span v-if="form.pocscanEnable" class="config-summary">{{ pocscanSummary }}</span>
-                <el-switch v-model="form.pocscanEnable" size="small" @click.stop />
-              </div>
+          <DisclosureSection v-model="activeCollapse" name="pocscan" :label="$t('task.vulScan')"
+            :summary="form.pocscanEnable ? pocscanSummary : ''">
+            <template #control="{ label }">
+              <el-switch v-model="form.pocscanEnable" size="small" :aria-label="label" />
             </template>
             <p class="module-desc">{{ $t('task.useNucleiEngine') }}</p>
             <template v-if="form.pocscanEnable">
@@ -705,13 +722,13 @@
                 </el-checkbox-group>
               </el-form-item>
               <el-form-item :label="$t('cronTask.requestRate')">
-                <el-input-number v-model="form.pocscanRateLimit" :min="1" :max="2000" />
+                <el-input-number :precision="0" v-model="form.pocscanRateLimit" :min="1" :max="2000" />
               </el-form-item>
               <el-form-item :label="$t('cronTask.templateConcurrency')">
-                <el-input-number v-model="form.pocscanConcurrency" :min="1" :max="500" />
+                <el-input-number :precision="0" v-model="form.pocscanConcurrency" :min="1" :max="500" />
               </el-form-item>
               <el-form-item :label="$t('task.targetTimeout')">
-                <el-input-number v-model="form.pocscanTargetTimeout" :min="30" :max="600" />
+                <el-input-number :precision="0" v-model="form.pocscanTargetTimeout" :min="30" :max="600" />
                 <span class="form-hint">{{ $t('task.seconds') }}</span>
               </el-form-item>
               <el-form-item :label="$t('task.customHeaders')">
@@ -721,7 +738,8 @@
                   <el-radio label="custom">{{ $t('task.customInput') }}</el-radio>
                 </el-radio-group>
                 <template v-if="form.pocscanHeaderMode === 'preset'">
-                  <el-select v-model="form.pocscanPresetUA" :placeholder="$t('task.selectUA')" style="width: 100%;">
+                  <el-select v-model="form.pocscanPresetUA" :aria-label="$t('task.selectUA')"
+                    :placeholder="$t('task.selectUA')" style="width: 100%;">
                     <el-option-group :label="$t('task.uaDesktop')">
                       <el-option label="Chrome (Windows)"
                         value="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36" />
@@ -754,23 +772,23 @@
                 </template>
               </el-form-item>
             </template>
-          </el-collapse-item>
-
-          <!-- 高级设置 -->
-        </el-collapse>
+          </DisclosureSection>
+        </div>
+        </template>
 
         <!-- 操作按钮 -->
-        <div class="form-actions">
-          <el-button type="primary" :loading="submitting" @click="handleSubmit">{{ isEdit ? ($t('common.save') || '保存')
-            :
-            ($t('common.confirm') || '确定') }}</el-button>
-          <el-button @click="handleBack">{{ $t('common.cancel') || '取消' }}</el-button>
-        </div>
+        <RecordFormActions :label="t(isEdit ? 'common.save' : 'common.confirm')" :busy="submitting || validating"
+          :class="{ 'notice-in-review': metadataOnly && !saveIssue }"
+          :approval-required="overwriteNeeded && !!editRevision && !saveIssue" v-model:approved="overwriteApproved"
+          :disabled="validating || !canSave()"
+          :return-to-list="!!saveIssue" :notice="t(saveIssue || saveHint)"
+          @save="handleSubmit" @cancel="handleBack" />
       </el-form>
     </el-card>
+    </div>
 
     <!-- 目录扫描字典选择对话框 -->
-    <el-dialog v-model="dictSelectDialogVisible" :title="$t('task.selectDirScanDict')" width="800px"
+    <AppDrawer v-model="dictSelectDialogVisible" :title="$t('task.selectDirScanDict')" size="800px"
       @open="handleDictDialogOpen">
       <el-table ref="dictTableRef" :data="dictList" v-loading="dictLoading" max-height="400"
         @selection-change="handleDictSelectionChange" row-key="id">
@@ -788,10 +806,10 @@
         <el-button @click="dictSelectDialogVisible = false">{{ $t('common.cancel') }}</el-button>
         <el-button type="primary" @click="confirmDictSelection">{{ $t('common.confirm') }}</el-button>
       </template>
-    </el-dialog>
+    </AppDrawer>
 
     <!-- 子域名字典选择对话框 -->
-    <el-dialog v-model="subdomainDictSelectDialogVisible" :title="$t('task.selectSubdomainDict')" width="800px"
+    <AppDrawer v-model="subdomainDictSelectDialogVisible" :title="$t('task.selectSubdomainDict')" size="800px"
       @open="handleSubdomainDictDialogOpen">
       <el-table ref="subdomainDictTableRef" :data="subdomainDictList" v-loading="subdomainDictLoading" max-height="400"
         @selection-change="handleSubdomainDictSelectionChange" row-key="id">
@@ -809,10 +827,10 @@
         <el-button @click="subdomainDictSelectDialogVisible = false">{{ $t('common.cancel') }}</el-button>
         <el-button type="primary" @click="confirmSubdomainDictSelection">{{ $t('common.confirm') }}</el-button>
       </template>
-    </el-dialog>
+    </AppDrawer>
 
     <!-- 递归爆破字典选择对话框 -->
-    <el-dialog v-model="recursiveDictSelectDialogVisible" :title="$t('task.selectRecursiveDict')" width="800px"
+    <AppDrawer v-model="recursiveDictSelectDialogVisible" :title="$t('task.selectRecursiveDict')" size="800px"
       @open="handleRecursiveDictDialogOpen">
       <el-table ref="recursiveDictTableRef" :data="recursiveDictList" v-loading="recursiveDictLoading" max-height="400"
         @selection-change="handleRecursiveDictSelectionChange" row-key="id">
@@ -830,10 +848,10 @@
         <el-button @click="recursiveDictSelectDialogVisible = false">{{ $t('common.cancel') }}</el-button>
         <el-button type="primary" @click="confirmRecursiveDictSelection">{{ $t('common.confirm') }}</el-button>
       </template>
-    </el-dialog>
+    </AppDrawer>
 
     <!-- POC选择对话框 -->
-    <el-dialog v-model="pocSelectDialogVisible" :title="$t('task.selectPoc')" width="1260px"
+    <AppDrawer v-model="pocSelectDialogVisible" :title="$t('task.selectPoc')" size="1260px"
       @open="handlePocDialogOpen">
       <div class="poc-select-container">
         <!-- 左侧：POC列表 -->
@@ -848,28 +866,32 @@
                     @clear="searchNucleiTemplatesForSelect" />
                 </el-form-item>
                 <el-form-item>
-                  <el-select v-model="nucleiTemplateFilter.tag" :placeholder="$t('poc.filterTag')" clearable filterable
+                  <el-select v-model="nucleiTemplateFilter.tag" :aria-label="$t('poc.filterTag')"
+                    :placeholder="$t('poc.filterTag')" clearable filterable
                     style="width: 120px" @change="searchNucleiTemplatesForSelect">
                     <el-option v-for="t in nucleiTemplateFacets.tags" :key="t.value" :label="`${t.value} (${t.count})`"
                       :value="t.value" />
                   </el-select>
                 </el-form-item>
                 <el-form-item>
-                  <el-select v-model="nucleiTemplateFilter.category" :placeholder="$t('poc.filterCategory')" clearable
+                  <el-select v-model="nucleiTemplateFilter.category" :aria-label="$t('poc.filterCategory')"
+                    :placeholder="$t('poc.filterCategory')" clearable
                     filterable style="width: 120px" @change="searchNucleiTemplatesForSelect">
                     <el-option v-for="c in nucleiTemplateFacets.categories" :key="c.value"
                       :label="`${c.value} (${c.count})`" :value="c.value" />
                   </el-select>
                 </el-form-item>
                 <el-form-item>
-                  <el-select v-model="nucleiTemplateFilter.severities" :placeholder="$t('task.level')" multiple
+                  <el-select v-model="nucleiTemplateFilter.severities" :aria-label="$t('task.level')"
+                    :placeholder="$t('task.level')" multiple
                     collapse-tags collapse-tags-tooltip clearable style="width: 140px"
                     @change="searchNucleiTemplatesForSelect">
                     <el-option v-for="s in severityLevelOptions" :key="s" :label="s" :value="s" />
                   </el-select>
                 </el-form-item>
                 <el-form-item>
-                  <el-select v-model="nucleiTemplateFilter.protocols" :placeholder="$t('poc.filterProtocol')" multiple
+                  <el-select v-model="nucleiTemplateFilter.protocols" :aria-label="$t('poc.filterProtocol')"
+                    :placeholder="$t('poc.filterProtocol')" multiple
                     filterable collapse-tags collapse-tags-tooltip clearable style="width: 130px"
                     @change="searchNucleiTemplatesForSelect">
                     <el-option v-for="p in nucleiTemplateFacets.protocols" :key="p.value"
@@ -877,14 +899,15 @@
                   </el-select>
                 </el-form-item>
                 <el-form-item>
-                  <el-select v-model="nucleiTemplateFilter.hasCve" placeholder="CVE" clearable style="width: 110px"
+                  <el-select v-model="nucleiTemplateFilter.hasCve" aria-label="CVE" placeholder="CVE" clearable style="width: 110px"
                     @change="searchNucleiTemplatesForSelect">
                     <el-option :label="$t('poc.cveYes') + ` (${nucleiTemplateFacets.cveTrue})`" :value="true" />
                     <el-option :label="$t('poc.cveNo') + ` (${nucleiTemplateFacets.cveFalse})`" :value="false" />
                   </el-select>
                 </el-form-item>
                 <el-form-item>
-                  <el-select v-model="nucleiTemplateFilter.products" :placeholder="$t('poc.productPlaceholder')"
+                  <el-select v-model="nucleiTemplateFilter.products" :aria-label="$t('poc.productPlaceholder')"
+                    :placeholder="$t('poc.productPlaceholder')"
                     multiple filterable collapse-tags collapse-tags-tooltip clearable style="width: 170px"
                     @change="searchNucleiTemplatesForSelect">
                     <el-option v-for="p in nucleiTemplateFacets.products" :key="p.value"
@@ -923,7 +946,7 @@
               </el-table>
               <el-pagination v-model:current-page="nucleiTemplatePagination.page"
                 v-model:page-size="nucleiTemplatePagination.pageSize" :total="nucleiTemplatePagination.total"
-                :page-sizes="[50, 100, 200]" layout="total, sizes, prev, pager, next" class="poc-pagination"
+                :page-sizes="[20, 50, 100]" layout="total, sizes, prev, pager, next" class="poc-pagination"
                 @size-change="loadNucleiTemplatesForSelect" @current-change="loadNucleiTemplatesForSelect" />
             </el-tab-pane>
 
@@ -935,21 +958,24 @@
                     style="width: 170px" @keyup.enter="searchCustomPocsForSelect" @clear="searchCustomPocsForSelect" />
                 </el-form-item>
                 <el-form-item>
-                  <el-select v-model="customPocFilter.tag" :placeholder="$t('poc.filterTag')" clearable filterable
+                  <el-select v-model="customPocFilter.tag" :aria-label="$t('poc.filterTag')"
+                    :placeholder="$t('poc.filterTag')" clearable filterable
                     style="width: 120px" @change="searchCustomPocsForSelect">
                     <el-option v-for="t in customPocFacets.tags" :key="t.value" :label="`${t.value} (${t.count})`"
                       :value="t.value" />
                   </el-select>
                 </el-form-item>
                 <el-form-item>
-                  <el-select v-model="customPocFilter.severities" :placeholder="$t('task.level')" multiple
+                  <el-select v-model="customPocFilter.severities" :aria-label="$t('task.level')"
+                    :placeholder="$t('task.level')" multiple
                     collapse-tags collapse-tags-tooltip clearable style="width: 140px"
                     @change="searchCustomPocsForSelect">
                     <el-option v-for="s in severityLevelOptions" :key="s" :label="s" :value="s" />
                   </el-select>
                 </el-form-item>
                 <el-form-item>
-                  <el-select v-model="customPocFilter.protocols" :placeholder="$t('poc.filterProtocol')" multiple
+                  <el-select v-model="customPocFilter.protocols" :aria-label="$t('poc.filterProtocol')"
+                    :placeholder="$t('poc.filterProtocol')" multiple
                     filterable collapse-tags collapse-tags-tooltip clearable style="width: 130px"
                     @change="searchCustomPocsForSelect">
                     <el-option v-for="p in customPocFacets.protocols" :key="p.value"
@@ -957,14 +983,15 @@
                   </el-select>
                 </el-form-item>
                 <el-form-item>
-                  <el-select v-model="customPocFilter.hasCve" placeholder="CVE" clearable style="width: 110px"
+                  <el-select v-model="customPocFilter.hasCve" aria-label="CVE" placeholder="CVE" clearable style="width: 110px"
                     @change="searchCustomPocsForSelect">
                     <el-option :label="$t('poc.cveYes') + ` (${customPocFacets.cveTrue})`" :value="true" />
                     <el-option :label="$t('poc.cveNo') + ` (${customPocFacets.cveFalse})`" :value="false" />
                   </el-select>
                 </el-form-item>
                 <el-form-item>
-                  <el-select v-model="customPocFilter.products" :placeholder="$t('poc.productPlaceholder')" multiple
+                  <el-select v-model="customPocFilter.products" :aria-label="$t('poc.productPlaceholder')"
+                    :placeholder="$t('poc.productPlaceholder')" multiple
                     filterable collapse-tags collapse-tags-tooltip clearable style="width: 170px"
                     @change="searchCustomPocsForSelect">
                     <el-option v-for="p in customPocFacets.products" :key="p.value" :label="`${p.value} (${p.count})`"
@@ -1003,7 +1030,7 @@
               </el-table>
               <el-pagination v-model:current-page="customPocPagination.page"
                 v-model:page-size="customPocPagination.pageSize" :total="customPocPagination.total"
-                :page-sizes="[50, 100, 200]" layout="total, sizes, prev, pager, next" class="poc-pagination"
+                :page-sizes="[20, 50, 100]" layout="total, sizes, prev, pager, next" class="poc-pagination"
                 @size-change="loadCustomPocsForSelect" @current-change="loadCustomPocsForSelect" />
             </el-tab-pane>
           </el-tabs>
@@ -1121,10 +1148,10 @@
         <el-button @click="pocSelectDialogVisible = false">{{ $t('common.cancel') }}</el-button>
         <el-button type="primary" @click="confirmPocSelection">{{ $t('common.confirm') }}</el-button>
       </template>
-    </el-dialog>
+    </AppDrawer>
 
     <!-- 查看POC内容对话框 -->
-    <el-dialog v-model="pocContentDialogVisible" :title="pocContentTitle" width="800px">
+    <AppDrawer v-model="pocContentDialogVisible" :title="pocContentTitle" size="800px" read-only append-to-body>
       <el-descriptions :column="2" border size="small" style="margin-bottom: 15px">
         <el-descriptions-item :label="$t('task.templateId')">{{ currentViewPoc.id || currentViewPoc.templateId
         }}</el-descriptions-item>
@@ -1139,38 +1166,88 @@
       </div>
       <template #footer>
         <el-button @click="pocContentDialogVisible = false">{{ $t('common.close') }}</el-button>
-        <el-button type="primary" @click="copyPocContent">{{ $t('task.copyContent') }}</el-button>
+        <el-button type="primary" @click="clipboard.copy(currentViewPoc.content)">{{ t(clipboard.has('copy') ? 'feedback.copied' : 'task.copyContent') }}</el-button>
       </template>
-    </el-dialog>
+    </AppDrawer>
+    </template>
   </div>
 </template>
 
 <script setup>
-import { ref, reactive, computed, onMounted, nextTick, watch } from 'vue'
+import AppDrawer from '@/components/common/AppDrawer.vue'
+import DisclosureSection from '@/components/common/DisclosureSection.vue'
+import { useCopyFeedback } from '@/composables/useCopyFeedback'
+import { vSyncNumberDisabled } from '@/directives/syncNumberDisabled'
+import TaskRegistrationReminder from '@/components/TaskRegistrationReminder.vue'
+import TaskRecordFields from '@/components/TaskRecordFields.vue'
+import TaskSaveReview from '@/components/TaskSaveReview.vue'
+import TaskCreationNav from '@/components/TaskCreationNav.vue'
+import { taskCreationPaths, taskFormExit } from '@/config/taskNavigation'
+import RecordFormActions from '@/components/RecordFormActions.vue'
+import { focusFirstInvalidField } from '@/utils/formFocus'
+import { applyPortPreset, readPortSettings, writePortSettings } from '@/utils/portSettings'
+import { readTemplateSelection } from '@/utils/templateSelection'
+import isEqual from 'lodash-es/isEqual'
+import { ref, reactive, computed, onMounted, onBeforeUnmount, nextTick, watch } from 'vue'
+import { useUserStore } from '@/stores/user'
+import { useUnsavedForm } from '@/composables/useUnsavedForm'
+import { isAccessIssue, isRestrictedRecord, recordSaveIssue, readIssue, readStoredSettings, taskReadMessage } from '@/utils/taskRead'
+import { readTemplateConfig, readTemplatePage } from '@/utils/templatePrivacy'
 import { useRouter, useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { feedback } from '@/utils/feedback'
 import { ArrowLeft, Close, Search, InfoFilled } from '@element-plus/icons-vue'
 import {
-  getCronTaskList,
   getCronTaskDetail,
+  renameCronTask,
   saveCronTask,
+  updateCronTask,
   validateCronSpec
 } from '@/api/crontask'
 import { getScanTemplateList, getScanTemplateDetail } from '@/api/task'
 import { getNucleiTemplateList, getCustomPocList, getNucleiTemplateCategories, getCustomPocCategories } from '@/api/poc'
 import { getDirScanDictEnabledList } from '@/api/dirscan'
 import { getSubdomainDictEnabledList } from '@/api/subdomain'
-import request from '@/api/request'
+import { useRecordOrganizations } from '@/composables/useRecordOrganizations'
+import { successfulResponse, useReadState } from '@/composables/useReadState'
+import { usePlanSelection } from '@/composables/usePlanSelection'
 import { validateTargets, formatValidationErrors } from '@/utils/target'
 import { isValidDirScanStatusCode, normalizeDirScanStatusCodes } from '@/utils/dirscan'
 
 const router = useRouter()
 const route = useRoute()
+const clipboard = useCopyFeedback()
 const { t } = useI18n()
-const isEdit = ref(false)
+const user = useUserStore()
+const editId = route.params?.id
+const isEdit = ref(route.name === 'CronTaskEdit' || !!editId)
+const accessPath = isEdit.value ? '/cron-task/edit/:id' : taskCreationPaths.plan
+const formLoading = ref(true)
+const formIssue = ref('')
+const saveIssue = ref('')
+const metadataOnly = ref(false)
+const nameRevision = ref('')
+const editRevision = ref('')
+const validating = ref(false)
+let loadedRecord
+let loadedName = ''
+let disposed = false
 const submitting = ref(false)
+const formDisabled = computed(() => formLoading.value || !!saveIssue.value || submitting.value)
 const formRef = ref(null)
+
+function contextValid() {
+  if (disposed || isAccessIssue(formIssue.value) || !user.canAccess(accessPath)) return false
+  return isEdit.value
+    ? route.name === 'CronTaskEdit' && !!editId && route.params?.id === editId
+    : route.name === 'CronTaskCreate'
+}
+
+watch([() => user.token, () => user.loginRevision, () => user.userId, () => user.role, () => user.canAccess(accessPath)], () => {
+  formIssue.value = 'denied'
+  formLoading.value = false
+}, { flush: 'sync' })
+onBeforeUnmount(() => { disposed = true })
 
 // 目录扫描常用状态码预设
 const commonStatusCodes = [200, 204, 301, 302, 307, 308, 401, 403, 405, 500]
@@ -1295,6 +1372,27 @@ function getDefaultForm() {
 }
 
 const form = reactive(getDefaultForm())
+// 这些字段仅用于异步回显名称。选择本身由对应的 ID 字段记录。
+const displayFields = new Set(['pocscanNucleiTemplates', 'pocscanCustomPocs', 'dirscanDicts', 'subdomainDicts', 'recursiveDicts'])
+const review = ref('idle')
+const { markClean, dirty, changes, captureForm, originalName, leavePending, overwriteApproved } = useUnsavedForm({
+  normalizeName: isEdit.value,
+  reviewFields: ['name'],
+  snapshot: () => ({
+    ...Object.fromEntries(Object.entries(form).filter(([key]) => !displayFields.has(key))),
+    orgId: form.orgId ?? ''
+  }),
+  enabled: () => !formIssue.value && !formLoading.value && contextValid()
+})
+const renameOnly = computed(() => isEdit.value && changes.value.length === 1 && changes.value[0] === 'name')
+const saveRevision = computed(() => renameOnly.value ? nameRevision.value : editRevision.value)
+const overwriteNeeded = computed(() => isEdit.value && !metadataOnly.value && dirty.value && !renameOnly.value)
+const saveHint = computed(() => {
+  if (!isEdit.value) return 'task.reviewPlanNew'
+  if (renameOnly.value) return nameRevision.value ? 'task.reviewRenameOnly' : 'task.reviewRenameUnavailable'
+  if (overwriteNeeded.value && !editRevision.value) return 'task.reviewPlanUnavailable'
+  return dirty.value ? 'task.reviewPlanFull' : 'task.reviewPlanEdit'
+})
 
 // 扫描配置折叠面板
 const activeCollapse = ref(['portscan', 'fingerprint'])
@@ -1462,6 +1560,7 @@ const bruteServiceOptions = [
 
 // 查看POC内容相关
 const pocContentDialogVisible = ref(false)
+watch(pocContentDialogVisible, clipboard.reset, { flush: 'sync' })
 const pocContentLoading = ref(false)
 const pocContentTitle = ref('')
 const currentViewPoc = ref({})
@@ -1487,7 +1586,7 @@ const filteredSelectedCustomPocs = computed(() => {
 })
 
 const rules = {
-  name: [{ required: true, message: t('cronTask.pleaseEnterName'), trigger: 'blur' }],
+  name: [{ required: true, whitespace: true, message: t('cronTask.pleaseEnterName'), trigger: 'blur' }],
   scheduleType: [{ required: true, message: t('common.pleaseSelect'), trigger: 'change' }],
   templateId: [{
     required: true,
@@ -1577,32 +1676,33 @@ const cronValidation = reactive({
 })
 
 // ===== 资产选择相关 =====
-const organizationList = ref([])
-const assetTargetList = ref([])
-const assetTargetLoading = ref(false)
-const assetTargetTableRef = ref()
-const assetTargetFilter = reactive({ keyword: '' })
-const assetTargetPagination = reactive({ page: 1, pageSize: 20, total: 0 })
-// 选中资产对象（用于回显显示）
-const selectedAssetRows = ref([])
+const { organizations: organizationList, loadingOrgs, orgsUnavailable, loadOrganizations, resetOrganizations } = useRecordOrganizations()
+watch(contextValid, valid => {
+  if (!valid) resetOrganizations()
+}, { flush: 'sync' })
+const selectedOrg = computed(() => organizationList.value.find(row => row.id === form.orgId))
+const orgReady = computed(() => !loadingOrgs.value && !orgsUnavailable.value && selectedOrg.value?.status === 'enable')
+const { assetTargetList, assetTargetLoading, assetTargetTableRef, assetTargetFilter, assetTargetPagination,
+  selectionIssue, selectionReady, canSelectAll, incomplete, isSelectingAllAssets, loadAssetTargets,
+  clearAssetSelection, resumeManualSelection, handleAssetSelectionChange, selectAllAssets, reloadScope } =
+  usePlanSelection(form, formRef, formLoading, contextValid, orgReady, issue => { formIssue.value = issue })
+
+async function retryScope() {
+  if (orgsUnavailable.value) await loadOrganizations()
+  if (contextValid() && form.targetMode === 'asset') await reloadScope()
+}
 
 // 扫描模板相关
 const scanTemplateList = ref([])
 const scanTemplateLoading = ref(false)
 const selectedTemplateConfig = ref(null)
+const templatePreview = ref('')
+const { run: readTemplate, invalidate: invalidateTemplate, loading: templateLoading } = useReadState()
 
-// 获取资产目标列表
-async function fetchAssetTargetList(params) {
-  try {
-    const res = await request({
-      url: '/asset/target/list',
-      method: 'post',
-      data: params
-    })
-    return res
-  } catch (e) {
-    return { code: -1, list: [], total: 0 }
-  }
+function resetTemplatePreview() {
+  invalidateTemplate()
+  selectedTemplateConfig.value = null
+  templatePreview.value = ''
 }
 
 // 格式化资产时间戳（毫秒时间戳 → YYYY-MM-DD HH:mm）
@@ -1613,190 +1713,48 @@ function formatAssetTimestamp(ms) {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
 
-// 将后端资产数据映射为前端表格行格式
-function mapAssetItem(item) {
-  return {
-    ...item,
-    type: item.targetType || item.type,
-    value: item.targetValue || item.value,
-  }
-}
-
-// 防护标志：数据加载或批量选择期间，跳过 selection-change 事件处理
-const isLoadingAssetData = ref(false)
-const isSelectingAllAssets = ref(false)
-
-// 加载组织列表
-async function loadOrganizations() {
-  try {
-    const res = await request.post('/organization/list', { page: 1, pageSize: 100 })
-    if (res.code === 0) {
-      organizationList.value = res.list || []
-    }
-  } catch (e) {
-    console.error('loadOrganizationsFailed:', e)
-  }
-}
-
-// 加载资产目标列表
-async function loadAssetTargets() {
-  assetTargetLoading.value = true
-  isLoadingAssetData.value = true
-  try {
-    const params = {
-      page: assetTargetPagination.page,
-      pageSize: assetTargetPagination.pageSize,
-      query: assetTargetFilter.keyword || undefined
-    }
-    const res = await fetchAssetTargetList(params)
-    if (res.code === 0) {
-      // 将后端返回的 targetType/targetValue 映射为前端表格使用的 type/value 字段
-      const rawList = res.list || res.data?.list || []
-      assetTargetList.value = rawList.map(mapAssetItem)
-      assetTargetPagination.total = res.total || res.data?.total || 0
-      await nextTick()
-      restoreAssetTableSelection()
-    }
-  } catch (e) {
-    console.error('loadAssetTargetsFailed:', e)
-  } finally {
-    assetTargetLoading.value = false
-    setTimeout(() => { isLoadingAssetData.value = false }, 100)
-  }
-}
-
-// 恢复资产表格选中状态
-function restoreAssetTableSelection() {
-  if (!assetTargetTableRef.value) return
-  const selectedIds = new Set(form.assetIds)
-  assetTargetList.value.forEach(row => {
-    if (selectedIds.has(row.id)) {
-      assetTargetTableRef.value.toggleRowSelection(row, true)
-    }
-  })
-}
-
-// 资产表格多选变化
-function handleAssetSelectionChange(selection) {
-  if (isSelectingAllAssets.value || isLoadingAssetData.value) return
-
-  const currentPageIds = new Set(assetTargetList.value.map(a => a.id))
-  const currentPageSelected = selection.filter(a => currentPageIds.has(a.id))
-  const currentPageSelectedIds = new Set(currentPageSelected.map(a => a.id))
-
-  // 保留其他页选中项
-  const otherPageItems = selectedAssetRows.value.filter(a => !currentPageIds.has(a.id))
-  const otherPageIds = form.assetIds.filter(id => !currentPageIds.has(id))
-
-  selectedAssetRows.value = [...otherPageItems, ...currentPageSelected]
-  form.assetIds = [...otherPageIds, ...Array.from(currentPageSelectedIds)]
-  // assetIds 由程序赋值，不触发原生 change 事件，手动校验以同步错误态
-  if (formRef.value) formRef.value.validateField('assetIds')
-}
-
-// 全选资产（当前筛选条件下的全部资产）
-async function selectAllAssets() {
-  isSelectingAllAssets.value = true
-  try {
-    const filterArgs = {
-      query: assetTargetFilter.keyword || undefined
-    }
-    const firstRes = await fetchAssetTargetList({ page: 1, pageSize: 1, ...filterArgs })
-    if (firstRes.code !== 0) return
-    const total = firstRes.total || firstRes.data?.total || 0
-    if (total === 0) {
-      ElMessage.warning('没有可选择的资产')
-      return
-    }
-    // 后端 NormalizePage 将 pageSize 上限截断为 100，按 100 逐页拉取当前筛选条件下的全部资产
-    const pageSize = 100
-    const totalPages = Math.ceil(total / pageSize)
-    const allRows = []
-    for (let p = 1; p <= totalPages; p++) {
-      const res = await fetchAssetTargetList({ page: p, pageSize, ...filterArgs })
-      if (res.code === 0) {
-        allRows.push(...(res.list || res.data?.list || []))
-      }
-    }
-    // 合并去重
-    const existingIds = new Set(form.assetIds)
-    let addedCount = 0
-    allRows.forEach(row => {
-      const mapped = mapAssetItem(row)
-      if (!existingIds.has(mapped.id)) {
-        form.assetIds.push(mapped.id)
-        selectedAssetRows.value.push(mapped)
-        existingIds.add(mapped.id)
-        addedCount++
-      }
-    })
-    await nextTick()
-    if (assetTargetTableRef.value) {
-      assetTargetList.value.forEach(row => assetTargetTableRef.value.toggleRowSelection(row, true))
-    }
-    ElMessage.success(`已选择 ${form.assetIds.length} 个资产（新增 ${addedCount} 个）`)
-  } catch (e) {
-    console.error('selectAllAssetsFailed:', e)
-    ElMessage.error('全选失败')
-  } finally {
-    isSelectingAllAssets.value = false
-  }
-}
-
-// 清空资产选择
-function clearAssetSelection() {
-  form.assetIds = []
-  selectedAssetRows.value = []
-  if (assetTargetTableRef.value) assetTargetTableRef.value.clearSelection()
-  // 同步校验态：清空后应显示"未选择资产"错误
-  if (formRef.value) formRef.value.validateField('assetIds')
-}
-
 // 加载扫描模板列表
-async function loadScanTemplates() {
+async function loadScanTemplates(current) {
   scanTemplateLoading.value = true
+  scanTemplateList.value = []
   try {
     const res = await getScanTemplateList({ page: 1, pageSize: 200 })
-    if (res.code === 0) {
-      scanTemplateList.value = res.list || res.data?.list || []
+    if (current()) {
+      scanTemplateList.value = readTemplatePage(res).list.map(({ id, name, category, restricted }) => ({ id, name, category, restricted }))
     }
-  } catch (e) {
-    console.error('loadScanTemplatesFailed:', e)
+  } catch {
+    if (current()) scanTemplateList.value = []
   } finally {
-    scanTemplateLoading.value = false
+    if (current()) scanTemplateLoading.value = false
   }
 }
 
 // 选择扫描模板时加载其配置预览
 async function onTemplateSelect(templateId) {
-  if (!templateId) {
-    selectedTemplateConfig.value = null
-    return
-  }
-  try {
-    const res = await getScanTemplateDetail({ id: templateId })
-    if (res.code === 0) {
-      selectedTemplateConfig.value = res.data || res
+  resetTemplatePreview()
+  if (!templateId || scanTemplateList.value.some(row => row.id === templateId && row.restricted)) return
+  await readTemplate(() => getScanTemplateDetail({ id: templateId }), res => {
+    const detail = res.data ?? res
+    if (contextValid() && form.templateId === templateId && detail.id === templateId && readTemplateConfig(detail)) {
+      selectedTemplateConfig.value = { id: templateId, config: detail.config }
     }
-  } catch (e) {
-    console.error('loadTemplateDetailFailed:', e)
-  }
+  })
 }
 
-// 查看模板配置（简单弹窗显示 JSON）
+// 配置只在用户展开时格式化，换模板时与引用一起清空。
 function previewTemplateConfig() {
-  if (!selectedTemplateConfig.value) return
+  if (templatePreview.value) {
+    templatePreview.value = ''
+    return
+  }
+  const detail = selectedTemplateConfig.value
+  if (!detail || detail.id !== form.templateId) return
   try {
-    const cfg = typeof selectedTemplateConfig.value.config === 'string'
-      ? JSON.parse(selectedTemplateConfig.value.config)
-      : selectedTemplateConfig.value.config
-    ElMessageBox.alert(
-      JSON.stringify(cfg, null, 2),
-      '模板配置预览',
-      { dangerouslyUseHTMLString: false, confirmButtonText: '关闭' }
-    )
-  } catch (e) {
-    ElMessage.warning('配置解析失败')
+    const cfg = typeof detail.config === 'string' ? JSON.parse(detail.config) : detail.config
+    if (!cfg || typeof cfg !== 'object') throw new TypeError('Invalid configuration')
+    templatePreview.value = JSON.stringify(cfg, null, 2)
+  } catch {
+    feedback.warning(t('feedback.previewFailed'))
   }
 }
 
@@ -1831,25 +1789,6 @@ async function validateCron() {
     cronValidation.nextTimes = []
   }
 }
-
-// 端口范围与推荐扫描参数联动（基于5并发CLI进程计算）
-const PORT_SCAN_PRESETS = {
-  '80,443,8080,8443': { targetTimeout: 60,  probeTimeoutMs: 500, workers: 50,  retries: 1, rate: 3000 },
-  'top100':           { targetTimeout: 120, probeTimeoutMs: 500, workers: 50,  retries: 1, rate: 3000 },
-  'top1000':          { targetTimeout: 240, probeTimeoutMs: 500, workers: 80,  retries: 1, rate: 5000 },
-  '1-65535':          { targetTimeout: 900, probeTimeoutMs: 500, workers: 120, retries: 1, rate: 10000 },
-}
-let isLoadingConfig = false
-watch(() => form.ports, (val) => {
-  if (isLoadingConfig) return
-  const preset = PORT_SCAN_PRESETS[val]
-  if (!preset) return
-  form.portscanTargetTimeout = preset.targetTimeout
-  form.portscanProbeTimeoutMs = preset.probeTimeoutMs
-  form.portscanWorkers = preset.workers
-  form.portscanRetries = preset.retries
-  form.portscanRate = preset.rate
-})
 
 // Cron 表达式实时校验（输入防抖 400ms，避免频繁请求后端）
 let cronDebounceTimer = null
@@ -1915,23 +1854,7 @@ function buildConfig() {
       recursiveDictIds: (form.domainscanBruteforce && form.domainscanRecursiveBrute) ? (form.recursiveDictIds || []) : [],
       wildcardDetect: form.domainscanBruteforce ? form.domainscanWildcardDetect : false,
     },
-    portscan: {
-      enable: form.portscanEnable,
-      tool: form.portscanTool,
-      rate: form.portscanRate,
-      ports: form.ports,
-      portThreshold: form.portThreshold,
-      scanType: form.scanType,
-      targetTimeout: form.portscanTargetTimeout,
-      probeTimeoutMs: form.portscanProbeTimeoutMs,
-      skipHostDiscovery: form.skipHostDiscovery,
-      excludeCDN: form.excludeCDN,
-      excludeHosts: form.excludeHosts,
-      workers: form.portscanWorkers,
-      retries: form.portscanRetries,
-      warmUpTime: form.portscanWarmUpTime,
-      verify: form.portscanVerify
-    },
+    portscan: writePortSettings(form),
     portidentify: {
       enable: form.portidentifyEnable,
       tool: form.portidentifyTool,
@@ -1976,8 +1899,6 @@ function buildConfig() {
       targetTimeout: form.pocscanTargetTimeout,
       rateLimit: form.pocscanRateLimit,
       concurrency: form.pocscanConcurrency,
-      nucleiTemplateIds: form.pocscanNucleiTemplateIds || [],
-      customPocIds: form.pocscanCustomPocIds || [],
       customHeaders: buildCustomHeaders()
     },
     dirscan: {
@@ -2002,17 +1923,13 @@ function buildConfig() {
 
   // 根据POC模式设置不同的配置
   if (form.pocscanMode === 'manual') {
-    // 手动选择模式：全选只传标记与筛选条件，由后端查询展开
+    // 仅手动模式保留已保存的编号及筛选条件。
     config.pocscan.nucleiSelectAll = nucleiSelectAll.value
     config.pocscan.nucleiSelectAllFilter = nucleiSelectAll.value ? { ...nucleiSelectAllFilter } : undefined
     config.pocscan.customPocSelectAll = customPocSelectAll.value
     config.pocscan.customPocSelectAllFilter = customPocSelectAll.value ? { ...customPocSelectAllFilter } : undefined
-    if (!nucleiSelectAll.value) {
-      config.pocscan.nucleiTemplateIds = form.pocscanNucleiTemplateIds || []
-    }
-    if (!customPocSelectAll.value) {
-      config.pocscan.customPocIds = form.pocscanCustomPocIds || []
-    }
+    config.pocscan.nucleiTemplateIds = form.pocscanNucleiTemplateIds || []
+    config.pocscan.customPocIds = form.pocscanCustomPocIds || []
     config.pocscan.autoScan = false
     config.pocscan.automaticScan = false
     config.pocscan.customPocOnly = false
@@ -2036,7 +1953,6 @@ function buildConfig() {
 
 // 将嵌套配置结构映射回扁平表单字段（编辑回显用）
 function applyConfig(config) {
-  isLoadingConfig = true
   if (config.domainscan) {
     form.domainscanEnable = config.domainscan.enable ?? false
     form.domainscanSubfinder = config.domainscan.subfinder ?? true
@@ -2055,21 +1971,7 @@ function applyConfig(config) {
     form.domainscanWildcardDetect = config.domainscan.wildcardDetect ?? true
   }
   if (config.portscan) {
-    form.portscanEnable = config.portscan.enable ?? true
-    form.portscanTool = config.portscan.tool ?? 'naabu'
-    form.portscanRate = config.portscan.rate ?? 3000
-    form.ports = config.portscan.ports ?? 'top100'
-    form.portThreshold = config.portscan.portThreshold ?? 100
-    form.scanType = config.portscan.scanType ?? 'c'
-    form.portscanTargetTimeout = config.portscan.targetTimeout ?? config.portscan.timeout ?? 60
-    form.portscanProbeTimeoutMs = config.portscan.probeTimeoutMs ?? 1000
-    form.skipHostDiscovery = config.portscan.skipHostDiscovery ?? false
-    form.excludeCDN = config.portscan.excludeCDN ?? false
-    form.excludeHosts = config.portscan.excludeHosts ?? ''
-    form.portscanWorkers = config.portscan.workers ?? 50
-    form.portscanRetries = config.portscan.retries ?? 2
-    form.portscanWarmUpTime = config.portscan.warmUpTime ?? 1
-    form.portscanVerify = config.portscan.verify ?? false
+    Object.assign(form, readPortSettings(config.portscan, 3000))
   }
   if (config.portidentify) {
     form.portidentifyEnable = config.portidentify.enable ?? false
@@ -2105,7 +2007,8 @@ function applyConfig(config) {
   }
   if (config.pocscan) {
     form.pocscanEnable = config.pocscan.enable ?? false
-    form.pocscanMode = config.pocscan.mode ?? 'auto'
+    clearAllSelections()
+    Object.assign(form, readTemplateSelection(config.pocscan))
     form.pocscanAutoScan = config.pocscan.autoScan ?? true
     form.pocscanAutomaticScan = config.pocscan.automaticScan ?? true
     form.pocscanCustomOnly = config.pocscan.customPocOnly ?? false
@@ -2114,16 +2017,18 @@ function applyConfig(config) {
     form.pocscanTargetTimeout = config.pocscan.targetTimeout ?? 600
     form.pocscanRateLimit = config.pocscan.rateLimit ?? 800
     form.pocscanConcurrency = config.pocscan.concurrency ?? 80
-    form.pocscanNucleiTemplateIds = config.pocscan.nucleiTemplateIds || []
-    form.pocscanCustomPocIds = config.pocscan.customPocIds || []
     form.pocscanForceScan = config.pocscan.forceScan ?? false
     // 恢复手动全选状态（后端已展开的 ID 列表数量仅作展示，不加载列表）
-    nucleiSelectAll.value = !!config.pocscan.nucleiSelectAll
-    nucleiSelectAllCount.value = nucleiSelectAll.value ? (config.pocscan.nucleiTemplateIds?.length || 0) : 0
-    Object.assign(nucleiSelectAllFilter, config.pocscan.nucleiSelectAllFilter || {})
-    customPocSelectAll.value = !!config.pocscan.customPocSelectAll
-    customPocSelectAllCount.value = customPocSelectAll.value ? (config.pocscan.customPocIds?.length || 0) : 0
-    Object.assign(customPocSelectAllFilter, config.pocscan.customPocSelectAllFilter || {})
+    if (form.pocscanMode === 'manual' && config.pocscan.nucleiSelectAll) {
+      nucleiSelectAll.value = true
+      nucleiSelectAllCount.value = form.pocscanNucleiTemplateIds.length
+      Object.assign(nucleiSelectAllFilter, config.pocscan.nucleiSelectAllFilter)
+    }
+    if (form.pocscanMode === 'manual' && config.pocscan.customPocSelectAll) {
+      customPocSelectAll.value = true
+      customPocSelectAllCount.value = form.pocscanCustomPocIds.length
+      Object.assign(customPocSelectAllFilter, config.pocscan.customPocSelectAllFilter)
+    }
     const headerResult = parseCustomHeaders(config.pocscan.customHeaders)
     form.pocscanHeaderMode = headerResult.pocscanHeaderMode
     form.pocscanPresetUA = headerResult.pocscanPresetUA
@@ -2147,56 +2052,134 @@ function applyConfig(config) {
     form.jsfinderEnableSourcemap = config.jsfinder.enableSourcemap ?? true
     form.jsfinderEnableUnauthCheck = config.jsfinder.enableUnauthCheck ?? true
   }
-  isLoadingConfig = false
 }
 
-// 提交表单
-async function handleSubmit() {
-  if (!formRef.value) return
+function canSave() {
+  if (formLoading.value || formIssue.value || saveIssue.value || submitting.value || leavePending.value || !contextValid()) return false
+  if (!renameOnly.value && form.configSource === 'template' &&
+      (!form.templateId || selectedTemplateConfig.value?.id !== form.templateId)) return false
+  if (form.targetMode === 'asset' && !renameOnly.value && !selectionReady.value) return false
+  if (!isEdit.value) return !form.id
+  if (form.id !== editId || !dirty.value || !saveRevision.value) return false
+  return renameOnly.value || (overwriteNeeded.value && overwriteApproved.value)
+}
 
-  await formRef.value.validate(async (valid) => {
-    if (valid) {
-      submitting.value = true
-      try {
-        // 构建提交数据
-        const submitData = {
-          id: form.id,
-          name: form.name,
-          taskType: 'scan',
-          scheduleType: form.scheduleType,
-          cronSpec: form.cronSpec,
-          scheduleTime: form.scheduleTime,
-          targetMode: form.targetMode,
-          target: form.targetMode === 'manual' ? form.target : '',
-          assetIds: form.targetMode === 'asset' ? form.assetIds : [],
-          orgId: form.targetMode === 'asset' ? form.orgId : '',
-          enableSubdomainPull: form.targetMode === 'asset' ? form.enableSubdomainPull : false,
-          configSource: form.configSource,
-          templateId: form.configSource === 'template' ? form.templateId : ''
-        }
-        // 自定义配置模式下序列化扫描配置
-        if (form.configSource === 'custom') {
-          const config = buildConfig()
-          submitData.config = JSON.stringify(config)
-        } else {
-          submitData.config = ''
-        }
+// 只比较从详情读取的存量字段。统计与展示时间可在页面打开期间独立刷新。
+function recordForReview(row) {
+  const { runCount, lastRunTime, nextRunTime, ...stored } = row
+  return stored
+}
 
-        const res = await saveCronTask(submitData)
-        if (res.code === 0) {
-          ElMessage.success(isEdit.value ? t('cronTask.updateSuccess') : t('cronTask.createSuccess'))
-          router.push('/cron-task')
-        } else {
-          ElMessage.error(res.msg || (isEdit.value ? t('common.updateFailed') : t('common.createFailed')))
-        }
-      } catch (error) {
-        console.error('saveCronTaskFailed:', error)
-        ElMessage.error(isEdit.value ? t('common.updateFailed') : t('common.createFailed'))
-      } finally {
-        submitting.value = false
-      }
+async function recheckRecord(submitted) {
+  try {
+    const current = await getCronTaskDetail({ id: editId })
+    if (!successfulResponse(current)) throw current?.code === 0 ? current.data : current
+    if (contextValid() && isRestrictedRecord(current.data)) {
+      hideRestrictedForm()
+      return false
     }
-  })
+    if (!canSave() || !submitted.overwriteValid()) return false
+    if (current.data && isEqual(loadedRecord, recordForReview(current.data))) return true
+    saveIssue.value = 'task.reviewConflict'
+  } catch (error) {
+    if (!contextValid()) return false
+    const issue = readIssue(error)
+    const code = Number(error?.response?.status ?? error?.code)
+    if (isAccessIssue(issue)) formIssue.value = issue
+    else if (!submitted.overwriteValid()) return false
+    else if (issue === 'missing') formIssue.value = 'missing'
+    else if (code === 409 || code === 40002) saveIssue.value = 'task.reviewConflict'
+    else feedback.error(t('task.reviewPlanCheckFailed'))
+  }
+  overwriteApproved.value = false
+  return false
+}
+
+function acceptSaveResponse(response, renaming) {
+  if (!contextValid()) return false
+  const issue = recordSaveIssue(response, isEdit.value)
+  if (isAccessIssue(issue)) formIssue.value = issue
+  else if (issue === 'conflict') saveIssue.value = 'task.reviewConflict'
+  else if (renaming && issue === 'missing') saveIssue.value = 'task.reviewRenameMissing'
+  else if (issue === 'missing') saveIssue.value = 'task.reviewPlanMissing'
+  else if (issue === 'unconfirmed') saveIssue.value = 'task.reviewUnconfirmed'
+  else return true
+  return false
+}
+
+function saveFullForm(revision) {
+  // 构建提交数据
+  const submitData = {
+    id: form.id,
+    name: isEdit.value && form.name === loadedName ? loadedName : form.name.trim(),
+    taskType: 'scan',
+    scheduleType: form.scheduleType,
+    cronSpec: form.cronSpec,
+    scheduleTime: form.scheduleTime,
+    targetMode: form.targetMode,
+    target: form.targetMode === 'manual' ? form.target : '',
+    assetIds: form.targetMode === 'asset' ? form.assetIds : [],
+    orgId: form.targetMode === 'asset' ? form.orgId : '',
+    enableSubdomainPull: form.targetMode === 'asset' ? form.enableSubdomainPull : false,
+    configSource: form.configSource,
+    templateId: form.configSource === 'template' ? form.templateId : ''
+  }
+  // 自定义配置模式下序列化扫描配置
+  if (form.configSource === 'custom') {
+    const config = buildConfig()
+    submitData.config = JSON.stringify(config)
+  } else {
+    submitData.config = ''
+  }
+  if (isEdit.value) return updateCronTask({ ...submitData, id: editId, editRevision: revision })
+  return saveCronTask(submitData)
+}
+
+async function handleSubmit() {
+  if (!formRef.value || validating.value || !canSave()) return
+  const submitted = captureForm()
+  const renaming = renameOnly.value
+  const revision = saveRevision.value
+  const overwrite = overwriteNeeded.value
+  const onValidated = async valid => {
+    if (!canSave() || !submitted.unchanged() || renaming !== renameOnly.value || revision !== saveRevision.value) return
+    if (!valid || (renaming && !form.name.trim())) return focusFirstInvalidField(formRef.value)
+    if (overwrite) {
+      if (!submitted.overwriteValid() || !(await recheckRecord(submitted))) return
+      if (!canSave() || !submitted.unchanged() || !submitted.overwriteValid() || revision !== saveRevision.value) return
+      overwriteApproved.value = false
+    }
+    submitting.value = true
+    try {
+      // 改名只提交已核对的三个字段。接口不可用或发生冲突时不能退回整份保存。
+      const res = await (renaming
+        ? renameCronTask({ id: editId, name: form.name.trim(), nameRevision: revision })
+        : saveFullForm(revision))
+      if (!acceptSaveResponse(res, renaming)) return
+      if (res.code !== 0) {
+        feedback.error(res.msg || (isEdit.value ? t('common.updateFailed') : t('common.createFailed')), 'cron-save')
+        return
+      }
+      if (!submitted.markSaved()) {
+        saveIssue.value = 'task.reviewSavedEarlier'
+        return
+      }
+      feedback.success(isEdit.value ? t('cronTask.updateSuccess') : t('cronTask.createSuccess'), 'cron-save')
+      router.push(taskFormExit(user, '/cron-task'))
+    } catch (error) {
+      if (!acceptSaveResponse(error, renaming)) return
+      feedback.error(isEdit.value ? t('common.updateFailed') : t('common.createFailed'), 'cron-save')
+    } finally {
+      submitting.value = false
+    }
+  }
+  validating.value = true
+  try {
+    if (renaming) await formRef.value.validateField('name', onValidated)
+    else await formRef.value.validate(onValidated)
+  } finally {
+    validating.value = false
+  }
 }
 
 // (Removed duplicate POC selection states)
@@ -2496,7 +2479,7 @@ async function selectAllNucleiTemplates() {
     if (res.code !== 0) return
     const total = res.total || 0
     if (total === 0) {
-      ElMessage.warning(t('task.noMatchingTemplate'))
+      feedback.warning(t('task.noMatchingTemplate'))
       resetNucleiSelectAll()
       return
     }
@@ -2506,11 +2489,11 @@ async function selectAllNucleiTemplates() {
     selectedNucleiTemplateIds.value = []
     selectedNucleiTemplates.value = []
     if (nucleiTableRef.value) nucleiTableRef.value.clearSelection()
-    ElMessage.success(t('task.allSelectedCount', { count: total }))
+    feedback.announce(t('task.allSelectedCount', { count: total }))
   } catch (e) {
     console.error('selectAllNucleiTemplatesFailed', e)
     resetNucleiSelectAll()
-    ElMessage.error(t('task.selectAllFailed') || 'Select all failed')
+    feedback.error(t('task.selectAllFailed') || 'Select all failed')
   } finally {
     selectAllNucleiLoading.value = false
     isSelectingAll.value = false
@@ -2519,7 +2502,7 @@ async function selectAllNucleiTemplates() {
 
 function deselectAllNucleiTemplates() {
   clearNucleiSelections()
-  ElMessage.success(t('task.allTemplatesDeselected'))
+  feedback.announce(t('task.allTemplatesDeselected'))
 }
 
 async function selectAllCustomPocs() {
@@ -2533,7 +2516,7 @@ async function selectAllCustomPocs() {
     if (res.code !== 0) return
     const total = res.total || 0
     if (total === 0) {
-      ElMessage.warning(t('task.noMatchingPoc'))
+      feedback.warning(t('task.noMatchingPoc'))
       resetCustomPocSelectAll()
       return
     }
@@ -2543,11 +2526,11 @@ async function selectAllCustomPocs() {
     selectedCustomPocIds.value = []
     selectedCustomPocs.value = []
     if (customPocTableRef.value) customPocTableRef.value.clearSelection()
-    ElMessage.success(t('task.allSelectedCount', { count: total }))
+    feedback.announce(t('task.allSelectedCount', { count: total }))
   } catch (e) {
     console.error('selectAllCustomPocsFailed', e)
     resetCustomPocSelectAll()
-    ElMessage.error(t('task.selectAllFailed') || 'Select all failed')
+    feedback.error(t('task.selectAllFailed') || 'Select all failed')
   } finally {
     selectAllCustomLoading.value = false
     isSelectingAll.value = false
@@ -2556,7 +2539,7 @@ async function selectAllCustomPocs() {
 
 function deselectAllCustomPocs() {
   clearCustomPocSelections()
-  ElMessage.success(t('task.allPocsDeselected'))
+  feedback.announce(t('task.allPocsDeselected'))
 }
 
 function clearAllSelections() {
@@ -2617,15 +2600,9 @@ function getSeverityType(severity) {
 function disabledDate(time) { return time.getTime() < Date.now() - 86400000 }
 function onScheduleTimeChange(val) { form.scheduleTime = val }
 function handlePocModeChange(val) {
-  if (val !== 'manual') {
-    form.pocscanNucleiTemplateIds = []
-    form.pocscanCustomPocIds = []
-    selectedNucleiTemplates.value = []
-    selectedCustomPocs.value = []
-    selectedNucleiTemplateIds.value = []
-    selectedCustomPocIds.value = []
-    resetNucleiSelectAll()
-    resetCustomPocSelectAll()
+  if (val === 'auto') {
+    clearAllSelections()
+    Object.assign(form, readTemplateSelection({ mode: val }))
   }
 }
 
@@ -2637,25 +2614,16 @@ watch(() => pocSelectTab.value, (newVal) => {
   }
 })
 
-// 切换到"选择资产"模式时自动加载资产列表
-watch(() => form.targetMode, (newMode) => {
-  if (newMode === 'asset' && assetTargetList.value.length === 0) {
-    assetTargetPagination.page = 1
-    loadAssetTargets()
-  }
-})
-
-function fillFormFromRow(row) {
+function fillFormFromRow(row, settings) {
   isEdit.value = true
   // 重置Cron验证状态
   cronValidation.valid = false
   cronValidation.nextTimes = []
   cronValidation.error = ''
   // 重置资产选择状态
-  selectedAssetRows.value = []
   assetTargetPagination.page = 1
   assetTargetFilter.keyword = ''
-  selectedTemplateConfig.value = null
+  resetTemplatePreview()
   // 重置 POC 选择状态
   selectedNucleiTemplates.value = []
   selectedCustomPocs.value = []
@@ -2665,6 +2633,7 @@ function fillFormFromRow(row) {
   // 回填字段
   form.id = row.id
   form.name = row.name
+  if (metadataOnly.value) return
   form.scheduleType = row.scheduleType
   form.cronSpec = row.cronSpec
   form.scheduleTime = row.scheduleTime
@@ -2674,10 +2643,8 @@ function fillFormFromRow(row) {
     form.targetMode = 'asset'
     form.target = ''
     form.orgId = row.orgId || ''
-    form.assetIds = row.assetIds || []
+    form.assetIds = [...(row.assetIds || [])]
     form.enableSubdomainPull = !!row.enableSubdomainPull
-    // 加载资产列表并恢复选中
-    loadAssetTargets()
   } else {
     form.targetMode = 'manual'
     form.target = row.target || ''
@@ -2696,14 +2663,7 @@ function fillFormFromRow(row) {
   }
   form.config = row.config
   // 使用 applyConfig 正确将嵌套配置映射到扁平表单字段
-  if (row.config) {
-    try {
-      const configObj = typeof row.config === 'string' ? JSON.parse(row.config) : row.config
-      applyConfig(configObj)
-    } catch (e) {
-      console.error('parseConfigFailed', e)
-    }
-  }
+  if (settings) applyConfig(settings)
   // 编辑回显：根据已保存的ID加载POC/字典名称
   loadEditSelectionNames()
 }
@@ -2729,11 +2689,14 @@ async function loadEditSelectionNames() {
   // 恢复 POC 模板名称
   if (form.pocscanNucleiTemplateIds.length > 0) {
     try {
-      const idSet = new Set(form.pocscanNucleiTemplateIds)
+      const requested = form.pocscanNucleiTemplateIds
+      const idSet = new Set(requested)
       const matched = await fetchMatchingByIds(getNucleiTemplateList, idSet, t => idSet.has(t.id))
-      selectedNucleiTemplates.value = matched
-      selectedNucleiTemplateIds.value = matched.map(t => t.id)
-      form.pocscanNucleiTemplates = matched
+      if (form.pocscanMode === 'manual' && requested === form.pocscanNucleiTemplateIds) {
+        selectedNucleiTemplates.value = matched
+        selectedNucleiTemplateIds.value = matched.map(t => t.id)
+        form.pocscanNucleiTemplates = matched
+      }
     } catch (e) {
       console.error('loadNucleiTemplateNamesFailed', e)
     }
@@ -2744,11 +2707,14 @@ async function loadEditSelectionNames() {
   }
   if (form.pocscanCustomPocIds.length > 0) {
     try {
-      const idSet = new Set(form.pocscanCustomPocIds)
+      const requested = form.pocscanCustomPocIds
+      const idSet = new Set(requested)
       const matched = await fetchMatchingByIds(getCustomPocList, idSet, p => idSet.has(p.id))
-      selectedCustomPocs.value = matched
-      selectedCustomPocIds.value = matched.map(p => p.id)
-      form.pocscanCustomPocs = matched
+      if (form.pocscanMode === 'manual' && requested === form.pocscanCustomPocIds) {
+        selectedCustomPocs.value = matched
+        selectedCustomPocIds.value = matched.map(p => p.id)
+        form.pocscanCustomPocs = matched
+      }
     } catch (e) {
       console.error('loadCustomPocNamesFailed', e)
     }
@@ -2870,29 +2836,10 @@ function viewPocContent(row, type) {
   pocContentDialogVisible.value = true
 }
 
-function copyPocContent() {
-  if (navigator.clipboard) {
-    navigator.clipboard.writeText(currentViewPoc.value.content)
-  }
-}
-
-// 截取目标显示（保留供内部使用）
-function truncateTarget(target, maxLen = 40) {
-  if (!target) return ''
-  const firstLine = target.split('\n')[0]
-  if (firstLine.length > maxLen) {
-    return firstLine.substring(0, maxLen) + '...'
-  }
-  return firstLine
-}
-
-// 返回列表
 function handleBack() {
-  if (window.history.length > 1) {
-    router.back()
-  } else {
-    router.push('/cron-task')
-  }
+  // 直达书签时浏览器的上一条记录可能来自站外，仅沿站内路由历史返回。
+  if (isEdit.value && !saveIssue.value && window.history.state?.back) return router.back()
+  router.push(taskFormExit(user, '/cron-task'))
 }
 
 // 重置新建表单
@@ -2903,8 +2850,7 @@ function resetForm() {
   selectedCustomPocs.value = []
   selectedNucleiTemplateIds.value = []
   selectedCustomPocIds.value = []
-  selectedAssetRows.value = []
-  selectedTemplateConfig.value = null
+  resetTemplatePreview()
   assetTargetPagination.page = 1
   assetTargetFilter.keyword = ''
   cronValidation.valid = false
@@ -2912,92 +2858,98 @@ function resetForm() {
   cronValidation.error = ''
 }
 
-// 加载编辑详情
-async function loadDetail(id) {
+function hideRestrictedForm() {
+  formIssue.value = 'denied'
+  loadedName = ''
+  loadedRecord = undefined
+  nameRevision.value = editRevision.value = ''
+  resetTemplatePreview()
+  Object.assign(form, getDefaultForm())
+}
+
+// 编辑只使用本条详情。查询失败时不允许用列表摘要或空白新建表单覆盖原记录。
+let formRequest = 0
+async function loadForm() {
+  if (!contextValid()) {
+    formIssue.value = 'denied'
+    formLoading.value = false
+    return
+  }
+  formIssue.value = ''
+  const request = ++formRequest
+  const current = () => request === formRequest && contextValid()
+  formLoading.value = true
+  nameRevision.value = ''
+  editRevision.value = ''
+  loadedRecord = undefined
+  metadataOnly.value = false
   try {
-    // 优先使用详情接口
-    let row = null
-    try {
-      const detailRes = await getCronTaskDetail({ id })
-      if (detailRes.code === 0 && detailRes.data) {
-        row = detailRes.data
+    let row, settings
+    if (isEdit.value) {
+      const res = await getCronTaskDetail({ id: editId })
+      if (!current()) return
+      if (!successfulResponse(res)) throw res?.code === 0 ? res.data : res
+      row = res.data
+      if (isRestrictedRecord(row)) return hideRestrictedForm()
+      if (!row || row.id !== editId || (row.taskType && row.taskType !== 'scan') ||
+          typeof row.name !== 'string' || !row.name.trim()) {
+        formIssue.value = 'failed'
+        return
       }
-    } catch (e) {
-      console.warn('getCronTaskDetail failed, fallback to list:', e)
-    }
-    // 兜底：从列表接口中按 ID 过滤
-    if (!row) {
-      const listRes = await getCronTaskList({ page: 1, pageSize: 100, keyword: '', taskType: 'scan' })
-      if (listRes.code === 0) {
-        const list = listRes.data?.list || listRes.list || []
-        row = list.find(item => String(item.id) === String(id))
+      loadedName = row.name
+      settings = readStoredSettings(row.config)
+      // 有明确模板引用的记录可能没有本地副本。其他不可读的配置不以默认值回填。
+      const templateReference = typeof row.templateId === 'string' && !!row.templateId.trim()
+      metadataOnly.value = !settings && !(templateReference && (row.config == null || row.config === ''))
+      if (!metadataOnly.value) loadedRecord = structuredClone(recordForReview(row))
+      if (typeof row.nameRevision === 'string' && /^[a-f0-9]{64}$/.test(row.nameRevision) &&
+          row.taskType === 'scan' && ['enable', 'disable'].includes(row.status)) {
+        nameRevision.value = row.nameRevision
+        if (!metadataOnly.value && typeof row.editRevision === 'string' && /^[a-f0-9]{64}$/.test(row.editRevision) &&
+            row.editRevision !== row.nameRevision) {
+          editRevision.value = row.editRevision
+        }
       }
     }
-    if (row) {
-      fillFormFromRow(row)
-    } else {
-      ElMessage.error('未找到该定时任务')
-      router.push('/cron-task')
+    if (!metadataOnly.value) {
+      await loadOrganizations()
+      if (!current()) return
+      await loadScanTemplates(current)
+      if (!current()) return
     }
-  } catch (e) {
-    console.error('loadCronTaskDetailFailed:', e)
-    ElMessage.error('加载任务详情失败')
+    if (isEdit.value) fillFormFromRow(row, settings)
+    else resetForm()
+    await nextTick()
+    if (current()) markClean()
+  } catch (error) {
+    if (current()) formIssue.value = readIssue(error)
+  } finally {
+    if (request === formRequest) {
+      formLoading.value = false
+      if (!formIssue.value && current() && form.targetMode === 'asset') loadAssetTargets()
+    }
   }
 }
 
-onMounted(async () => {
-  await loadOrganizations()
-  await loadScanTemplates()
-  // 编辑模式：根据路由参数加载数据
-  if (route.params.id) {
-    await loadDetail(route.params.id)
-  } else {
-    resetForm()
-  }
-})
+onMounted(loadForm)
 </script>
 
 <style scoped>
-.cron-task-create-page {
-  width: 100%;
+#template-preview {
+  max-height: min(360px, 40vh);
+  margin: 8px 0 0;
+  padding: 12px;
+  background: var(--ui-soft);
+  color: var(--ui-text);
+  border-radius: var(--style-radius-btn);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow-y: auto;
+  text-align: start;
 }
-
-.page-header {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  margin-bottom: 16px;
-}
-
-.page-title {
-  margin: 0;
-  font-size: 18px;
-  font-weight: 600;
-  color: var(--el-text-color-primary);
-}
-
-.create-card {
-  margin-bottom: 20px;
-  width: 100%;
-}
-
-.create-card :deep(.el-card__body) {
-  width: 100%;
-}
-
-.cron-task-form {
-  padding: 20px 40px;
-}
-
-.form-actions {
-  margin-top: 24px;
-  padding-top: 16px;
-  border-top: 1px solid var(--el-border-color-lighter);
-  display: flex;
-  justify-content: center;
-  gap: 12px;
-}
-
+.scope-issue { color: var(--el-color-danger); overflow-wrap: anywhere; }
+.organization-issue { margin: 0 0 12px; }
+.individual-only :deep(.el-table__header .el-checkbox) { display: none; }
 .cron-code {
   background: var(--el-fill-color-light);
   padding: 2px 6px;
@@ -3061,126 +3013,6 @@ onMounted(async () => {
 
 .cron-error {
   color: var(--el-color-danger);
-  font-size: 12px;
-}
-
-.form-hint {
-  color: var(--el-text-color-placeholder);
-  font-size: 12px;
-  margin-top: 5px;
-}
-
-/* 扫描配置折叠面板样式 */
-.config-collapse {
-  margin: 20px 0;
-  width: 100%;
-}
-
-.config-collapse :deep(.el-collapse-item__header) {
-  background: var(--el-fill-color-light);
-  padding: 0 16px;
-  font-size: 14px;
-  font-weight: 500;
-  height: 44px;
-  line-height: 44px;
-}
-
-.config-collapse :deep(.el-collapse-item__header):hover {
-  background: var(--el-fill-color);
-}
-
-.config-collapse :deep(.el-collapse-item__wrap) {
-  border: none;
-}
-
-.config-collapse :deep(.el-collapse-item__content) {
-  padding: 20px 16px;
-}
-
-.collapse-title-wrapper {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex: 1;
-  padding-right: 8px;
-  gap: 8px;
-}
-
-.collapse-title {
-  font-weight: 500;
-}
-
-.config-summary {
-  flex: 1;
-  text-align: right;
-  color: var(--el-text-color-secondary);
-  font-size: 12px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.module-desc {
-  margin: 0 0 16px;
-  color: var(--el-text-color-secondary);
-  font-size: 12px;
-}
-
-.scan-tools-layout {
-  margin-top: 10px;
-}
-
-.scan-tool-section {
-  background: var(--el-fill-color-lighter);
-  border: 1px solid var(--el-border-color-light);
-  border-radius: 8px;
-  padding: 16px;
-  min-height: 280px;
-}
-
-.scan-tool-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  margin-bottom: 16px;
-  padding-bottom: 12px;
-  border-bottom: 1px solid var(--el-border-color-lighter);
-}
-
-.scan-tool-title {
-  font-weight: 600;
-  font-size: 14px;
-  color: var(--el-text-color-primary);
-}
-
-.scan-tool-disabled-hint {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  color: var(--el-text-color-placeholder);
-  padding: 20px;
-  justify-content: center;
-}
-
-.selected-dict-summary {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-
-.selected-poc-summary {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-
-.warning-hint {
-  color: var(--el-color-warning);
-  font-size: 12px;
-}
-
-.secondary-hint {
-  color: var(--el-text-color-secondary);
   font-size: 12px;
 }
 
@@ -3382,3 +3214,5 @@ onMounted(async () => {
   flex-shrink: 0;
 }
 </style>
+
+<style scoped lang="scss" src="./task-form.scss"></style>

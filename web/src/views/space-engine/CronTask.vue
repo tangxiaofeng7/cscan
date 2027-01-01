@@ -1,16 +1,17 @@
 <template>
   <div class="space-engine-cron-task">
     <!-- 操作栏 -->
-    <el-card class="action-card" shadow="never">
-      <el-button type="primary" @click="showCreateDialog">
+    <PageHeading :title="$t('navigation.spaceEngineCronTask')">
+      <el-button v-if="!blocked" :disabled="readOnly" type="primary" @click="showCreateDialog">
         <el-icon><Plus /></el-icon>{{ $t('spaceEngineCronTask.newTask') || '新建定时任务' }}
       </el-button>
-      <el-button @click="loadData">
-        <el-icon><Refresh /></el-icon>{{ $t('common.refresh') || '刷新' }}
-      </el-button>
+    </PageHeading>
+    <el-card v-if="!blocked" class="action-card" shadow="never">
+      <el-button v-if="issue" :loading="loading" @click="loadData">{{ labels.retry }}</el-button>
       <el-button
+        v-if="canDelete"
         type="danger"
-        :disabled="selectedRows.length === 0"
+        :disabled="readOnly || selectedRows.length === 0"
         @click="handleBatchDelete"
       >
         <el-icon><Delete /></el-icon>{{ $t('common.batchDelete') || '批量删除' }}
@@ -23,26 +24,31 @@
         class="search-input"
         clearable
         :placeholder="$t('common.searchByName') || '按名称/查询语句搜索'"
-        style="width: 260px; margin-left: 12px"
         @keyup.enter="handleSearch"
         @clear="handleSearch"
       >
         <template #append>
-          <el-button :icon="Search" @click="handleSearch" />
+          <el-button :icon="Search" :aria-label="$t('common.search')" @click="handleSearch" />
         </template>
       </el-input>
     </el-card>
 
     <!-- 数据表格 -->
     <el-card class="table-card" shadow="never">
+      <el-alert v-if="issue" class="read-alert" :title="issueText" :type="snapshot ? 'warning' : 'error'" :closable="false" show-icon />
+      <el-skeleton v-if="loading && !snapshot" :rows="4" animated />
       <el-table
+        v-if="snapshot"
+        ref="table"
         :data="tableData"
         v-loading="loading"
         stripe
-        @selection-change="handleSelectionChange"
+        @selection-change="handleCronSelectionChange"
       >
-        <el-table-column type="selection" width="50" />
-        <el-table-column prop="name" :label="$t('spaceEngineCronTask.taskName') || '任务名称'" min-width="160" show-overflow-tooltip />
+        <el-table-column v-if="canDelete" type="selection" :selectable="canDeleteRow" width="50" />
+        <el-table-column prop="name" :label="$t('spaceEngineCronTask.taskName') || '任务名称'" min-width="160" show-overflow-tooltip>
+          <template #default="{ row }">{{ row.restricted ? t('task.restrictedRecord') : row.name }}</template>
+        </el-table-column>
         <el-table-column :label="$t('spaceEngineCronTask.dataSource') || '数据源'" width="110">
           <template #default="{ row }">
             <el-tag :type="platformTagType(row.platform)" effect="light" size="small">
@@ -52,14 +58,16 @@
         </el-table-column>
         <el-table-column prop="query" :label="$t('spaceEngineCronTask.query') || '查询语句'" min-width="240">
           <template #default="{ row }">
-            <el-tooltip :content="row.query" placement="top" :show-after="300">
+            <span v-if="row.restricted">—</span>
+            <el-tooltip v-else :content="row.query" placement="top" :show-after="300">
               <code class="query-code">{{ truncate(row.query, 60) }}</code>
             </el-tooltip>
           </template>
         </el-table-column>
         <el-table-column :label="$t('spaceEngineCronTask.scheduleType') || '调度类型'" width="200">
           <template #default="{ row }">
-            <div v-if="row.scheduleType === 'cron'" class="schedule-cell">
+            <span v-if="row.restricted">—</span>
+            <div v-else-if="row.scheduleType === 'cron'" class="schedule-cell">
               <el-tag type="primary" size="small">{{ $t('spaceEngineCronTask.cronExec') || '周期执行' }}</el-tag>
               <el-tooltip :content="getCronDescription(row.cronSpec)" placement="top">
                 <code class="cron-code">{{ row.cronSpec }}</code>
@@ -74,11 +82,17 @@
         <el-table-column :label="$t('spaceEngineCronTask.status') || '状态'" width="90">
           <template #default="{ row }">
             <el-switch
-              v-model="row.status"
+              v-if="row.status === 'enable' || row.status === 'disable'"
+              :disabled="readOnly"
+              :aria-label="row.name"
+              :model-value="row.status"
+              :loading="toggling.has(row.id)"
               active-value="enable"
               inactive-value="disable"
-              @change="handleToggle(row)"
+              @change="status => changePlanStatus(row, status, toggleCronTask)"
             />
+            <span v-else>{{ t('task.unknown') }}</span>
+            <ActionMark :show="statusFeedback.has(row.id)" />
           </template>
         </el-table-column>
         <el-table-column prop="nextRunTime" :label="$t('spaceEngineCronTask.nextRunTime') || '下次执行时间'" width="170">
@@ -92,46 +106,50 @@
             {{ row.lastRunTime || '-' }}
           </template>
         </el-table-column>
-        <el-table-column prop="runCount" :label="$t('spaceEngineCronTask.runCount') || '执行次数'" width="90" align="center">
+        <el-table-column prop="runCount" :label="$t('spaceEngineCronTask.runCount')" width="140" align="center">
+          <template #header>
+            <el-tooltip :content="locale.startsWith('en') ? 'Count since the temporary counter was last reset. A dash means unavailable.' : '仅统计临时计数器上次重置以来的次数。横线表示计数不可用。'">
+              <span>{{ locale.startsWith('en') ? 'Runs since reset' : '重置后执行次数' }}</span>
+            </el-tooltip>
+          </template>
           <template #default="{ row }">
-            <el-tag type="info" size="small">{{ row.runCount || 0 }}</el-tag>
+            <el-tag type="info" size="small">{{ row.runCount ?? '—' }}</el-tag>
           </template>
         </el-table-column>
         <el-table-column :label="$t('common.operation') || '操作'" width="200" fixed="right">
           <template #default="{ row }">
-            <el-button type="success" link size="small" @click="handleRunNow(row)">
+            <el-button type="success" link size="small" :disabled="readOnly" @click="handleRunNow(row)">
               <el-icon><VideoPlay /></el-icon>{{ $t('spaceEngineCronTask.runNow') || '立即执行' }}
             </el-button>
-            <el-button type="primary" link size="small" @click="handleEdit(row)">
+            <el-button type="primary" link size="small" :disabled="readOnly || row.restricted" @click="handleEdit(row)">
               <el-icon><Edit /></el-icon>{{ $t('common.edit') || '编辑' }}
             </el-button>
-            <el-button type="danger" link size="small" @click="handleDelete(row)">
+            <el-button v-if="canDelete" type="danger" link size="small" :disabled="!canDeleteRow(row)" @click="handleDelete(row)">
               <el-icon><Delete /></el-icon>{{ $t('common.delete') || '删除' }}
             </el-button>
           </template>
         </el-table-column>
       </el-table>
 
-      <el-pagination
+      <el-pagination v-if="snapshot && pagination.total"
         v-model:current-page="pagination.page"
         v-model:page-size="pagination.pageSize"
         :total="pagination.total"
         :page-sizes="[10, 20, 50, 100]"
         layout="total, sizes, prev, pager, next, jumper"
         class="pagination"
-        @size-change="handlePageChange"
-        @current-change="handlePageChange"
       />
     </el-card>
 
-    <!-- 新建/编辑对话框 -->
-    <el-dialog
+    <AppDrawer
       v-model="dialogVisible"
       :title="isEdit ? ($t('spaceEngineCronTask.editTask') || '编辑定时任务') : ($t('spaceEngineCronTask.newTask') || '新建定时任务')"
-      width="640px"
+      size="640px"
+      :locked="submitting"
       @close="handleDialogClose"
     >
-      <el-form ref="formRef" :model="form" :rules="rules" label-width="120px">
+      <el-alert v-if="saveIssue" :title="t(saveIssue)" type="warning" :closable="false" show-icon />
+      <el-form :disabled="submitting || !!saveIssue || readOnly" ref="formRef" :model="form" :rules="rules" label-width="120px">
         <el-form-item :label="$t('spaceEngineCronTask.taskName') || '任务名称'" prop="name">
           <el-input v-model="form.name" :placeholder="$t('spaceEngineCronTask.enterTaskName') || '请输入任务名称'" maxlength="64" show-word-limit />
         </el-form-item>
@@ -172,6 +190,7 @@
             </el-button>
             <span class="hint-text">{{ $t('spaceEngineCronTask.queryHint') || '查询语句的语法与所选数据源保持一致' }}</span>
           </div>
+          <div v-if="!isEdit" class="hint-text">{{ $t('spaceEngineCronTask.newPlanLimit', { count: newPlanLimit }) }}</div>
         </el-form-item>
 
         <el-form-item :label="$t('spaceEngineCronTask.scheduleType') || '调度类型'" prop="scheduleType">
@@ -234,13 +253,12 @@
       </el-form>
 
       <template #footer>
-        <el-button @click="dialogVisible = false">{{ $t('common.cancel') || '取消' }}</el-button>
-        <el-button type="primary" :loading="submitting" @click="handleSubmit">{{ $t('common.confirm') || '确定' }}</el-button>
+        <el-button :disabled="submitting" @click="dialogVisible = false">{{ $t('common.cancel') || '取消' }}</el-button>
+        <el-button type="primary" :loading="submitting" :disabled="!!saveIssue || readOnly" @click="handleSubmit">{{ $t('common.confirm') || '确定' }}</el-button>
       </template>
-    </el-dialog>
+    </AppDrawer>
 
-    <!-- 语法帮助对话框 -->
-    <el-dialog v-model="helpDialogVisible" :title="$t('spaceEngineCronTask.syntaxHelp') || '查询语法帮助'" width="640px">
+    <AppDrawer v-model="helpDialogVisible" :title="$t('spaceEngineCronTask.syntaxHelp') || '查询语法帮助'" size="640px" read-only append-to-body>
       <el-tabs v-model="helpTab">
         <el-tab-pane label="Fofa" name="fofa">
           <div class="syntax-help">
@@ -275,17 +293,24 @@
           </div>
         </el-tab-pane>
       </el-tabs>
-    </el-dialog>
+    </AppDrawer>
   </div>
 </template>
 
 <script setup>
-import { ref, reactive, computed, onMounted } from 'vue'
+import AppDrawer from '@/components/common/AppDrawer.vue'
+import ActionMark from '@/components/common/ActionMark.vue'
+import PageHeading from '@/components/common/PageHeading.vue'
+import { ref, reactive, computed, watch, onBeforeUnmount } from 'vue'
+import { usePlanRecords } from '@/composables/usePlanRecords'
+import { usePageRefresh } from '@/composables/usePageRefresh'
+import { isAccessIssue, isRestrictedRecord, recordSaveIssue } from '@/utils/taskRead'
+import { successfulResponse } from '@/composables/useReadState'
 import { useI18n } from 'vue-i18n'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessageBox } from 'element-plus'
+import { feedback } from '@/utils/feedback'
 import {
   Plus,
-  Refresh,
   Edit,
   Delete,
   VideoPlay,
@@ -298,24 +323,25 @@ import {
   getSpaceEngineCronTaskList,
   saveSpaceEngineCronTask,
   toggleCronTask,
-  deleteCronTask,
-  batchDeleteCronTask,
+  getCronTaskDetail,
+  updateSpacePlan,
   runCronTaskNow,
   validateCronSpec
 } from '@/api/crontask'
 
-const { t } = useI18n()
+const { t, locale } = useI18n()
 
-const loading = ref(false)
-const tableData = ref([])
-const selectedRows = ref([])
-const pagination = reactive({
-  page: 1,
-  pageSize: 20,
-  total: 0,
-  keyword: ''
-})
+const { statusFeedback, toggling, changePlanStatus, loading, table, tableData, selectedRows, snapshot, issue, issueText, labels, blocked, readOnly,
+  pagination, loadData, handleSearch, canUseRow, canDelete, canDeleteRow, handleCronSelectionChange, handleDelete, handleBatchDelete, revokeSnapshot } =
+  usePlanRecords('/space-engine/cron-task', 'space_engine', getSpaceEngineCronTaskList)
 
+usePageRefresh(loadData)
+
+const saveIssue = ref('')
+const newPlanLimit = 100
+let original = null
+let dialogSequence = 0
+let previewSequence = 0
 const dialogVisible = ref(false)
 const helpDialogVisible = ref(false)
 const helpTab = ref('fofa')
@@ -454,9 +480,11 @@ async function validateCron() {
     return
   }
 
+  const seq = ++previewSequence
   validatingCron.value = true
   try {
     const res = await validateCronSpec({ cronSpec: form.cronSpec })
+    if (seq !== previewSequence) return
     if (res.code === 0 && res.data) {
       cronValidation.valid = res.data.valid
       if (res.data.valid) {
@@ -472,127 +500,49 @@ async function validateCron() {
       cronValidation.nextTimes = []
     }
   } catch (error) {
+    if (seq !== previewSequence) return
     cronValidation.valid = false
     cronValidation.error = t('spaceEngineCronTask.validateRequestError') || '验证请求失败'
     cronValidation.nextTimes = []
   } finally {
-    validatingCron.value = false
+    if (seq === previewSequence) validatingCron.value = false
   }
 }
 
-// 加载数据
-async function loadData() {
-  loading.value = true
-  try {
-    const params = {
-      page: pagination.page,
-      pageSize: pagination.pageSize
-    }
-    if (pagination.keyword) {
-      params.keyword = pagination.keyword
-    }
-    const res = await getSpaceEngineCronTaskList(params)
-    if (res.code === 0) {
-      tableData.value = res.data?.list || []
-      pagination.total = res.data?.total || 0
-    } else {
-      ElMessage.error(res.msg || t('common.loadFailed') || '加载失败')
-    }
-  } catch (error) {
-    console.error('loadSpaceEngineCronTaskFailed:', error)
-    ElMessage.error(t('common.loadFailed') || '加载失败')
-  } finally {
-    loading.value = false
-  }
-}
-
-function handleSearch() {
-  pagination.page = 1
-  loadData()
-}
-
-function handlePageChange() {
-  loadData()
-}
-
-function handleSelectionChange(val) {
-  selectedRows.value = val
-}
-
-// 状态切换
-async function handleToggle(row) {
-  try {
-    const res = await toggleCronTask({ id: row.id, status: row.status })
-    if (res.code === 0) {
-      ElMessage.success(t('spaceEngineCronTask.statusUpdateSuccess') || '状态更新成功')
-      loadData()
-    } else {
-      row.status = row.status === 'enable' ? 'disable' : 'enable'
-      ElMessage.error(res.msg || t('common.updateFailed') || '更新失败')
-    }
-  } catch (err) {
-    row.status = row.status === 'enable' ? 'disable' : 'enable'
-    ElMessage.error(t('common.updateFailed') || '更新失败')
-  }
-}
+watch(() => [form.cronSpec, form.scheduleType, dialogVisible.value], () => {
+  ++previewSequence
+  validatingCron.value = false
+  Object.assign(cronValidation, { valid: false, error: '', nextTimes: [] })
+}, { flush: 'sync' })
 
 // 立即执行
 async function handleRunNow(row) {
+  if (!canUseRow(row)) return
   try {
     await ElMessageBox.confirm(
       t('spaceEngineCronTask.confirmRunNow') || '确定立即执行该任务吗？',
       t('common.tip') || '提示',
       { type: 'warning' }
     )
+    if (!canUseRow(row)) return
     const res = await runCronTaskNow({ id: row.id })
     if (res.code === 0) {
-      ElMessage.success(t('spaceEngineCronTask.runSuccess') || '执行已触发')
+      feedback.success(t('spaceEngineCronTask.runSuccess'))
       loadData()
     } else {
-      ElMessage.error(res.msg || t('spaceEngineCronTask.runFailed') || '执行失败')
+      feedback.error(t('spaceEngineCronTask.runFailed'))
     }
   } catch (e) {
     // 用户取消
   }
 }
 
-// 单个删除
-function handleDelete(row) {
-  ElMessageBox.confirm(
-    t('spaceEngineCronTask.confirmDelete') || '确定删除该定时任务吗？',
-    t('common.tip') || '提示',
-    { type: 'warning' }
-  ).then(async () => {
-    const res = await deleteCronTask({ id: row.id })
-    if (res.code === 0) {
-      ElMessage.success(t('spaceEngineCronTask.deleteSuccess') || '删除成功')
-      loadData()
-    } else {
-      ElMessage.error(res.msg || t('common.deleteFailed') || '删除失败')
-    }
-  }).catch(() => {})
-}
-
-// 批量删除
-function handleBatchDelete() {
-  if (!selectedRows.value.length) return
-  ElMessageBox.confirm(
-    t('spaceEngineCronTask.confirmBatchDelete', { count: selectedRows.value.length }),
-    t('common.tip') || '提示',
-    { type: 'warning' }
-  ).then(async () => {
-    const res = await batchDeleteCronTask({ ids: selectedRows.value.map(item => item.id) })
-    if (res.code === 0) {
-      ElMessage.success(t('spaceEngineCronTask.deleteSuccess') || '删除成功')
-      loadData()
-    } else {
-      ElMessage.error(res.msg || t('common.deleteFailed') || '删除失败')
-    }
-  }).catch(() => {})
-}
-
 // 新建
 function showCreateDialog() {
+  if (readOnly.value) return
+  ++dialogSequence
+  saveIssue.value = ''
+  original = null
   isEdit.value = false
   Object.assign(form, getDefaultForm())
   helpTab.value = 'fofa'
@@ -608,90 +558,105 @@ function showHelpDialog() {
   helpDialogVisible.value = true
 }
 
-// 编辑
-function handleEdit(row) {
-  isEdit.value = true
-  Object.assign(form, getDefaultForm(), {
-    id: row.id,
-    name: row.name,
-    platform: row.platform || 'fofa',
-    query: row.query || '',
-    scheduleType: row.scheduleType || 'cron',
-    cronSpec: row.cronSpec || '0 0 2 * * *',
-    scheduleTime: row.scheduleTime || '',
-    scheduleTimeDate: row.scheduleTime || null
-  })
-  helpTab.value = form.platform
-  cronValidation.valid = false
-  cronValidation.nextTimes = []
-  cronValidation.error = ''
-  dialogVisible.value = true
+// 从当前详情建立编辑基线。行切换、权限变更和关闭窗口都使旧回执失效。
+async function handleEdit(row) {
+  if (!canUseRow(row) || row.restricted) return
+  const seq = ++dialogSequence
+  try {
+    const result = await getCronTaskDetail({ id: row.id })
+    if (seq !== dialogSequence || !canUseRow(row) || row.restricted) return
+    const record = result?.data
+    if (!successfulResponse(result) || isRestrictedRecord(record) || record?.id !== row.id ||
+        record.taskType !== 'space_engine' || typeof record.editRevision !== 'string' ||
+        !/^[a-f0-9]{64}$/.test(record.editRevision)) throw new Error('Unavailable record')
+    original = { ...record }
+    isEdit.value = true
+    saveIssue.value = ''
+    Object.assign(form, {
+      id: record.id, name: record.name, platform: record.platform || '', query: record.query || '',
+      scheduleType: record.scheduleType, cronSpec: record.cronSpec || '',
+      scheduleTime: record.scheduleTime || '', scheduleTimeDate: record.scheduleTime || null
+    })
+    helpTab.value = form.platform
+    dialogVisible.value = true
+  } catch {
+    if (seq === dialogSequence && canUseRow(row)) feedback.error(t('task.reviewPlanCheckFailed'))
+  }
 }
 
-// 关闭对话框重置
 function handleDialogClose() {
-  formRef.value?.resetFields()
+  ++dialogSequence
+  original = null
+  submitting.value = false
+  saveIssue.value = ''
+  formRef.value?.clearValidate?.()
   Object.assign(form, getDefaultForm())
-  cronValidation.valid = false
-  cronValidation.nextTimes = []
-  cronValidation.error = ''
 }
 
-// 提交
+watch(snapshot, value => {
+  if (!dialogVisible.value) return
+  if (!value || (original && !value.list.some(row => row.id === original.id && !row.restricted))) {
+    dialogVisible.value = false
+    handleDialogClose()
+  }
+}, { flush: 'sync' })
+onBeforeUnmount(() => { ++dialogSequence })
+
+function changedFields() {
+  const patch = { id: original.id, editRevision: original.editRevision }
+  const fields = ['name', 'platform', 'query', 'scheduleType', form.scheduleType === 'once' ? 'scheduleTime' : 'cronSpec']
+  for (const key of fields) {
+    const value = key === 'name' ? form.name.trim() : form[key]
+    if (value !== (original[key] || '')) patch[key] = value
+  }
+  return patch
+}
+
 async function handleSubmit() {
-  if (!formRef.value) return
-
-  await formRef.value.validate(async (valid) => {
-    if (!valid) return
-
-    submitting.value = true
-    try {
-      const submitData = {
-        id: form.id,
-        name: form.name,
-        platform: form.platform,
-        query: form.query,
-        maxResults: 100,
+  if (!formRef.value || submitting.value || !dialogVisible.value || saveIssue.value || readOnly.value) return
+  const seq = dialogSequence
+  const current = () => seq === dialogSequence && dialogVisible.value && !blocked.value
+  submitting.value = true
+  try {
+    const valid = await formRef.value.validate().catch(() => false)
+    if (!valid || !current() || readOnly.value) return
+    let result
+    if (isEdit.value) {
+      if (!original || form.id !== original.id) return
+      const patch = changedFields()
+      if (Object.keys(patch).length === 2) return feedback.info(t('task.reviewNoChanges'), 'space-plan-save')
+      result = await updateSpacePlan(patch)
+    } else {
+      result = await saveSpaceEngineCronTask({
+        name: form.name.trim(), platform: form.platform, query: form.query, maxResults: newPlanLimit,
         scheduleType: form.scheduleType,
         cronSpec: form.scheduleType === 'cron' ? form.cronSpec : '',
         scheduleTime: form.scheduleType === 'once' ? form.scheduleTime : ''
-      }
-
-      const res = await saveSpaceEngineCronTask(submitData)
-      if (res.code === 0) {
-        ElMessage.success(
-          isEdit.value
-            ? (t('spaceEngineCronTask.updateSuccess') || '更新成功')
-            : (t('spaceEngineCronTask.createSuccess') || '创建成功')
-        )
-        dialogVisible.value = false
-        loadData()
-      } else {
-        ElMessage.error(
-          res.msg ||
-          (isEdit.value ? (t('common.updateFailed') || '更新失败') : (t('common.createFailed') || '创建失败'))
-        )
-      }
-    } catch (error) {
-      console.error('saveSpaceEngineCronTaskFailed:', error)
-      ElMessage.error(
-        isEdit.value ? (t('common.updateFailed') || '更新失败') : (t('common.createFailed') || '创建失败')
-      )
-    } finally {
-      submitting.value = false
+      })
     }
-  })
+    if (!current()) return
+    if (result?.code !== 0) throw result
+    feedback.success(t(isEdit.value ? 'spaceEngineCronTask.updateSuccess' : 'spaceEngineCronTask.createSuccess'), 'space-plan-save')
+    dialogVisible.value = false
+    await loadData()
+  } catch (error) {
+    if (!current()) return
+    const failure = recordSaveIssue(error, isEdit.value)
+    if (failure === 'conflict') saveIssue.value = 'task.reviewConflict'
+    else if (failure === 'missing') saveIssue.value = 'task.reviewPlanMissing'
+    else if (failure === 'unconfirmed') saveIssue.value = 'task.reviewUnconfirmed'
+    else if (isAccessIssue(failure)) revokeSnapshot(failure)
+    else feedback.error(error?.msg || t('common.operationFailed'), 'space-plan-save')
+  } finally {
+    if (seq === dialogSequence) submitting.value = false
+  }
 }
-
-onMounted(() => {
-  loadData()
-})
 </script>
 
 <style lang="scss" scoped>
 .space-engine-cron-task {
   .action-card {
-    margin-bottom: 16px;
+    margin-bottom: var(--ui-gap);
 
     :deep(.el-card__body) {
       display: flex;
@@ -701,7 +666,21 @@ onMounted(() => {
     }
 
     .search-input {
+      width: min(100%, 280px);
       margin-left: auto;
+    }
+    .el-button + .el-button {
+      margin-left: 0;
+    }
+    @media (max-width: 820px) {
+      .search-input {
+        order: -1;
+        width: 100%;
+      }
+      .el-button {
+        flex: 1;
+        padding-inline: 8px;
+      }
     }
   }
 
@@ -761,10 +740,11 @@ onMounted(() => {
 
   .form-hint {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 8px;
     margin-top: 6px;
-    line-height: 1;
+    line-height: 1.5;
 
     .hint-text {
       font-size: 12px;

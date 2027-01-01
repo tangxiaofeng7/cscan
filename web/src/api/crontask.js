@@ -17,6 +17,16 @@ export function saveCronTask(data) {
   return request.post('/task/cron/save', data)
 }
 
+// 整份编辑不回退到创建入口。过期或缺失的版本由服务端拒绝。
+export function updateCronTask(data) {
+  return request.post('/task/cron/update', data)
+}
+
+// 独立的名称更新不会把详情里未识别的字段写回。
+export function renameCronTask({ id, name, nameRevision }) {
+  return request.post('/task/cron/rename', { id, name, nameRevision })
+}
+
 // 开关定时任务
 export function toggleCronTask(data) {
   return request.post('/task/cron/toggle', data)
@@ -57,4 +67,8 @@ export function getSpaceEngineCronTaskList(data = {}) {
 // 保存空间引擎定时任务
 export function saveSpaceEngineCronTask(data) {
   return saveCronTask({ ...data, taskType: 'space_engine' })
+}
+
+export function updateSpacePlan(data) {
+  return request.post('/task/cron/space/update', data)
 }

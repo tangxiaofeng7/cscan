@@ -8,10 +8,13 @@ import (
 	"strings"
 	"time"
 
+	"cscan/api/internal/logic/common"
+	"cscan/api/internal/middleware"
 	"cscan/api/internal/svc"
 	"cscan/internal/model"
-	"cscan/pkg/response"
 	"cscan/internal/scheduler"
+	"cscan/pkg/response"
+	"cscan/pkg/xerr"
 
 	"github.com/google/uuid"
 	"github.com/robfig/cron/v3"
@@ -44,6 +47,9 @@ type CronTaskListRespData struct {
 }
 
 type CronTaskItem struct {
+	Restricted   bool   `json:"restricted,omitempty"`
+	NameRevision string `json:"nameRevision,omitempty"`
+	EditRevision string `json:"editRevision,omitempty"`
 	Id           string `json:"id"`
 	Name         string `json:"name"`
 	TaskType     string `json:"taskType"` // scan / space_engine
@@ -53,7 +59,7 @@ type CronTaskItem struct {
 	Status       string `json:"status"`
 	LastRunTime  string `json:"lastRunTime"`
 	NextRunTime  string `json:"nextRunTime"`
-	RunCount     int64  `json:"runCount"`
+	RunCount     *int64 `json:"runCount"`
 
 	// ===== scan 类型字段 =====
 	TargetMode          string   `json:"targetMode,omitempty"`
@@ -75,6 +81,7 @@ type CronTaskItem struct {
 // CronTaskSaveReq 保存定时任务请求
 type CronTaskSaveReq struct {
 	Id           string `json:"id,optional"`
+	EditRevision string `json:"editRevision,optional"`
 	Name         string `json:"name"`
 	TaskType     string `json:"taskType"` // scan / space_engine
 	ScheduleType string `json:"scheduleType"`
@@ -103,19 +110,9 @@ type CronTaskToggleReq struct {
 	Status string `json:"status"` // enable/disable
 }
 
-// CronTaskDeleteReq 删除定时任务请求
-type CronTaskDeleteReq struct {
-	Id string `json:"id"`
-}
-
 // CronTaskRunNowReq 立即执行定时任务请求
 type CronTaskRunNowReq struct {
 	Id string `json:"id"`
-}
-
-// CronTaskBatchDeleteReq 批量删除定时任务请求
-type CronTaskBatchDeleteReq struct {
-	Ids []string `json:"ids"`
 }
 
 // syncCronTaskToRedis 将MongoDB中的定时任务同步到Redis（供调度器读取）
@@ -180,15 +177,33 @@ func expandTemplateConfig(ctx context.Context, svcCtx *svc.ServiceContext, templ
 	return tmpl.Config, nil
 }
 
-// resolveAssetTargets 当 targetMode=asset 时从 AssetTargetMetaModel 获取资产列表拼接到 target
-func resolveAssetTargets(ctx context.Context, svcCtx *svc.ServiceContext, assetIds []string) (string, error) {
+// ResolveAssetTargets 供保存计划与读取计划消息共用相同的台账归属核对。
+func ResolveAssetTargets(ctx context.Context, svcCtx *svc.ServiceContext, assetIds []string, orgID string) (string, error) {
 	if len(assetIds) == 0 {
 		return "", nil
 	}
 	metaModel := svcCtx.GetAssetTargetMetaModel()
+	var owners model.TargetOwners
+	if orgID != "" {
+		var err error
+		owners, err = metaModel.VerifiedTargetOwners(ctx, orgID)
+		if err != nil {
+			return "", xerr.NewServerError("暂时无法核对组织归属，请重新读取台账")
+		}
+	}
+	// 跨组织核对可能耗时，结束后再读取所选记录的归档状态并复核组织是否仍启用。
 	metas, err := metaModel.FindByIDs(ctx, assetIds)
 	if err != nil {
 		return "", fmt.Errorf("查询资产失败: %v", err)
+	}
+	if orgID != "" {
+		active, err := metaModel.TargetOrganizationActive(ctx, orgID)
+		if err != nil {
+			return "", xerr.NewServerError("暂时无法核对组织归属，请重新读取台账")
+		}
+		if !active || !owners.Covers(assetIds, metas) {
+			return "", xerr.NewParamError("所选台账归属无法确认，请重新核对组织和记录")
+		}
 	}
 	var values []string
 	for _, m := range metas {
@@ -199,68 +214,99 @@ func resolveAssetTargets(ctx context.Context, svcCtx *svc.ServiceContext, assetI
 	return strings.Join(values, "\n"), nil
 }
 
+// Redis 临时计数器可能丢失，只有明确存储的零才能显示为 0。
+func readCronRunCount(ctx context.Context, store *svc.ServiceContext, taskID string) *int64 {
+	if store.RedisClient == nil {
+		return nil
+	}
+	n, err := store.RedisClient.Get(ctx, "cscan:cron:runcount:"+taskID).Int64()
+	if err != nil || n < 0 {
+		return nil
+	}
+	return &n
+}
+
+func cronManagementItem(task *model.CronTask, detail *model.CronRecordSnapshot) *CronTaskItem {
+	if task.ManagementRestricted() {
+		item := &CronTaskItem{Id: task.CronTaskId, Name: "[redacted]", Restricted: true}
+		if task.TaskType == string(model.CronTaskTypeScan) || task.TaskType == string(model.CronTaskTypeSpaceEngine) {
+			item.TaskType = task.TaskType
+		}
+		if task.Status == model.StatusEnable || task.Status == model.StatusDisable {
+			item.Status = task.Status
+		}
+		return item
+	}
+	item := &CronTaskItem{
+		Id:                  task.CronTaskId,
+		Name:                task.Name,
+		TaskType:            task.TaskType,
+		ScheduleType:        task.ScheduleType,
+		CronSpec:            task.CronSpec,
+		ScheduleTime:        task.ScheduleTime,
+		Status:              task.Status,
+		LastRunTime:         task.LastRunTime,
+		NextRunTime:         task.NextRunTime,
+		TargetMode:          task.TargetMode,
+		Target:              task.Target,
+		AssetIds:            task.AssetIds,
+		OrgId:               task.OrgId,
+		EnableSubdomainPull: task.EnableSubdomainPull,
+		ConfigSource:        task.ConfigSource,
+		TemplateId:          task.TemplateId,
+		Platform:            task.Platform,
+		Query:               task.Query,
+		MaxResults:          task.MaxResults,
+	}
+	if detail != nil {
+		item.NameRevision = task.NameRevision()
+		item.EditRevision = detail.EditRevision()
+		item.Config = task.Config
+	} else if task.TaskType == string(model.CronTaskTypeScan) {
+		item.TargetShort = task.Target
+		if preview := []rune(task.Target); len(preview) > 100 {
+			item.TargetShort = string(preview[:100]) + "..."
+		}
+	}
+	return item
+}
+
 // CronTaskListHandler 定时任务列表（从MongoDB读取）
 func CronTaskListHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req CronTaskListReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
 		ctx := r.Context()
 
-		// 从MongoDB读取定时任务（关键字和任务类型过滤在MongoDB层完成）
+		// 先限制类型再检索、计数和分页，不能让另一菜单的记录影响总数。
+		access := middleware.CurrentCronAccess(ctx)
+		if req.TaskType == "" && access.Scan != access.Space {
+			req.TaskType = string(model.CronTaskTypeScan)
+			if access.Space {
+				req.TaskType = string(model.CronTaskTypeSpaceEngine)
+			}
+		}
+		if (!access.Scan && !access.Space) || (req.TaskType != "" && !access.Allows(req.TaskType)) {
+			response.StatusError(w, http.StatusForbidden, "无权访问该类计划")
+			return
+		}
 		tasks, total, err := svcCtx.CronTaskModel.FindTasks(ctx, req.Keyword, req.TaskType, req.Page, req.PageSize)
 		if err != nil {
-			response.Error(w, fmt.Errorf("获取定时任务失败: %v", err))
+			response.Error(w, xerr.NewServerError("获取定时任务失败"))
 			return
 		}
 
-		var list []*CronTaskItem
-		for _, task := range tasks {
-			// 从Redis获取运行次数（仅运行次数保留在Redis，属于临时计数器）
-			runCountKey := fmt.Sprintf("cscan:cron:runcount:%s", task.CronTaskId)
-			runCount, _ := svcCtx.RedisClient.Get(ctx, runCountKey).Int64()
-
-			item := &CronTaskItem{
-				Id:                  task.CronTaskId,
-				Name:                task.Name,
-				TaskType:            task.TaskType,
-				ScheduleType:        task.ScheduleType,
-				CronSpec:            task.CronSpec,
-				ScheduleTime:        task.ScheduleTime,
-				Status:              task.Status,
-				LastRunTime:         task.LastRunTime,
-				NextRunTime:         task.NextRunTime,
-				RunCount:            runCount,
-				TargetMode:          task.TargetMode,
-				Target:              task.Target,
-				AssetIds:            task.AssetIds,
-				OrgId:               task.OrgId,
-				EnableSubdomainPull: task.EnableSubdomainPull,
-				ConfigSource:        task.ConfigSource,
-				TemplateId:          task.TemplateId,
-				Config:              task.Config,
-				Platform:            task.Platform,
-				Query:               task.Query,
-				MaxResults:          task.MaxResults,
+		list := make([]*CronTaskItem, 0, len(tasks))
+		for i := range tasks {
+			item := cronManagementItem(&tasks[i], nil)
+			if !item.Restricted {
+				item.RunCount = readCronRunCount(ctx, svcCtx, item.Id)
 			}
-
-			// 截取目标显示（用于列表，仅 scan 类型）
-			if task.TaskType == string(model.CronTaskTypeScan) {
-				targetShort := task.Target
-				if len(targetShort) > 100 {
-					targetShort = targetShort[:100] + "..."
-				}
-				item.TargetShort = targetShort
-			}
-
 			list = append(list, item)
-		}
-
-		if list == nil {
-			list = []*CronTaskItem{}
 		}
 
 		httpx.OkJson(w, &CronTaskListResp{
@@ -283,53 +329,26 @@ type CronTaskDetailReq struct {
 func CronTaskDetailHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req CronTaskDetailReq
-		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
-			return
-		}
-
-		if req.Id == "" {
-			response.ParamError(w, "任务ID不能为空")
+		if r.URL.RawQuery != "" || r.URL.ForceQuery || r.Header.Get("Content-Type") == "" ||
+			!middleware.ReadSettingsObject(w, r, map[string]any{"id": &req.Id}, "id") ||
+			req.Id == "" || req.Id != strings.TrimSpace(req.Id) {
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
 		ctx := r.Context()
-		cronTask, err := svcCtx.CronTaskModel.FindByCronTaskId(ctx, req.Id)
+		record, err := svcCtx.CronTaskModel.FindRecordForEdit(ctx, req.Id)
 		if err != nil {
-			response.Error(w, fmt.Errorf("查询定时任务失败: %v", err))
+			response.Error(w, xerr.NewServerError("查询定时任务失败"))
 			return
 		}
-		if cronTask == nil {
-			response.ParamError(w, "定时任务不存在")
+		if record == nil || record.Record.CronTaskId != req.Id || !middleware.CurrentCronAccess(ctx).Allows(record.Record.TaskType) {
+			response.ErrorWithCode(w, http.StatusNotFound, "定时任务不存在")
 			return
 		}
-
-		// 从Redis获取运行次数
-		runCountKey := fmt.Sprintf("cscan:cron:runcount:%s", cronTask.CronTaskId)
-		runCount, _ := svcCtx.RedisClient.Get(ctx, runCountKey).Int64()
-
-		item := &CronTaskItem{
-			Id:                  cronTask.CronTaskId,
-			Name:                cronTask.Name,
-			TaskType:            cronTask.TaskType,
-			ScheduleType:        cronTask.ScheduleType,
-			CronSpec:            cronTask.CronSpec,
-			ScheduleTime:        cronTask.ScheduleTime,
-			Status:              cronTask.Status,
-			LastRunTime:         cronTask.LastRunTime,
-			NextRunTime:         cronTask.NextRunTime,
-			RunCount:            runCount,
-			TargetMode:          cronTask.TargetMode,
-			Target:              cronTask.Target,
-			AssetIds:            cronTask.AssetIds,
-			OrgId:               cronTask.OrgId,
-			EnableSubdomainPull: cronTask.EnableSubdomainPull,
-			ConfigSource:        cronTask.ConfigSource,
-			TemplateId:          cronTask.TemplateId,
-			Config:              cronTask.Config,
-			Platform:            cronTask.Platform,
-			Query:               cronTask.Query,
-			MaxResults:          cronTask.MaxResults,
+		item := cronManagementItem(&record.Record, record)
+		if !item.Restricted {
+			item.RunCount = readCronRunCount(ctx, svcCtx, item.Id)
 		}
 
 		httpx.OkJson(w, map[string]any{
@@ -342,261 +361,325 @@ func CronTaskDetailHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 
 // CronTaskSaveHandler 保存定时任务（MongoDB主存储 + Redis调度缓存同步）
 func CronTaskSaveHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
+	return cronTaskSaveHandler(svcCtx, false)
+}
+
+func cronTaskSaveHandler(svcCtx *svc.ServiceContext, editOnly bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		var req CronTaskSaveReq
-		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
-			return
+		req, existing, ok := prepareCronSave(w, r, svcCtx, editOnly)
+		if ok {
+			savePlan(w, r, svcCtx, req, existing, editOnly, nil)
 		}
-
-		if req.Name == "" {
-			response.ParamError(w, "任务名称不能为空")
-			return
-		}
-		if req.TaskType == "" {
-			req.TaskType = string(model.CronTaskTypeScan)
-		}
-		if req.TaskType != string(model.CronTaskTypeScan) && req.TaskType != string(model.CronTaskTypeSpaceEngine) {
-			response.ParamError(w, "无效的任务类型")
-			return
-		}
-		if req.ScheduleType == "" {
-			req.ScheduleType = "cron"
-		}
-
-		var nextRunTime string
-
-		// 验证调度配置
-		if req.ScheduleType == "cron" {
-			if req.CronSpec == "" {
-				response.ParamError(w, "Cron表达式不能为空")
-				return
-			}
-			schedule, err := cronParser.Parse(req.CronSpec)
-			if err != nil {
-				response.ParamError(w, fmt.Sprintf("无效的Cron表达式: %v", err))
-				return
-			}
-			nextRunTime = schedule.Next(time.Now()).Local().Format("2006-01-02 15:04:05")
-		} else if req.ScheduleType == "once" {
-			if req.ScheduleTime == "" {
-				response.ParamError(w, "请选择执行时间")
-				return
-			}
-			t, err := time.ParseInLocation("2006-01-02 15:04:05", req.ScheduleTime, time.Local)
-			if err != nil {
-				response.ParamError(w, "时间格式无效，请使用 YYYY-MM-DD HH:mm:ss 格式")
-				return
-			}
-			if t.Before(time.Now()) {
-				response.ParamError(w, "执行时间不能早于当前时间")
-				return
-			}
-			nextRunTime = req.ScheduleTime
-		} else {
-			response.ParamError(w, "无效的调度类型")
-			return
-		}
-
-		ctx := r.Context()
-
-		// 构造待持久化的 CronTask 文档（先填充通用字段，类型字段在 switch 内填充）
-		cronTaskId := req.Id
-		isNew := cronTaskId == ""
-		if isNew {
-			cronTaskId = uuid.New().String()
-		}
-
-		cronTask := &model.CronTask{
-			CronTaskId:   cronTaskId,
-			Name:         req.Name,
-			TaskType:     req.TaskType,
-			ScheduleType: req.ScheduleType,
-			CronSpec:     req.CronSpec,
-			ScheduleTime: req.ScheduleTime,
-			Status:       "enable",
-			NextRunTime:  nextRunTime,
-		}
-
-		// 根据 taskType 做字段校验与补全
-		switch model.CronTaskType(req.TaskType) {
-		case model.CronTaskTypeScan:
-			// 目标模式校验
-			targetMode := req.TargetMode
-			if targetMode == "" {
-				targetMode = string(model.CronTargetModeManual)
-			}
-			if targetMode != string(model.CronTargetModeManual) && targetMode != string(model.CronTargetModeAsset) {
-				response.ParamError(w, "无效的目标选择模式")
-				return
-			}
-			cronTask.TargetMode = targetMode
-
-			var resolvedTarget string
-			switch model.CronTaskTargetMode(targetMode) {
-			case model.CronTargetModeManual:
-				if strings.TrimSpace(req.Target) == "" {
-					response.ParamError(w, "扫描目标不能为空")
-					return
-				}
-				resolvedTarget = req.Target
-			case model.CronTargetModeAsset:
-				if len(req.AssetIds) == 0 {
-					response.ParamError(w, "请选择资产")
-					return
-				}
-				assetTarget, err := resolveAssetTargets(ctx, svcCtx, req.AssetIds)
-				if err != nil {
-					response.Error(w, err)
-					return
-				}
-				if strings.TrimSpace(assetTarget) == "" {
-					response.ParamError(w, "所选资产未解析到有效目标")
-					return
-				}
-				resolvedTarget = assetTarget
-				// 手动输入的目标作为追加（可选）
-				if strings.TrimSpace(req.Target) != "" {
-					resolvedTarget = strings.TrimSpace(resolvedTarget) + "\n" + strings.TrimSpace(req.Target)
-				}
-				cronTask.AssetIds = req.AssetIds
-			}
-			cronTask.Target = resolvedTarget
-			cronTask.OrgId = req.OrgId
-			cronTask.EnableSubdomainPull = req.EnableSubdomainPull
-
-			// 配置来源校验
-			configSource := req.ConfigSource
-			if configSource == "" {
-				configSource = string(model.CronConfigSourceCustom)
-			}
-			if configSource != string(model.CronConfigSourceTemplate) && configSource != string(model.CronConfigSourceCustom) {
-				response.ParamError(w, "无效的配置来源")
-				return
-			}
-			cronTask.ConfigSource = configSource
-
-			var resolvedConfig string
-			switch model.CronTaskConfigSource(configSource) {
-			case model.CronConfigSourceTemplate:
-				if req.TemplateId == "" {
-					response.ParamError(w, "请选择扫描模板")
-					return
-				}
-				tmplConfig, err := expandTemplateConfig(ctx, svcCtx, req.TemplateId)
-				if err != nil {
-					response.Error(w, err)
-					return
-				}
-				resolvedConfig = tmplConfig
-				cronTask.TemplateId = req.TemplateId
-			case model.CronConfigSourceCustom:
-				if strings.TrimSpace(req.Config) == "" {
-					response.ParamError(w, "扫描配置不能为空")
-					return
-				}
-				resolvedConfig = req.Config
-			}
-			cronTask.Config = resolvedConfig
-
-		case model.CronTaskTypeSpaceEngine:
-			if req.Platform == "" {
-				response.ParamError(w, "请选择空间引擎平台")
-				return
-			}
-			if strings.TrimSpace(req.Query) == "" {
-				response.ParamError(w, "查询语句不能为空")
-				return
-			}
-			if req.MaxResults <= 0 {
-				req.MaxResults = 100
-			}
-			cronTask.Platform = req.Platform
-			cronTask.Query = req.Query
-			cronTask.MaxResults = req.MaxResults
-		}
-
-		if isNew {
-			// 新建 - 写入MongoDB
-			if err := svcCtx.CronTaskModel.Insert(ctx, cronTask); err != nil {
-				response.Error(w, fmt.Errorf("保存定时任务失败: %v", err))
-				return
-			}
-			// 同步到Redis调度缓存
-			syncCronTaskToRedis(ctx, svcCtx, cronTask)
-			// 通知调度器重新加载
-			svcCtx.RedisClient.Publish(ctx, "cscan:cron:reload", cronTaskId)
-		} else {
-			// 更新 - 从MongoDB获取并更新
-			existingTask, err := svcCtx.CronTaskModel.FindByCronTaskId(ctx, req.Id)
-			if err != nil || existingTask == nil {
-				response.ParamError(w, "定时任务不存在")
-				return
-			}
-
-			update := bson.M{
-				"name":           req.Name,
-				"task_type":      req.TaskType,
-				"schedule_type":  req.ScheduleType,
-				"cron_spec":      req.CronSpec,
-				"schedule_time":  req.ScheduleTime,
-				"next_run_time":  nextRunTime,
-				"status":         "enable",
-				// scan 字段
-				"target_mode":            cronTask.TargetMode,
-				"target":                 cronTask.Target,
-				"asset_ids":              cronTask.AssetIds,
-				"org_id":                 cronTask.OrgId,
-				"enable_subdomain_pull":  cronTask.EnableSubdomainPull,
-				"config_source":          cronTask.ConfigSource,
-				"template_id":            cronTask.TemplateId,
-				"config":                 cronTask.Config,
-				// space_engine 字段
-				"platform":    cronTask.Platform,
-				"query":       cronTask.Query,
-				"max_results": cronTask.MaxResults,
-			}
-			// 清空无关字段（避免类型切换后脏数据残留）
-			if model.CronTaskType(req.TaskType) == model.CronTaskTypeScan {
-				update["platform"] = ""
-				update["query"] = ""
-				update["max_results"] = 0
-			} else {
-				update["target_mode"] = ""
-				update["target"] = ""
-				update["asset_ids"] = nil
-				update["org_id"] = ""
-				update["enable_subdomain_pull"] = false
-				update["config_source"] = ""
-				update["template_id"] = ""
-				update["config"] = ""
-			}
-			if err := svcCtx.CronTaskModel.UpdateByCronTaskId(ctx, req.Id, update); err != nil {
-				response.Error(w, fmt.Errorf("更新定时任务失败: %v", err))
-				return
-			}
-
-			// 读取更新后的完整数据同步到Redis
-			updatedTask, _ := svcCtx.CronTaskModel.FindByCronTaskId(ctx, req.Id)
-			if updatedTask != nil {
-				syncCronTaskToRedis(ctx, svcCtx, updatedTask)
-			}
-
-			// 通知调度器重新加载（无论启用/禁用状态，确保内存与MongoDB一致）
-			svcCtx.RedisClient.Publish(ctx, "cscan:cron:reload", req.Id)
-		}
-
-		// 模板使用次数 +1（异步无阻塞）
-		if cronTask.ConfigSource == string(model.CronConfigSourceTemplate) && cronTask.TemplateId != "" {
-			go func(tid string) {
-				if err := svcCtx.ScanTemplateModel.IncrUseCount(context.Background(), tid); err != nil {
-					logx.Errorf("[CronTaskSave] failed to incr template use count: templateId=%s, err=%v", tid, err)
-				}
-			}(cronTask.TemplateId)
-		}
-
-		response.SuccessWithMsg(w, "保存成功")
 	}
+}
+
+func savePlan(w http.ResponseWriter, r *http.Request, svcCtx *svc.ServiceContext, req CronTaskSaveReq, existing *model.CronRecordSnapshot, editOnly bool, spaceChanges bson.M) {
+	if strings.TrimSpace(req.Name) == "" {
+		response.ParamError(w, "任务名称不能为空")
+		return
+	}
+	if req.TaskType == "" {
+		req.TaskType = string(model.CronTaskTypeScan)
+	}
+	if req.TaskType != string(model.CronTaskTypeScan) && req.TaskType != string(model.CronTaskTypeSpaceEngine) {
+		response.ParamError(w, "无效的任务类型")
+		return
+	}
+	if req.ScheduleType == "" {
+		req.ScheduleType = "cron"
+	}
+
+	var nextRunTime string
+
+	// 验证调度配置
+	if req.ScheduleType == "cron" {
+		if req.CronSpec == "" {
+			response.ParamError(w, "Cron表达式不能为空")
+			return
+		}
+		schedule, err := cronParser.Parse(req.CronSpec)
+		if err != nil {
+			response.ParamError(w, fmt.Sprintf("无效的Cron表达式: %v", err))
+			return
+		}
+		next := schedule.Next(time.Now())
+		if next.IsZero() {
+			response.ParamError(w, "Cron表达式无法计算下一次执行时间")
+			return
+		}
+		nextRunTime = next.Local().Format(time.DateTime)
+	} else if req.ScheduleType == "once" {
+		if req.ScheduleTime == "" {
+			response.ParamError(w, "请选择执行时间")
+			return
+		}
+		t, err := time.ParseInLocation("2006-01-02 15:04:05", req.ScheduleTime, time.Local)
+		if err != nil {
+			response.ParamError(w, "时间格式无效，请使用 YYYY-MM-DD HH:mm:ss 格式")
+			return
+		}
+		if t.Before(time.Now()) {
+			response.ParamError(w, "执行时间不能早于当前时间")
+			return
+		}
+		nextRunTime = req.ScheduleTime
+	} else {
+		response.ParamError(w, "无效的调度类型")
+		return
+	}
+
+	ctx := r.Context()
+
+	// 构造待持久化的 CronTask 文档（先填充通用字段，类型字段在 switch 内填充）
+	cronTaskId := req.Id
+	isNew := cronTaskId == ""
+	if isNew {
+		cronTaskId = uuid.New().String()
+	}
+
+	cronTask := &model.CronTask{
+		CronTaskId:   cronTaskId,
+		Name:         req.Name,
+		TaskType:     req.TaskType,
+		ScheduleType: req.ScheduleType,
+		CronSpec:     req.CronSpec,
+		ScheduleTime: req.ScheduleTime,
+		Status:       "enable",
+		NextRunTime:  nextRunTime,
+	}
+
+	// 根据 taskType 做字段校验与补全
+	switch model.CronTaskType(req.TaskType) {
+	case model.CronTaskTypeScan:
+		// 目标模式校验
+		targetMode := req.TargetMode
+		if targetMode == "" {
+			targetMode = string(model.CronTargetModeManual)
+		}
+		if targetMode != string(model.CronTargetModeManual) && targetMode != string(model.CronTargetModeAsset) {
+			response.ParamError(w, "无效的目标选择模式")
+			return
+		}
+		cronTask.TargetMode = targetMode
+
+		var resolvedTarget string
+		// 手工输入的目标与即时任务同一套范围校验：格式/规模策略 + 全局黑名单
+		refuseManualTarget := func(target string) bool {
+			if validationErrors := common.ValidateTargetsPolicy(target, common.PolicyFromConfig(svcCtx.Config.ScanPolicy)); len(validationErrors) > 0 {
+				response.ParamError(w, common.FormatValidationErrors(validationErrors))
+				return true
+			}
+			if refusal := common.TargetScopeRefusal(ctx, svcCtx.MongoDB, target); refusal != "" {
+				response.ParamError(w, refusal)
+				return true
+			}
+			return false
+		}
+		switch model.CronTaskTargetMode(targetMode) {
+		case model.CronTargetModeManual:
+			if strings.TrimSpace(req.Target) == "" {
+				response.ParamError(w, "扫描目标不能为空")
+				return
+			}
+			if refuseManualTarget(req.Target) {
+				return
+			}
+			resolvedTarget = req.Target
+		case model.CronTargetModeAsset:
+			if len(req.AssetIds) == 0 {
+				response.ParamError(w, "请选择资产")
+				return
+			}
+			cronTask.AssetIds = req.AssetIds
+			if req.OrgId != "" {
+				if strings.TrimSpace(req.Target) != "" {
+					response.ParamError(w, "组织范围内不能追加未经核对的记录")
+					return
+				}
+				// 归属核对推迟到其他业务读取完成后，避免使用模板加载前的旧归属。
+				break
+			}
+			assetTarget, err := ResolveAssetTargets(ctx, svcCtx, req.AssetIds, "")
+			if err != nil {
+				response.Error(w, err)
+				return
+			}
+			if strings.TrimSpace(assetTarget) == "" {
+				response.ParamError(w, "所选资产未解析到有效目标")
+				return
+			}
+			resolvedTarget = assetTarget
+			// 手动输入的目标作为追加（可选），须单独通过范围校验
+			if strings.TrimSpace(req.Target) != "" {
+				if refuseManualTarget(req.Target) {
+					return
+				}
+				resolvedTarget = strings.TrimSpace(resolvedTarget) + "\n" + strings.TrimSpace(req.Target)
+			}
+		}
+		cronTask.Target = resolvedTarget
+		cronTask.OrgId = req.OrgId
+		cronTask.EnableSubdomainPull = req.EnableSubdomainPull
+
+		// 配置来源校验
+		configSource := req.ConfigSource
+		if configSource == "" {
+			configSource = string(model.CronConfigSourceCustom)
+		}
+		if configSource != string(model.CronConfigSourceTemplate) && configSource != string(model.CronConfigSourceCustom) {
+			response.ParamError(w, "无效的配置来源")
+			return
+		}
+		cronTask.ConfigSource = configSource
+
+		var resolvedConfig string
+		switch model.CronTaskConfigSource(configSource) {
+		case model.CronConfigSourceTemplate:
+			if req.TemplateId == "" {
+				response.ParamError(w, "请选择扫描模板")
+				return
+			}
+			tmplConfig, err := expandTemplateConfig(ctx, svcCtx, req.TemplateId)
+			if err != nil {
+				response.Error(w, err)
+				return
+			}
+			resolvedConfig = tmplConfig
+			cronTask.TemplateId = req.TemplateId
+		case model.CronConfigSourceCustom:
+			if strings.TrimSpace(req.Config) == "" {
+				response.ParamError(w, "扫描配置不能为空")
+				return
+			}
+			resolvedConfig = req.Config
+		}
+		var scanConfig map[string]interface{}
+		if json.Unmarshal([]byte(resolvedConfig), &scanConfig) == nil {
+			if err := common.ValidateScanPorts(scanConfig); err != nil {
+				response.ParamError(w, err.Error())
+				return
+			}
+		}
+		cronTask.Config = resolvedConfig
+		if targetMode == string(model.CronTargetModeAsset) && req.OrgId != "" {
+			verified, err := ResolveAssetTargets(ctx, svcCtx, req.AssetIds, req.OrgId)
+			if err != nil {
+				response.Error(w, err)
+				return
+			}
+			cronTask.Target = verified
+		}
+
+	case model.CronTaskTypeSpaceEngine:
+		if req.Platform == "" {
+			response.ParamError(w, "请选择空间引擎平台")
+			return
+		}
+		if strings.TrimSpace(req.Query) == "" {
+			response.ParamError(w, "查询语句不能为空")
+			return
+		}
+		if req.MaxResults <= 0 {
+			req.MaxResults = 100
+		}
+		cronTask.Platform = req.Platform
+		cronTask.Query = req.Query
+		cronTask.MaxResults = req.MaxResults
+	}
+
+	if isNew {
+		// 新建 - 写入MongoDB
+		if err := svcCtx.CronTaskModel.Insert(ctx, cronTask); err != nil {
+			response.Error(w, fmt.Errorf("保存定时任务失败: %v", err))
+			return
+		}
+		// 同步到Redis调度缓存
+		syncCronTaskToRedis(ctx, svcCtx, cronTask)
+		// 通知调度器重新加载
+		svcCtx.RedisClient.Publish(ctx, "cscan:cron:reload", cronTaskId)
+	} else {
+		// 编辑只修改计划内容。启停由独立开关维护，也不能把之前读取的旧状态写回。
+		update := bson.M{
+			"name":          req.Name,
+			"task_type":     req.TaskType,
+			"schedule_type": req.ScheduleType,
+			"cron_spec":     req.CronSpec,
+			"schedule_time": req.ScheduleTime,
+			"next_run_time": nextRunTime,
+			// scan 字段
+			"target_mode":           cronTask.TargetMode,
+			"target":                cronTask.Target,
+			"asset_ids":             cronTask.AssetIds,
+			"org_id":                cronTask.OrgId,
+			"enable_subdomain_pull": cronTask.EnableSubdomainPull,
+			"config_source":         cronTask.ConfigSource,
+			"template_id":           cronTask.TemplateId,
+			"config":                cronTask.Config,
+			// space_engine 字段
+			"platform":    cronTask.Platform,
+			"query":       cronTask.Query,
+			"max_results": cronTask.MaxResults,
+		}
+		// 清空无关字段（避免类型切换后脏数据残留）
+		if model.CronTaskType(req.TaskType) == model.CronTaskTypeScan {
+			update["platform"] = ""
+			update["query"] = ""
+			update["max_results"] = 0
+		} else {
+			update["target_mode"] = ""
+			update["target"] = ""
+			update["asset_ids"] = nil
+			update["org_id"] = ""
+			update["enable_subdomain_pull"] = false
+			update["config_source"] = ""
+			update["template_id"] = ""
+			update["config"] = ""
+		}
+		accessPath := "/cron-task/edit/:id"
+		if spaceChanges != nil {
+			accessPath = "/space-engine/cron-task"
+			update = spaceChanges
+			if update["schedule_type"] != nil || update["cron_spec"] != nil || update["schedule_time"] != nil {
+				update["next_run_time"] = nextRunTime
+			}
+		}
+		// 解析请求和校验期间角色可能已被撤销。落库前再次核对账号与编辑权限。
+		if editOnly {
+			if failure := checkRecordEditAccess(ctx, svcCtx, accessPath); failure != nil {
+				httpx.WriteJson(w, failure.Code, failure)
+				return
+			}
+		}
+		matched, err := svcCtx.CronTaskModel.UpdateRecordIfCurrent(ctx, existing, req.EditRevision, update)
+		if err != nil {
+			response.ErrorWithCode(w, 500, "无法确认计划是否已保存")
+			return
+		}
+		if !matched {
+			cronRecordConflict(w)
+			return
+		}
+
+		// 读取更新后的完整数据同步到Redis
+		updatedTask, _ := svcCtx.CronTaskModel.FindByCronTaskId(ctx, req.Id)
+		if updatedTask != nil {
+			syncCronTaskToRedis(ctx, svcCtx, updatedTask)
+		}
+
+		// 通知调度器重新加载（无论启用/禁用状态，确保内存与MongoDB一致）
+		svcCtx.RedisClient.Publish(ctx, "cscan:cron:reload", req.Id)
+	}
+
+	// 模板使用次数 +1（异步无阻塞）
+	if cronTask.ConfigSource == string(model.CronConfigSourceTemplate) && cronTask.TemplateId != "" {
+		go func(tid string) {
+			if err := svcCtx.ScanTemplateModel.IncrUseCount(context.Background(), tid); err != nil {
+				logx.Errorf("[CronTaskSave] failed to incr template use count: templateId=%s, err=%v", tid, err)
+			}
+		}(cronTask.TemplateId)
+	}
+
+	response.SuccessWithMsg(w, "保存成功")
 }
 
 // CronTaskToggleHandler 开关定时任务
@@ -604,7 +687,7 @@ func CronTaskToggleHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req CronTaskToggleReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -640,8 +723,12 @@ func CronTaskToggleHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 					response.ParamError(w, fmt.Sprintf("Cron表达式无效，请先编辑任务修正: %v", parseErr))
 					return
 				}
-				nextRun := schedule.Next(time.Now()).Local().Format("2006-01-02 15:04:05")
-				update["next_run_time"] = nextRun
+				next := schedule.Next(time.Now())
+				if next.IsZero() {
+					response.ParamError(w, "Cron表达式无法计算下一次执行时间")
+					return
+				}
+				update["next_run_time"] = next.Local().Format(time.DateTime)
 			} else if task.ScheduleType == "once" {
 				if task.ScheduleTime == "" {
 					response.ParamError(w, "执行时间未设置，请先编辑任务设置执行时间")
@@ -685,67 +772,12 @@ func CronTaskToggleHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 
 // CronTaskDeleteHandler 删除定时任务
 func CronTaskDeleteHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		var req CronTaskDeleteReq
-		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
-			return
-		}
-
-		if req.Id == "" {
-			response.ParamError(w, "任务ID不能为空")
-			return
-		}
-
-		ctx := r.Context()
-
-		// 从MongoDB删除
-		if err := svcCtx.CronTaskModel.DeleteByCronTaskId(ctx, req.Id); err != nil {
-			response.Error(w, fmt.Errorf("删除定时任务失败: %v", err))
-			return
-		}
-
-		// 从Redis删除调度缓存
-		removeCronTaskFromRedis(ctx, svcCtx, req.Id)
-
-		// 通知调度器移除任务
-		svcCtx.RedisClient.Publish(ctx, "cscan:cron:remove", req.Id)
-
-		response.SuccessWithMsg(w, "删除成功")
-	}
+	return planDeleteHandler(svcCtx, false)
 }
 
 // CronTaskBatchDeleteHandler 批量删除定时任务
 func CronTaskBatchDeleteHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		var req CronTaskBatchDeleteReq
-		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
-			return
-		}
-
-		if len(req.Ids) == 0 {
-			response.ParamError(w, "请选择要删除的任务")
-			return
-		}
-
-		ctx := r.Context()
-
-		// 从MongoDB批量删除
-		deletedCount, err := svcCtx.CronTaskModel.BatchDeleteByCronTaskIds(ctx, req.Ids)
-		if err != nil {
-			response.Error(w, fmt.Errorf("批量删除定时任务失败: %v", err))
-			return
-		}
-
-		// 从Redis删除调度缓存并通知调度器
-		for _, id := range req.Ids {
-			removeCronTaskFromRedis(ctx, svcCtx, id)
-			svcCtx.RedisClient.Publish(ctx, "cscan:cron:remove", id)
-		}
-
-		response.SuccessWithMsg(w, fmt.Sprintf("成功删除 %d 个定时任务", deletedCount))
-	}
+	return planDeleteHandler(svcCtx, true)
 }
 
 // CronTaskRunNowHandler 立即执行定时任务
@@ -753,7 +785,7 @@ func CronTaskRunNowHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req CronTaskRunNowReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -786,7 +818,7 @@ func ValidateCronSpecHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 			CronSpec string `json:"cronSpec"`
 		}
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -804,6 +836,12 @@ func ValidateCronSpecHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 		t := time.Now()
 		for i := 0; i < 5; i++ {
 			t = schedule.Next(t)
+			if t.IsZero() {
+				httpx.OkJson(w, map[string]any{
+					"code": 1, "msg": "Cron表达式无法计算下一次执行时间", "data": nil,
+				})
+				return
+			}
 			nextTimes = append(nextTimes, t.Local().Format("2006-01-02 15:04:05"))
 		}
 
