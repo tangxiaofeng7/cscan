@@ -17,6 +17,8 @@ vercel.json
 # 日志
 **/log
 **/logs
+# 日志查看器组件目录不在此列
+!src/components/logs
 **/*.log
 **/*.log.[0-9]*
 
