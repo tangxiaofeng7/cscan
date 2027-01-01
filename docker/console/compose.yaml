@@ -1,0 +1,82 @@
+name: cscan-console-local
+services:
+  db:
+    image: mongo:6
+    pull_policy: never
+    networks: [private]
+    volumes:
+      - data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "if (db.runCommand({ping:1}).ok !== 1) quit(1)"]
+      interval: 10s
+      start_interval: 2s
+      start_period: 15s
+      timeout: 5s
+      retries: 6
+  cache:
+    image: redis:7-alpine
+    pull_policy: never
+    command: ["redis-server", "--appendonly", "no", "--save", ""]
+    networks: [private]
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -h 127.0.0.1 ping | grep -qx PONG"]
+      interval: 10s
+      start_interval: 2s
+      start_period: 10s
+      timeout: 3s
+      retries: 6
+  console:
+    image: cscan-local-console:${CONSOLE_TAG:-current}
+    pull_policy: never
+    environment:
+      TZ: Asia/Shanghai
+    networks: [private, upstream]
+    depends_on:
+      db:
+        condition: service_healthy
+      cache:
+        condition: service_healthy
+    read_only: true
+    tmpfs: ["/local-logs:rw,nosuid,nodev,noexec,size=1m,mode=0555"]
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "/console", "health"]
+      interval: 10s
+      start_interval: 1s
+      start_period: 10s
+      timeout: 4s
+      retries: 5
+  edge:
+    image: cscan-local-edge:${CONSOLE_TAG:-current}
+    pull_policy: never
+    user: "101:101"
+    entrypoint: ["nginx", "-g", "daemon off;"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    tmpfs: ["/tmp:rw,nosuid,nodev,noexec,size=8m,mode=1777"]
+    depends_on:
+      console:
+        condition: service_healthy
+    networks: [upstream, entry]
+    ports:
+      - "127.0.0.1:${CONSOLE_PORT:-17859}:8080"
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://127.0.0.1:8080/healthz"]
+      interval: 10s
+      start_interval: 1s
+      start_period: 10s
+      timeout: 5s
+      retries: 5
+networks:
+  private:
+    internal: true
+  upstream:
+    internal: true
+  entry:
+    driver: bridge
+volumes:
+  data:
