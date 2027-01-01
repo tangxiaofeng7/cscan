@@ -5,6 +5,35 @@ import (
 	"testing"
 )
 
+func TestLegacyNotificationTemplate(t *testing.T) {
+	const prefix = "custom {{taskName}}"
+	for _, template := range []string{prefix, prefix + "{{highRiskDetails}}", ""} {
+		manager := NewNotifyManager()
+		err := manager.LoadConfigs([]ConfigItem{{
+			Provider: "smtp", Config: "{}", Status: "enable", MessageTemplate: template,
+		}})
+		if err != nil || manager.notifier.ProviderCount() != 1 {
+			t.Fatalf("loading stored notification template: %v", err)
+		}
+		// Render through the loaded configuration, without delivering mail.
+		channel := manager.notifier.providers[0].(channelProvider)
+		loaded := channel.Provider.(*SMTPProvider).config.MessageTemplate
+		result := &NotifyResult{TaskName: "sample", Status: "SUCCESS", HighRiskInfo: &HighRiskInfo{
+			NewAssetList: []AssetSummary{{Authority: "sample.invalid"}},
+		}}
+		body := FormatMessage(result, loaded)
+		if strings.Count(body, "sample.invalid") != 1 || strings.Contains(body, "{{highRiskDetails}}") {
+			t.Fatal("notification details must appear exactly once")
+		}
+		if template != "" && !strings.HasPrefix(body, "custom sample") {
+			t.Fatal("loading a legacy template must preserve its custom heading")
+		}
+		if template == "" && body != FormatMessage(result, DefaultTemplate) {
+			t.Fatal("an empty stored template must retain the default message")
+		}
+	}
+}
+
 func TestBuildHighRiskDetails_Empty(t *testing.T) {
 	if got := buildHighRiskDetails(nil); got != "" {
 		t.Fatalf("nil info expected empty, got %q", got)

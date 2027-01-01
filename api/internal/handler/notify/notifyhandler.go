@@ -4,12 +4,10 @@ import (
 	"net/http"
 
 	"cscan/api/internal/logic"
+	"cscan/api/internal/middleware"
 	"cscan/api/internal/svc"
 	"cscan/api/internal/types"
-
 	"cscan/pkg/response"
-
-	"github.com/zeromicro/go-zero/rest/httpx"
 )
 
 // NotifyConfigListHandler 通知配置列表
@@ -29,8 +27,8 @@ func NotifyConfigListHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 func NotifyConfigSaveHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.NotifyConfigSaveReq
-		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+		if !middleware.ReadNotificationWrite(w, r, &req) {
+			response.ParamError(w, "通知配置参数格式错误")
 			return
 		}
 
@@ -48,8 +46,8 @@ func NotifyConfigSaveHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 func NotifyConfigDeleteHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.NotifyConfigDeleteReq
-		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+		if !middleware.ReadNotificationWrite(w, r, &req) {
+			response.ParamError(w, "通知配置参数格式错误")
 			return
 		}
 
@@ -67,8 +65,8 @@ func NotifyConfigDeleteHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 func NotifyConfigTestHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.NotifyConfigTestReq
-		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+		if !middleware.ReadNotificationWrite(w, r, &req) {
+			response.ParamError(w, "通知配置参数格式错误")
 			return
 		}
 
@@ -112,8 +110,8 @@ func HighRiskFilterConfigGetHandler(svcCtx *svc.ServiceContext) http.HandlerFunc
 func HighRiskFilterConfigSaveHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.HighRiskFilterConfigSaveReq
-		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+		if !middleware.ReadNotificationWrite(w, r, &req) {
+			response.ParamError(w, "通知过滤配置参数格式错误")
 			return
 		}
 

@@ -8,19 +8,22 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/zeromicro/go-zero/core/logx"
 )
 
 // NotifyResult 通知结果
 type NotifyResult struct {
-	TaskId      string    `json:"taskId"`
-	TaskName    string    `json:"taskName"`
-	Status      string    `json:"status"` // SUCCESS, FAILURE
-	AssetCount  int       `json:"assetCount"`
-	VulCount    int       `json:"vulCount"`
-	Duration    string    `json:"duration"`
-	StartTime   time.Time `json:"startTime"`
-	EndTime     time.Time `json:"endTime"`
-	ReportURL   string    `json:"reportUrl"` // 报告URL地址
+	TaskId       string    `json:"taskId"`
+	TaskName     string    `json:"taskName"`
+	Status       string    `json:"status"` // SUCCESS, PARTIAL, FAILURE
+	WarningCodes []string  `json:"-"`      // 原始诊断不进入外部载荷
+	AssetCount   int       `json:"assetCount"`
+	VulCount     int       `json:"vulCount"`
+	Duration     string    `json:"duration"`
+	StartTime    time.Time `json:"startTime"`
+	EndTime      time.Time `json:"endTime"`
+	ReportURL    string    `json:"reportUrl"` // 报告URL地址
 	// 高危检测结果
 	HighRiskInfo *HighRiskInfo `json:"highRiskInfo,omitempty"`
 }
@@ -41,9 +44,9 @@ type HighRiskInfo struct {
 
 // AssetSummary 新增资产摘要（T1.4）
 type AssetSummary struct {
-	Authority     string `json:"authority"`              // 资产 authority（域名或 IP）
-	Category      string `json:"category,omitempty"`     // subdomain / ip / port / site ...
-	Source        string `json:"source,omitempty"`       // 发现来源
+	Authority     string `json:"authority"`               // 资产 authority（域名或 IP）
+	Category      string `json:"category,omitempty"`      // subdomain / ip / port / site ...
+	Source        string `json:"source,omitempty"`        // 发现来源
 	FirstSeenTime string `json:"firstSeenTime,omitempty"` // 首次发现时间（已格式化）
 }
 
@@ -110,10 +113,10 @@ func (n *Notifier) Send(ctx context.Context, result *NotifyResult) error {
 	}
 
 	var (
-		wg      sync.WaitGroup
-		mu      sync.Mutex
-		errs    []string
-		failed  int
+		wg     sync.WaitGroup
+		mu     sync.Mutex
+		errs   []string
+		failed int
 	)
 
 	for _, p := range providers {
@@ -125,7 +128,7 @@ func (n *Notifier) Send(ctx context.Context, result *NotifyResult) error {
 			defer cancel()
 			if err := provider.Send(pctx, result); err != nil {
 				mu.Lock()
-				errs = append(errs, fmt.Sprintf("%s: %v", provider.Name(), err))
+				errs = append(errs, providerLabel(provider.Name())+": "+diagnostic(err))
 				failed++
 				mu.Unlock()
 			}
@@ -134,11 +137,68 @@ func (n *Notifier) Send(ctx context.Context, result *NotifyResult) error {
 
 	wg.Wait()
 
-	// 全部失败才返回 error，部分失败只记日志（通过 errs 体现）
+	// Preserve partial success for callers but record the failing providers.
 	if failed == len(providers) {
-		return fmt.Errorf("notify errors: %s", strings.Join(errs, "; "))
+		return notifyError("notify errors: " + strings.Join(errs, "; "))
+	}
+	if failed > 0 {
+		logx.Errorf("Notification partially delivered: %s", strings.Join(errs, "; "))
 	}
 	return nil
+}
+
+func (result *NotifyResult) heading() (icon, title string) {
+	switch result.Status {
+	case "SUCCESS":
+		return "✅", "扫描任务完成"
+	case "PARTIAL":
+		return "⚠️", "扫描任务部分完成"
+	case "FAILURE":
+		return "❌", "扫描任务失败"
+	default:
+		return "⚠️", "扫描任务状态未确认"
+	}
+}
+
+// 只显示已知原因。未知诊断可能包含第三方响应、地址或凭据。
+func (result *NotifyResult) reason() string {
+	if result.Status == "SUCCESS" {
+		return ""
+	}
+	var reasons []string
+	for _, code := range result.WarningCodes {
+		if label := notificationReasons[code]; label != "" {
+			reasons = append(reasons, label)
+		}
+	}
+	if len(reasons) != 0 {
+		return "（" + strings.Join(reasons, "、") + "）"
+	}
+	if result.Status == "PARTIAL" {
+		return "（检查范围不完整）"
+	}
+	return "（请核对任务详情）"
+}
+
+var notificationReasons = map[string]string{
+	"timeout": "超时", "parse_error": "结果解析失败", "execution_error": "执行失败",
+	"canceled": "执行已取消", "tool_unavailable": "工具不可用", "template_unavailable": "模板不可用",
+	"provider_error": "第三方服务报错", "exclusions_unavailable": "无法确认排除配置",
+	"egress_unavailable":          "扫描出口不可用",
+	"phase_lease_conflict":        "阶段回执租约冲突，已保留原有记录",
+	"result_persistence_degraded": "未能确认全部结果已保存", "unconfirmed": "结果未确认",
+	"finding_count_mismatch": "风险数量不一致", "coverage_incomplete": "检查范围不完整",
+	"summary_missing": "缺少阶段回执",
+}
+
+var notificationZone = time.FixedZone("Asia/Shanghai", 8*60*60)
+
+// FormatTime 与管理台和报告统一使用北京时间，缺失的时间不显示为公元元年。
+func FormatTime(value time.Time) string {
+	if value.IsZero() {
+		return ""
+	}
+	return value.In(notificationZone).Format(time.DateTime)
 }
 
 // FormatMessage 格式化通知消息
@@ -146,30 +206,39 @@ func FormatMessage(result *NotifyResult, template string) string {
 	if template == "" {
 		template = DefaultTemplate
 	}
-
-	statusEmoji := "✅"
-	if result.Status == "FAILURE" {
-		statusEmoji = "❌"
+	// 兼容旧配置页生成的固定标题，不改写用户自定义正文。
+	const oldHeading = "{{statusEmoji}} 扫描任务完成"
+	if template == oldHeading || strings.HasPrefix(template, oldHeading+"\n") || strings.HasPrefix(template, oldHeading+"\r\n") {
+		template = "{{statusEmoji}} {{statusTitle}}" + template[len(oldHeading):]
 	}
 
-	// 构建高危详情字符串
-	highRiskDetails := buildHighRiskDetails(result.HighRiskInfo)
+	return strings.NewReplacer(messageFields(result)...).Replace(template)
+}
 
-	replacer := strings.NewReplacer(
+func messageFields(result *NotifyResult) []string {
+	statusEmoji, title := result.heading()
+	info := result.HighRiskInfo
+	if info != nil && result.Status != "SUCCESS" {
+		local := *info
+		local.FixedVulCount = 0
+		info = &local
+	}
+	highRiskDetails := buildHighRiskDetails(info)
+
+	return []string{
 		"{{taskName}}", result.TaskName,
 		"{{taskId}}", result.TaskId,
 		"{{status}}", result.Status,
 		"{{statusEmoji}}", statusEmoji,
+		"{{statusTitle}}", title + result.reason(),
 		"{{assetCount}}", fmt.Sprintf("%d", result.AssetCount),
 		"{{vulCount}}", fmt.Sprintf("%d", result.VulCount),
 		"{{duration}}", result.Duration,
-		"{{startTime}}", result.StartTime.Format("2006-01-02 15:04:05"),
-		"{{endTime}}", result.EndTime.Format("2006-01-02 15:04:05"),
+		"{{startTime}}", FormatTime(result.StartTime),
+		"{{endTime}}", FormatTime(result.EndTime),
 		"{{reportUrl}}", result.ReportURL,
 		"{{highRiskDetails}}", highRiskDetails,
-	)
-
-	return replacer.Replace(template)
+	}
 }
 
 // MaxDetailItems 明细列表单条通知展示上限（超过则截断并显式标注，禁止静默丢弃）
@@ -312,7 +381,7 @@ func buildHighRiskDetails(info *HighRiskInfo) string {
 }
 
 // DefaultTemplate 默认消息模板
-const DefaultTemplate = `{{statusEmoji}} 扫描任务完成
+const DefaultTemplate = `{{statusEmoji}} {{statusTitle}}
 
 任务名称: {{taskName}}
 任务状态: {{status}}
@@ -324,7 +393,7 @@ const DefaultTemplate = `{{statusEmoji}} 扫描任务完成
 报告地址: {{reportUrl}}{{highRiskDetails}}`
 
 // MarkdownTemplate Markdown格式模板
-const MarkdownTemplate = `## {{statusEmoji}} 扫描任务完成
+const MarkdownTemplate = `## {{statusEmoji}} {{statusTitle}}
 
 | 项目 | 内容 |
 |------|------|

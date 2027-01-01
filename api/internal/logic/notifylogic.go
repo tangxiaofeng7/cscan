@@ -2,17 +2,20 @@ package logic
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
+	"net/http"
 	"strconv"
-	"strings"
 
 	"cscan/api/internal/svc"
 	"cscan/api/internal/types"
 	"cscan/internal/model"
 	"cscan/pkg/notify"
+	"cscan/pkg/xerr"
 
 	"github.com/zeromicro/go-zero/core/logx"
 	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/bson/primitive"
+	"go.mongodb.org/mongo-driver/mongo"
 )
 
 // NotifyConfigListLogic 通知配置列表
@@ -38,24 +41,29 @@ func (l *NotifyConfigListLogic) NotifyConfigList() (resp *types.NotifyConfigList
 
 	list := make([]types.NotifyConfig, 0, len(configs))
 	for _, c := range configs {
+		public, configured := notifyConfigView(c.Config)
 		item := types.NotifyConfig{
-			Id:              c.Id.Hex(),
-			Name:            c.Name,
-			Provider:        c.Provider,
-			Config:          maskNotifyConfigSensitive(c.Config),
-			Status:          c.Status,
-			MessageTemplate: ensureHighRiskDetailsPlaceholder(c.MessageTemplate),
-			WebURL:          c.WebURL,
-			CreateTime:      c.CreateTime.Local().Format("2006-01-02 15:04:05"),
-			UpdateTime:      c.UpdateTime.Local().Format("2006-01-02 15:04:05"),
+			Id:                c.Id.Hex(),
+			Revision:          c.EditRevision(),
+			Name:              visibleNotifyText(c.Name, publicNotifyText(c.Name)),
+			Provider:          visibleNotifyText(c.Provider, publicNotifyText(c.Provider)),
+			Config:            public,
+			ConfiguredSecrets: configured,
+			Status:            visibleNotifyText(c.Status, publicNotifyText(c.Status)),
+			MessageTemplate:   visibleNotifyText(c.MessageTemplate, publicNotifyTemplate(c.MessageTemplate)),
+			WebURL:            visibleNotifyText(c.WebURL, publicNotifyURL(c.WebURL)),
+			CreateTime:        c.CreateTime.Local().Format("2006-01-02 15:04:05"),
+			UpdateTime:        c.UpdateTime.Local().Format("2006-01-02 15:04:05"),
+
+			CredentialsUnavailable: c.CredentialsUnavailable,
 		}
 		// 转换高危过滤配置
 		if c.HighRiskFilter != nil {
 			item.HighRiskFilter = &types.HighRiskFilter{
 				Enabled:               c.HighRiskFilter.Enabled,
-				HighRiskFingerprints:  c.HighRiskFilter.HighRiskFingerprints,
+				HighRiskFingerprints:  visibleNotifyLabels(c.HighRiskFilter.HighRiskFingerprints),
 				HighRiskPorts:         c.HighRiskFilter.HighRiskPorts,
-				HighRiskPocSeverities: c.HighRiskFilter.HighRiskPocSeverities,
+				HighRiskPocSeverities: visibleNotifyLabels(c.HighRiskFilter.HighRiskPocSeverities),
 				NewAssetNotify:        c.HighRiskFilter.NewAssetNotify,
 				NewRiskNotify:         c.HighRiskFilter.NewRiskNotify,
 				FixedNotify:           c.HighRiskFilter.FixedNotify,
@@ -69,45 +77,6 @@ func (l *NotifyConfigListLogic) NotifyConfigList() (resp *types.NotifyConfigList
 		Msg:  "success",
 		List: list,
 	}, nil
-}
-
-// maskNotifyConfigSensitive 对通知配置 JSON 字符串中的敏感字段做脱敏处理
-// 敏感字段名(不区分大小写)包含: password, secret, token, apikey, api_key
-// 非敏感字段(如 server、port、username)保留原值,便于前端展示配置概况
-func maskNotifyConfigSensitive(configJSON string) string {
-	if configJSON == "" {
-		return ""
-	}
-	var cfg map[string]interface{}
-	if err := json.Unmarshal([]byte(configJSON), &cfg); err != nil {
-		// 解析失败,返回原值(可能是非 JSON 格式)
-		return configJSON
-	}
-	sensitiveKeys := []string{"password", "secret", "token", "apikey", "api_key", "key"}
-	for k, v := range cfg {
-		lowerKey := strings.ToLower(k)
-		for _, sk := range sensitiveKeys {
-			if strings.Contains(lowerKey, sk) {
-				if s, ok := v.(string); ok && s != "" {
-					cfg[k] = maskString(s)
-				}
-				break
-			}
-		}
-	}
-	masked, err := json.Marshal(cfg)
-	if err != nil {
-		return configJSON
-	}
-	return string(masked)
-}
-
-// maskString 对字符串做脱敏处理,保留前2后2,中间用 **** 替换
-func maskString(s string) string {
-	if len(s) <= 4 {
-		return "****"
-	}
-	return s[:2] + "****" + s[len(s)-2:]
 }
 
 // NotifyConfigSaveLogic 保存通知配置
@@ -195,13 +164,97 @@ func convertSeveritiesToEnglish(severities []string) []string {
 	return result
 }
 
-func (l *NotifyConfigSaveLogic) NotifyConfigSave(req *types.NotifyConfigSaveReq) (resp *types.BaseResp, err error) {
+func notifyStorageRefusal(message string) *types.NotifyActionResp {
+	return &types.NotifyActionResp{
+		Code: http.StatusServiceUnavailable, Msg: message, Reason: "CREDENTIAL_STORAGE_UNAVAILABLE",
+	}
+}
+
+// Even without a decryption key an operator can turn off a channel. This
+// action must not also replace its credentials, template or destination.
+func onlyDisablingChannel(req *types.NotifyConfigSaveReq, existing *model.NotifyConfig) bool {
+	return existing.Status == model.StatusEnable && req.Status == model.StatusDisable &&
+		req.KeepConfig && req.Config == "{}" && len(req.ClearSecrets) == 0 &&
+		req.Provider == visibleNotifyText(existing.Provider, publicNotifyText(existing.Provider)) &&
+		req.Name == visibleNotifyText(existing.Name, publicNotifyText(existing.Name)) &&
+		req.MessageTemplate == visibleNotifyText(existing.MessageTemplate, publicNotifyTemplate(existing.MessageTemplate)) &&
+		req.WebURL == visibleNotifyText(existing.WebURL, publicNotifyURL(existing.WebURL)) && req.HighRiskFilter == nil
+}
+
+func (l *NotifyConfigSaveLogic) NotifyConfigSave(req *types.NotifyConfigSaveReq) (resp *types.NotifyActionResp, err error) {
 	if req.Provider == "" {
-		return &types.BaseResp{Code: 400, Msg: "提供者类型不能为空"}, nil
+		return &types.NotifyActionResp{Code: xerr.ParamError, Msg: "提供者类型不能为空"}, nil
 	}
 
-	// 确保消息模板包含高危详情占位符
-	messageTemplate := ensureHighRiskDetailsPlaceholder(req.MessageTemplate)
+	var existing *model.NotifyConfig
+	if req.Id != "" {
+		if _, err := primitive.ObjectIDFromHex(req.Id); err != nil {
+			return &types.NotifyActionResp{Code: xerr.ParamError, Msg: "通知渠道编号无效"}, nil
+		}
+		existing, err = l.svcCtx.NotifyConfigModel.FindById(l.ctx, req.Id)
+		if err != nil {
+			return &types.NotifyActionResp{Code: xerr.ServerError, Msg: "配置读取失败"}, nil
+		}
+		if existing == nil || req.Revision != existing.EditRevision() {
+			return &types.NotifyActionResp{Code: http.StatusConflict, Msg: "通知渠道已变更，请重新打开"}, nil
+		}
+		if onlyDisablingChannel(req, existing) {
+			err = l.svcCtx.NotifyConfigModel.UpdateChannel(l.ctx, existing, bson.M{"status": model.StatusDisable})
+			return notifySaveResult(err), nil
+		}
+		if existing.Provider != req.Provider {
+			return &types.NotifyActionResp{Code: http.StatusConflict, Msg: "通知渠道已变更，请重新打开"}, nil
+		}
+		if existing.CredentialsUnavailable {
+			return notifySaveResult(model.ErrNotifyCredentialsUnavailable), nil
+		}
+	} else if req.Revision != "" {
+		return &types.NotifyActionResp{Code: xerr.ParamError, Msg: "新建渠道不能引用已有版本"}, nil
+	}
+	if !publicNotifyText(req.Provider) || !publicNotifyText(req.Name) || !publicNotifyTemplate(req.MessageTemplate) ||
+		!publicNotifyURL(req.WebURL) {
+		return &types.NotifyActionResp{Code: xerr.ParamError, Msg: "请检查渠道公开信息，网址不能带凭据、查询参数或片段"}, nil
+	}
+	// A status toggle omits the filter. Validate the retained values too,
+	// unless this is the exact emergency disable handled above.
+	var fingerprints, severities []string
+	if f := req.HighRiskFilter; f != nil {
+		fingerprints, severities = f.HighRiskFingerprints, f.HighRiskPocSeverities
+	} else if existing != nil && existing.HighRiskFilter != nil {
+		fingerprints, severities = existing.HighRiskFilter.HighRiskFingerprints, existing.HighRiskFilter.HighRiskPocSeverities
+	}
+	if !publicNotifyLabels(fingerprints, severities) {
+		return &types.NotifyActionResp{Code: xerr.ParamError, Msg: "请检查渠道过滤条件，不能包含凭据或脱敏占位符"}, nil
+	}
+	if req.KeepConfig && (existing == nil || len(req.ClearSecrets) > 0) {
+		return &types.NotifyActionResp{Code: xerr.ParamError, Msg: "保留配置与清除操作冲突"}, nil
+	}
+	var config string
+	if existing != nil {
+		config = existing.Config
+	}
+	if !req.KeepConfig {
+		config, err = mergeNotifyConfig(config, req.Config, req.ClearSecrets)
+		if err != nil {
+			return &types.NotifyActionResp{Code: xerr.ParamError, Msg: err.Error()}, nil
+		}
+	}
+	status := req.Status
+	if status == "" {
+		status = model.StatusEnable
+		if existing != nil {
+			status = existing.Status
+		}
+	}
+	if status != model.StatusEnable && status != model.StatusDisable {
+		return &types.NotifyActionResp{Code: xerr.ParamError, Msg: "请选择通知渠道状态"}, nil
+	}
+	status, err = notifyChannelStatus(req.Provider, config, status, req.ClearSecrets)
+	if err != nil {
+		return &types.NotifyActionResp{Code: xerr.ParamError, Msg: err.Error()}, nil
+	}
+	// 原文用于编辑和回读。运行时与测试通知由 notify.fixMessageTemplate 统一补充高危详情。
+	messageTemplate := req.MessageTemplate
 
 	// 转换高危过滤配置
 	var highRiskFilter *model.HighRiskFilter
@@ -220,8 +273,8 @@ func (l *NotifyConfigSaveLogic) NotifyConfigSave(req *types.NotifyConfigSaveReq)
 	doc := &model.NotifyConfig{
 		Name:            req.Name,
 		Provider:        req.Provider,
-		Config:          req.Config,
-		Status:          req.Status,
+		Config:          config,
+		Status:          status,
 		MessageTemplate: messageTemplate,
 		WebURL:          req.WebURL,
 		HighRiskFilter:  highRiskFilter,
@@ -231,40 +284,38 @@ func (l *NotifyConfigSaveLogic) NotifyConfigSave(req *types.NotifyConfigSaveReq)
 		// 更新
 		update := bson.M{
 			"name":             req.Name,
-			"config":           req.Config,
-			"status":           req.Status,
+			"status":           status,
 			"message_template": messageTemplate,
 			"web_url":          req.WebURL,
+		}
+		// 仅改名称、模板或状态时不把列表返回的脱敏值写回数据库。
+		if !req.KeepConfig {
+			update["config"] = config
 		}
 		if highRiskFilter != nil {
 			update["high_risk_filter"] = highRiskFilter
 		}
-		err = l.svcCtx.NotifyConfigModel.Update(l.ctx, req.Id, update)
-		if err != nil {
-			return &types.BaseResp{Code: 500, Msg: "更新失败: " + err.Error()}, nil
-		}
+		err = l.svcCtx.NotifyConfigModel.UpdateChannel(l.ctx, existing, update)
 	} else {
-		// 新增（使用Upsert，同一provider只保留一个配置）
-		err = l.svcCtx.NotifyConfigModel.Upsert(l.ctx, doc)
-		if err != nil {
-			return &types.BaseResp{Code: 500, Msg: "保存失败: " + err.Error()}, nil
+		err = l.svcCtx.NotifyConfigModel.CreateChannel(l.ctx, doc)
+		if err == nil {
+			return &types.NotifyActionResp{Code: xerr.OK, Msg: "保存成功", Id: doc.Id.Hex(), Revision: doc.EditRevision()}, nil
 		}
 	}
-
-	return &types.BaseResp{Code: 0, Msg: "保存成功"}, nil
+	return notifySaveResult(err), nil
 }
 
-// ensureHighRiskDetailsPlaceholder 确保消息模板包含高危详情占位符
-// 如果模板为空或不含 {{highRiskDetails}}，自动追加
-func ensureHighRiskDetailsPlaceholder(template string) string {
-	if template == "" {
-		return "" // 空模板使用默认模板
+func notifySaveResult(err error) *types.NotifyActionResp {
+	if errors.Is(err, model.ErrNotifyCredentialsUnavailable) {
+		return notifyStorageRefusal("通知凭据存储不可用，未保存")
 	}
-	if !strings.Contains(template, "{{highRiskDetails}}") {
-		// 自动追加高危详情
-		return template + "{{highRiskDetails}}"
+	if errors.Is(err, mongo.ErrNoDocuments) || mongo.IsDuplicateKeyError(err) {
+		return &types.NotifyActionResp{Code: http.StatusConflict, Msg: "通知渠道已存在或已更新，请重新读取后编辑"}
 	}
-	return template
+	if err != nil {
+		return &types.NotifyActionResp{Code: xerr.ServerError, Msg: "配置保存失败"}
+	}
+	return &types.NotifyActionResp{Code: xerr.OK, Msg: "保存成功"}
 }
 
 // NotifyConfigDeleteLogic 删除通知配置
@@ -283,11 +334,20 @@ func NewNotifyConfigDeleteLogic(ctx context.Context, svcCtx *svc.ServiceContext)
 }
 
 func (l *NotifyConfigDeleteLogic) NotifyConfigDelete(req *types.NotifyConfigDeleteReq) (resp *types.BaseResp, err error) {
-	if req.Id == "" {
-		return &types.BaseResp{Code: 400, Msg: "ID不能为空"}, nil
+	if _, err := primitive.ObjectIDFromHex(req.Id); err != nil {
+		return &types.BaseResp{Code: 400, Msg: "通知渠道编号无效"}, nil
 	}
-
-	err = l.svcCtx.NotifyConfigModel.Delete(l.ctx, req.Id)
+	current, err := l.svcCtx.NotifyConfigModel.FindById(l.ctx, req.Id)
+	if err != nil {
+		return &types.BaseResp{Code: 500, Msg: "配置读取失败"}, nil
+	}
+	if current == nil || req.Revision != current.EditRevision() {
+		return &types.BaseResp{Code: 409, Msg: "通知渠道已变更，请重新读取"}, nil
+	}
+	err = l.svcCtx.NotifyConfigModel.Delete(l.ctx, current)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return &types.BaseResp{Code: 409, Msg: "通知渠道已变更，请重新读取"}, nil
+	}
 	if err != nil {
 		return &types.BaseResp{Code: 500, Msg: "删除失败"}, nil
 	}
@@ -310,18 +370,43 @@ func NewNotifyConfigTestLogic(ctx context.Context, svcCtx *svc.ServiceContext) *
 	}
 }
 
-func (l *NotifyConfigTestLogic) NotifyConfigTest(req *types.NotifyConfigTestReq) (resp *types.BaseResp, err error) {
+func (l *NotifyConfigTestLogic) NotifyConfigTest(req *types.NotifyConfigTestReq) (resp *types.NotifyActionResp, err error) {
 	if req.Provider == "" || req.Config == "" {
-		return &types.BaseResp{Code: 400, Msg: "参数不完整"}, nil
+		return &types.NotifyActionResp{Code: xerr.ParamError, Msg: "参数不完整"}, nil
+	}
+	if !publicNotifyText(req.Provider) || !publicNotifyTemplate(req.MessageTemplate) {
+		return &types.NotifyActionResp{Code: xerr.ParamError, Msg: "请检查通知渠道和模板，不能包含凭据或脱敏占位符"}, nil
 	}
 
-	err = notify.TestProvider(req.Provider, req.Config, req.MessageTemplate)
+	previous := ""
+	if req.Id != "" {
+		if _, err := primitive.ObjectIDFromHex(req.Id); err != nil {
+			return &types.NotifyActionResp{Code: xerr.ParamError, Msg: "通知渠道编号无效"}, nil
+		}
+		existing, readErr := l.svcCtx.NotifyConfigModel.FindById(l.ctx, req.Id)
+		if readErr != nil {
+			return &types.NotifyActionResp{Code: xerr.ServerError, Msg: "配置读取失败"}, nil
+		}
+		if existing == nil || existing.Provider != req.Provider || req.Revision != existing.EditRevision() {
+			return &types.NotifyActionResp{Code: http.StatusConflict, Msg: "无法核对通知渠道，请重新读取"}, nil
+		}
+		if existing.CredentialsUnavailable {
+			return notifyStorageRefusal("通知凭据存储不可用，未发送测试通知"), nil
+		}
+		previous = existing.Config
+	} else if req.Revision != "" {
+		return &types.NotifyActionResp{Code: xerr.ParamError, Msg: "通知渠道编号缺失"}, nil
+	}
+	config, err := mergeNotifyConfig(previous, req.Config, req.ClearSecrets)
 	if err != nil {
-		l.Logger.Errorf("Test notify provider %s failed: %v", req.Provider, err)
-		return &types.BaseResp{Code: 500, Msg: "测试失败: " + err.Error()}, nil
+		return &types.NotifyActionResp{Code: xerr.ParamError, Msg: err.Error()}, nil
 	}
-
-	return &types.BaseResp{Code: 0, Msg: "测试成功，请检查是否收到通知"}, nil
+	err = notify.TestProviderContext(l.ctx, req.Provider, config, req.MessageTemplate)
+	if err != nil {
+		l.Error("Notification test failed")
+		return &types.NotifyActionResp{Code: xerr.ServerError, Msg: notify.TestFailureMessage(err)}, nil
+	}
+	return &types.NotifyActionResp{Code: xerr.OK, Msg: "测试成功，请检查是否收到通知"}, nil
 }
 
 // GetNotifyProviders 获取支持的通知提供者列表
@@ -340,7 +425,19 @@ func NewNotifyProviderListLogic(ctx context.Context, svcCtx *svc.ServiceContext)
 }
 
 func (l *NotifyProviderListLogic) NotifyProviderList() (resp *types.NotifyProviderListResp, err error) {
-	providers := []types.NotifyProvider{
+	return &types.NotifyProviderListResp{
+		Code: 0,
+		Msg:  "success",
+		List: notifyProviders(),
+	}, nil
+}
+
+// NotifyProviderCount exposes the size of the same built-in catalog as the
+// console without loading any account configuration.
+func NotifyProviderCount() int { return len(notifyProviders()) }
+
+func notifyProviders() []types.NotifyProvider {
+	return []types.NotifyProvider{
 		{
 			Id:          "smtp",
 			Name:        "邮件 (SMTP)",
@@ -442,10 +539,4 @@ func (l *NotifyProviderListLogic) NotifyProviderList() (resp *types.NotifyProvid
 			},
 		},
 	}
-
-	return &types.NotifyProviderListResp{
-		Code: 0,
-		Msg:  "success",
-		List: providers,
-	}, nil
 }

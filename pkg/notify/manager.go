@@ -3,7 +3,7 @@ package notify
 import (
 	"context"
 	"encoding/json"
-	"fmt"
+	"net/url"
 	"strings"
 
 	"github.com/zeromicro/go-zero/core/logx"
@@ -75,20 +75,42 @@ func (m *NotifyManager) LoadConfigs(configs []ConfigItem) error {
 
 		provider, err := CreateProvider(cfg.Provider, cfg.Config, messageTemplate)
 		if err != nil {
-			logx.Errorf("Failed to create notify provider %s: %v", cfg.Provider, err)
-			errs = append(errs, fmt.Sprintf("%s: %v", cfg.Provider, err))
+			reason := diagnostic(err)
+			logx.Errorf("Failed to create notify provider: %s", reason)
+			errs = append(errs, reason)
 			continue
 		}
 
+		provider = channelProvider{Provider: provider, filter: cfg.HighRiskFilter, webURL: cfg.WebURL}
 		m.notifier.AddProvider(provider)
-		logx.Infof("Loaded notify provider: %s", cfg.Provider)
+		logx.Infof("Loaded notify provider: %s", providerLabel(cfg.Provider))
 	}
 
 	if len(errs) > 0 && m.notifier.ProviderCount() == 0 {
-		return fmt.Errorf("all providers failed to load: %s", strings.Join(errs, "; "))
+		return notifyError("all providers failed to load: " + strings.Join(errs, "; "))
 	}
 
 	return nil
+}
+
+// 各渠道并发投递，不能改写共享结果，也不能把其他渠道筛选的标签发给本渠道。
+type channelProvider struct {
+	Provider
+	filter *HighRiskFilter
+	webURL string
+}
+
+func (p channelProvider) Send(ctx context.Context, result *NotifyResult) error {
+	local := *result
+	if base := strings.TrimRight(strings.TrimSpace(p.webURL), "/"); base != "" {
+		local.ReportURL = base + "/report?taskId=" + url.QueryEscape(result.TaskId)
+	}
+	if p.filter != nil && p.filter.Enabled && result.HighRiskInfo != nil {
+		info := *result.HighRiskInfo
+		info.HighRiskFingerprints = p.filter.matchedLabels(&info)
+		local.HighRiskInfo = &info
+	}
+	return p.Provider.Send(ctx, &local)
 }
 
 // fixMessageTemplate 确保消息模板包含高危详情占位符
@@ -114,7 +136,7 @@ func (m *NotifyManager) ChannelNames() []string {
 	defer m.notifier.mu.RUnlock()
 	names := make([]string, 0, len(m.notifier.providers))
 	for _, p := range m.notifier.providers {
-		names = append(names, p.Name())
+		names = append(names, providerLabel(p.Name()))
 	}
 	return names
 }
@@ -126,7 +148,7 @@ type providerFactory func(configJSON, messageTemplate string) (Provider, error)
 func CreateProvider(providerType, configJSON, messageTemplate string) (Provider, error) {
 	factory, ok := providerFactories[providerType]
 	if !ok {
-		return nil, fmt.Errorf("unknown provider type: %s", providerType)
+		return nil, notifyError("unknown provider type")
 	}
 	return factory(configJSON, messageTemplate)
 }
@@ -148,8 +170,8 @@ var providerFactories = map[string]providerFactory{
 // createSMTPProvider 创建SMTP提供者
 func createSMTPProvider(configJSON, messageTemplate string) (Provider, error) {
 	var cfg SMTPConfig
-	if err := json.Unmarshal([]byte(configJSON), &cfg); err != nil {
-		return nil, fmt.Errorf("parse smtp config: %w", err)
+	if err := decodeChannelConfig(configJSON, &cfg); err != nil {
+		return nil, notifyError("invalid smtp config")
 	}
 	if messageTemplate != "" {
 		cfg.MessageTemplate = messageTemplate
@@ -161,7 +183,7 @@ func createSMTPProvider(configJSON, messageTemplate string) (Provider, error) {
 func createFeishuProvider(configJSON, messageTemplate string) (Provider, error) {
 	var cfg FeishuConfig
 	if err := json.Unmarshal([]byte(configJSON), &cfg); err != nil {
-		return nil, fmt.Errorf("parse feishu config: %w", err)
+		return nil, notifyError("invalid feishu config")
 	}
 	if messageTemplate != "" {
 		cfg.MessageTemplate = messageTemplate
@@ -173,7 +195,7 @@ func createFeishuProvider(configJSON, messageTemplate string) (Provider, error) 
 func createDingTalkProvider(configJSON, messageTemplate string) (Provider, error) {
 	var cfg DingTalkConfig
 	if err := json.Unmarshal([]byte(configJSON), &cfg); err != nil {
-		return nil, fmt.Errorf("parse dingtalk config: %w", err)
+		return nil, notifyError("invalid dingtalk config")
 	}
 	if messageTemplate != "" {
 		cfg.MessageTemplate = messageTemplate
@@ -185,7 +207,7 @@ func createDingTalkProvider(configJSON, messageTemplate string) (Provider, error
 func createWeComProvider(configJSON, messageTemplate string) (Provider, error) {
 	var cfg WeComConfig
 	if err := json.Unmarshal([]byte(configJSON), &cfg); err != nil {
-		return nil, fmt.Errorf("parse wecom config: %w", err)
+		return nil, notifyError("invalid wecom config")
 	}
 	// 优先级：ConfigItem.MessageTemplate > configJSON中的messageTemplate
 	if messageTemplate != "" {
@@ -198,7 +220,7 @@ func createWeComProvider(configJSON, messageTemplate string) (Provider, error) {
 func createSlackProvider(configJSON, messageTemplate string) (Provider, error) {
 	var cfg SlackConfig
 	if err := json.Unmarshal([]byte(configJSON), &cfg); err != nil {
-		return nil, fmt.Errorf("parse slack config: %w", err)
+		return nil, notifyError("invalid slack config")
 	}
 	if messageTemplate != "" {
 		cfg.MessageTemplate = messageTemplate
@@ -210,7 +232,7 @@ func createSlackProvider(configJSON, messageTemplate string) (Provider, error) {
 func createDiscordProvider(configJSON, messageTemplate string) (Provider, error) {
 	var cfg DiscordConfig
 	if err := json.Unmarshal([]byte(configJSON), &cfg); err != nil {
-		return nil, fmt.Errorf("parse discord config: %w", err)
+		return nil, notifyError("invalid discord config")
 	}
 	if messageTemplate != "" {
 		cfg.MessageTemplate = messageTemplate
@@ -222,7 +244,7 @@ func createDiscordProvider(configJSON, messageTemplate string) (Provider, error)
 func createTelegramProvider(configJSON, messageTemplate string) (Provider, error) {
 	var cfg TelegramConfig
 	if err := json.Unmarshal([]byte(configJSON), &cfg); err != nil {
-		return nil, fmt.Errorf("parse telegram config: %w", err)
+		return nil, notifyError("invalid telegram config")
 	}
 	if messageTemplate != "" {
 		cfg.MessageTemplate = messageTemplate
@@ -234,7 +256,7 @@ func createTelegramProvider(configJSON, messageTemplate string) (Provider, error
 func createTeamsProvider(configJSON, messageTemplate string) (Provider, error) {
 	var cfg TeamsConfig
 	if err := json.Unmarshal([]byte(configJSON), &cfg); err != nil {
-		return nil, fmt.Errorf("parse teams config: %w", err)
+		return nil, notifyError("invalid teams config")
 	}
 	if messageTemplate != "" {
 		cfg.MessageTemplate = messageTemplate
@@ -246,7 +268,7 @@ func createTeamsProvider(configJSON, messageTemplate string) (Provider, error) {
 func createGotifyProvider(configJSON, messageTemplate string) (Provider, error) {
 	var cfg GotifyConfig
 	if err := json.Unmarshal([]byte(configJSON), &cfg); err != nil {
-		return nil, fmt.Errorf("parse gotify config: %w", err)
+		return nil, notifyError("invalid gotify config")
 	}
 	if messageTemplate != "" {
 		cfg.MessageTemplate = messageTemplate
@@ -257,8 +279,8 @@ func createGotifyProvider(configJSON, messageTemplate string) (Provider, error) 
 // createWebhookProvider 创建Webhook提供者
 func createWebhookProvider(configJSON, messageTemplate string) (Provider, error) {
 	var cfg WebhookConfig
-	if err := json.Unmarshal([]byte(configJSON), &cfg); err != nil {
-		return nil, fmt.Errorf("parse webhook config: %w", err)
+	if err := decodeChannelConfig(configJSON, &cfg); err != nil {
+		return nil, notifyError("invalid webhook config")
 	}
 	if messageTemplate != "" {
 		cfg.MessageTemplate = messageTemplate
@@ -268,6 +290,10 @@ func createWebhookProvider(configJSON, messageTemplate string) (Provider, error)
 
 // TestProvider 测试通知提供者
 func TestProvider(providerType, configJSON, messageTemplate string) error {
+	return TestProviderContext(context.Background(), providerType, configJSON, messageTemplate)
+}
+
+func TestProviderContext(ctx context.Context, providerType, configJSON, messageTemplate string) error {
 	// 确保测试模板也包含高危详情占位符
 	messageTemplate = fixMessageTemplate(messageTemplate)
 
@@ -307,6 +333,5 @@ func TestProvider(providerType, configJSON, messageTemplate string) error {
 		},
 	}
 
-	ctx := context.Background()
 	return provider.Send(ctx, testResult)
 }

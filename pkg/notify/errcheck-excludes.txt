@@ -1,0 +1,4 @@
+(net.Conn).Close
+(*crypto/tls.Conn).Close
+(*net/smtp.Client).Close
+(io.Closer).Close

@@ -53,39 +53,20 @@ func collectHighRiskInfo(ctx context.Context, db *mongo.Database, mainTaskId str
 
 	assetModel := model.NewAssetModel(db)
 
-	// 高危指纹
-	if len(allFingerprints) > 0 {
+	// 当前标签和旧指纹来自同一批任务资产，按展示名匹配并去重。
+	if len(allFingerprints) > 0 || len(allPorts) > 0 {
 		assets, err := assetModel.FindByTaskId(ctx, mainTaskId)
 		if err == nil {
-			fpSet := make(map[string]bool, len(allFingerprints))
-			for _, fp := range allFingerprints {
-				fpSet[fp] = true
-			}
-			found := make(map[string]bool)
-			for _, a := range assets {
-				for _, fp := range a.Fingerprints {
-					if fpSet[fp] && !found[fp] {
-						info.HighRiskFingerprints = append(info.HighRiskFingerprints, fp)
-						found[fp] = true
-					}
-				}
-			}
-		}
-	}
-
-	// 高危端口
-	if len(allPorts) > 0 {
-		assets, err := assetModel.FindByTaskId(ctx, mainTaskId)
-		if err == nil {
+			labels := notify.NewLabelFilter(allFingerprints)
 			portSet := make(map[int]bool, len(allPorts))
 			for _, p := range allPorts {
 				portSet[p] = true
 			}
-			found := make(map[int]bool)
 			for _, a := range assets {
-				if portSet[a.Port] && !found[a.Port] {
+				info.HighRiskFingerprints = labels.AppendMatches(info.HighRiskFingerprints, a.App, a.Fingerprints)
+				if portSet[a.Port] {
 					info.HighRiskPorts = append(info.HighRiskPorts, a.Port)
-					found[a.Port] = true
+					delete(portSet, a.Port)
 				}
 			}
 		}
@@ -121,7 +102,7 @@ func collectHighRiskInfo(ctx context.Context, db *mongo.Database, mainTaskId str
 			for _, d := range docs {
 				list = append(list, notify.AssetSummary{
 					Authority:     d.TargetKey,
-					FirstSeenTime: d.CreateTime.Format("2006-01-02 15:04:05"),
+					FirstSeenTime: notify.FormatTime(d.CreateTime),
 				})
 			}
 			if total > int64(len(list)) || int64(len(list)) > notify.MaxDetailItems {
@@ -146,7 +127,7 @@ func collectHighRiskInfo(ctx context.Context, db *mongo.Database, mainTaskId str
 					Severity:      d.Severity,
 					Name:          d.Summary,
 					Target:        d.TargetKey,
-					FirstSeenTime: d.CreateTime.Format("2006-01-02 15:04:05"),
+					FirstSeenTime: notify.FormatTime(d.CreateTime),
 				})
 			}
 			info.NewRisks = list

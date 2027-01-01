@@ -15,9 +15,12 @@ import (
 	"net/smtp"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
+
+var deliveryClient = &http.Client{Timeout: 30 * time.Second}
 
 // ============== SMTP Email Provider ==============
 
@@ -49,12 +52,13 @@ func (p *SMTPProvider) Name() string { return "smtp" }
 
 func (p *SMTPProvider) Send(ctx context.Context, result *NotifyResult) error {
 	if p.config.Server == "" || len(p.config.ToAddresses) == 0 {
-		return fmt.Errorf("smtp config incomplete")
+		return notifyError("smtp config incomplete")
 	}
 
 	subject := p.config.Subject
 	if subject == "" {
-		subject = fmt.Sprintf("扫描任务完成: %s", result.TaskName)
+		_, title := result.heading()
+		subject = fmt.Sprintf("%s: %s", title, result.TaskName)
 	}
 
 	body := FormatMessage(result, p.config.MessageTemplate)
@@ -75,7 +79,7 @@ func (p *SMTPProvider) Send(ctx context.Context, result *NotifyResult) error {
 	// 现使用带 10s 超时的 net.DialTimeout 建立连接，并在连接上设置 I/O deadline，
 	// 彻底消除 goroutine 泄漏。
 	if p.config.UseTLS {
-		return p.sendWithTLS(addr, auth, msg)
+		return p.sendWithTLS(ctx, addr, auth, msg)
 	}
 	return p.sendPlain(addr, auth, msg)
 }
@@ -84,87 +88,93 @@ func (p *SMTPProvider) Send(ctx context.Context, result *NotifyResult) error {
 func (p *SMTPProvider) sendPlain(addr string, auth smtp.Auth, msg string) error {
 	conn, err := net.DialTimeout("tcp", addr, 10*time.Second)
 	if err != nil {
-		return fmt.Errorf("smtp dial timeout: %w", err)
+		return smtpFailure("smtp connection failed", err)
 	}
 	// 设置 I/O deadline，防止 SMTP 交互阶段挂起
-	conn.SetDeadline(time.Now().Add(15 * time.Second))
 	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(15 * time.Second)); err != nil {
+		return smtpFailure("smtp deadline failed", err)
+	}
 
 	client, err := smtp.NewClient(conn, p.config.Server)
 	if err != nil {
-		return err
+		return smtpFailure("smtp greeting failed", err)
 	}
 	defer client.Close()
 
 	if err = client.Auth(auth); err != nil {
-		return err
+		return smtpFailure("smtp authentication failed", err)
 	}
 	if err = client.Mail(p.config.FromAddress); err != nil {
-		return err
+		return smtpFailure("smtp sender rejected", err)
 	}
 	for _, to := range p.config.ToAddresses {
 		if err = client.Rcpt(to); err != nil {
-			return err
+			return smtpFailure("smtp recipient rejected", err)
 		}
 	}
 	w, err := client.Data()
 	if err != nil {
-		return err
+		return smtpFailure("smtp data rejected", err)
 	}
 	_, err = w.Write([]byte(msg))
 	if err != nil {
-		return err
+		return smtpFailure("smtp write failed", err)
 	}
-	return w.Close()
+	return smtpFailure("smtp delivery failed", w.Close())
 }
 
-func (p *SMTPProvider) sendWithTLS(addr string, auth smtp.Auth, msg string) error {
+func (p *SMTPProvider) sendWithTLS(ctx context.Context, addr string, auth smtp.Auth, msg string) error {
 	tlsConfig := &tls.Config{
 		InsecureSkipVerify: p.config.SkipVerify,
 		ServerName:         p.config.Server,
 	}
 
-	// 修复 C-34：使用 net.DialTimeout + tls.Client 替代 tls.Dial（无超时）
-	rawConn, err := net.DialTimeout("tcp", addr, 10*time.Second)
+	// Bound connection setup, including a peer that accepts TCP but never replies.
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	dialer := net.Dialer{Timeout: 10 * time.Second}
+	rawConn, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
-		return fmt.Errorf("smtp tls dial timeout: %w", err)
+		return smtpFailure("smtp tls connection failed", err)
 	}
 	conn := tls.Client(rawConn, tlsConfig)
-	if err := conn.Handshake(); err != nil {
-		rawConn.Close()
-		return fmt.Errorf("smtp tls handshake failed: %w", err)
-	}
-	// 设置 I/O deadline，防止 SMTP 交互阶段挂起
-	conn.SetDeadline(time.Now().Add(15 * time.Second))
 	defer conn.Close()
+	deadline, _ := ctx.Deadline()
+	if err := conn.SetDeadline(deadline); err != nil {
+		return smtpFailure("smtp tls deadline failed", err)
+	}
+	if err := conn.HandshakeContext(ctx); err != nil {
+		return smtpFailure("smtp tls handshake failed", err)
+	}
 
 	client, err := smtp.NewClient(conn, p.config.Server)
 	if err != nil {
-		return err
+		return smtpFailure("smtp greeting failed", err)
 	}
 	defer client.Close()
 
 	if err = client.Auth(auth); err != nil {
-		return err
+		return smtpFailure("smtp authentication failed", err)
 	}
 	if err = client.Mail(p.config.FromAddress); err != nil {
-		return err
+		return smtpFailure("smtp sender rejected", err)
 	}
 	for _, to := range p.config.ToAddresses {
 		if err = client.Rcpt(to); err != nil {
-			return err
+			return smtpFailure("smtp recipient rejected", err)
 		}
 	}
 
 	w, err := client.Data()
 	if err != nil {
-		return err
+		return smtpFailure("smtp data rejected", err)
 	}
 	_, err = w.Write([]byte(msg))
 	if err != nil {
-		return err
+		return smtpFailure("smtp write failed", err)
 	}
-	return w.Close()
+	return smtpFailure("smtp delivery failed", w.Close())
 }
 
 // ============== 飞书 (Feishu/Lark) Provider ==============
@@ -190,7 +200,7 @@ func (p *FeishuProvider) Name() string { return "feishu" }
 
 func (p *FeishuProvider) Send(ctx context.Context, result *NotifyResult) error {
 	if p.config.WebhookURL == "" {
-		return fmt.Errorf("feishu webhook url is empty")
+		return notifyError("feishu webhook url is empty")
 	}
 
 	payload := p.buildCard(result)
@@ -203,7 +213,7 @@ func (p *FeishuProvider) Send(ctx context.Context, result *NotifyResult) error {
 		payload["sign"] = sign
 	}
 
-	return postJSON(ctx, p.config.WebhookURL, payload)
+	return postChannelJSON(ctx, p.config.WebhookURL, payload, p.Name())
 }
 
 // buildCard 构造飞书交互式卡片（T4.5：标题色随严重度、概览 + 最紧急项 + 跳转按钮）
@@ -275,7 +285,7 @@ func (p *DingTalkProvider) Name() string { return "dingtalk" }
 
 func (p *DingTalkProvider) Send(ctx context.Context, result *NotifyResult) error {
 	if p.config.WebhookURL == "" {
-		return fmt.Errorf("dingtalk webhook url is empty")
+		return notifyError("dingtalk webhook url is empty")
 	}
 
 	payload := p.buildActionCard(result)
@@ -288,7 +298,7 @@ func (p *DingTalkProvider) Send(ctx context.Context, result *NotifyResult) error
 		webhookURL = fmt.Sprintf("%s&timestamp=%d&sign=%s", webhookURL, timestamp, url.QueryEscape(sign))
 	}
 
-	return postJSON(ctx, webhookURL, payload)
+	return postChannelJSON(ctx, webhookURL, payload, p.Name())
 }
 
 // buildActionCard 构造钉钉 ActionCard（T4.5：标题 + 概览 + 最紧急项 + 跳转按钮）
@@ -340,12 +350,12 @@ func (p *WeComProvider) Name() string { return "wecom" }
 
 func (p *WeComProvider) Send(ctx context.Context, result *NotifyResult) error {
 	if p.config.WebhookURL == "" {
-		return fmt.Errorf("wecom webhook url is empty")
+		return notifyError("wecom webhook url is empty")
 	}
 
 	payload := p.buildMarkdown(result)
 
-	return postJSON(ctx, p.config.WebhookURL, payload)
+	return postChannelJSON(ctx, p.config.WebhookURL, payload, p.Name())
 }
 
 // buildMarkdown 构造企业微信 markdown 消息（T4.5：标题 + 概览 + 最紧急项 + 跳转链接）
@@ -388,7 +398,7 @@ func (p *SlackProvider) Name() string { return "slack" }
 
 func (p *SlackProvider) Send(ctx context.Context, result *NotifyResult) error {
 	if p.config.WebhookURL == "" {
-		return fmt.Errorf("slack webhook url is empty")
+		return notifyError("slack webhook url is empty")
 	}
 
 	content := FormatMessage(result, p.config.MessageTemplate)
@@ -429,7 +439,7 @@ func (p *DiscordProvider) Name() string { return "discord" }
 
 func (p *DiscordProvider) Send(ctx context.Context, result *NotifyResult) error {
 	if p.config.WebhookURL == "" {
-		return fmt.Errorf("discord webhook url is empty")
+		return notifyError("discord webhook url is empty")
 	}
 
 	content := FormatMessage(result, p.config.MessageTemplate)
@@ -468,7 +478,7 @@ func (p *TelegramProvider) Name() string { return "telegram" }
 
 func (p *TelegramProvider) Send(ctx context.Context, result *NotifyResult) error {
 	if p.config.BotToken == "" || p.config.ChatID == "" {
-		return fmt.Errorf("telegram config incomplete")
+		return notifyError("telegram config incomplete")
 	}
 
 	content := FormatMessage(result, p.config.MessageTemplate)
@@ -483,7 +493,7 @@ func (p *TelegramProvider) Send(ctx context.Context, result *NotifyResult) error
 		payload["parse_mode"] = p.config.ParseMode
 	}
 
-	return postJSON(ctx, apiURL, payload)
+	return postChannelJSON(ctx, apiURL, payload, p.Name())
 }
 
 // ============== Microsoft Teams Provider ==============
@@ -508,20 +518,21 @@ func (p *TeamsProvider) Name() string { return "teams" }
 
 func (p *TeamsProvider) Send(ctx context.Context, result *NotifyResult) error {
 	if p.config.WebhookURL == "" {
-		return fmt.Errorf("teams webhook url is empty")
+		return notifyError("teams webhook url is empty")
 	}
 
 	content := FormatMessage(result, p.config.MessageTemplate)
 
 	// Teams Adaptive Card 格式
+	_, title := result.heading()
 	payload := map[string]interface{}{
 		"@type":      "MessageCard",
 		"@context":   "http://schema.org/extensions",
 		"themeColor": "0076D7",
-		"summary":    "扫描任务完成",
+		"summary":    title,
 		"sections": []map[string]interface{}{
 			{
-				"activityTitle": "扫描任务完成通知",
+				"activityTitle": title + "通知",
 				"text":          content,
 			},
 		},
@@ -554,7 +565,7 @@ func (p *GotifyProvider) Name() string { return "gotify" }
 
 func (p *GotifyProvider) Send(ctx context.Context, result *NotifyResult) error {
 	if p.config.ServerURL == "" || p.config.Token == "" {
-		return fmt.Errorf("gotify config incomplete")
+		return notifyError("gotify config incomplete")
 	}
 
 	content := FormatMessage(result, p.config.MessageTemplate)
@@ -566,8 +577,9 @@ func (p *GotifyProvider) Send(ctx context.Context, result *NotifyResult) error {
 		priority = 5
 	}
 
+	_, title := result.heading()
 	payload := map[string]interface{}{
-		"title":    fmt.Sprintf("扫描任务完成: %s", result.TaskName),
+		"title":    fmt.Sprintf("%s: %s", title, result.TaskName),
 		"message":  content,
 		"priority": priority,
 	}
@@ -598,9 +610,39 @@ func NewWebhookProvider(config WebhookConfig) *WebhookProvider {
 
 func (p *WebhookProvider) Name() string { return "webhook" }
 
+func (p *WebhookProvider) renderBody(result *NotifyResult) (string, error) {
+	template := p.config.BodyTemplate
+	for key, value := range p.config.Headers {
+		if strings.EqualFold(key, "Content-Type") && !strings.Contains(strings.ToLower(value), "json") {
+			return FormatMessage(result, template), nil
+		}
+	}
+	// 只有计数允许出现在引号外，避免输入文字改变 JSON 的结构。
+	template = strings.NewReplacer(
+		"{{assetCount}}", strconv.Itoa(result.AssetCount),
+		"{{vulCount}}", strconv.Itoa(result.VulCount),
+	).Replace(template)
+	if !json.Valid([]byte(template)) {
+		return "", notifyError("invalid webhook JSON template")
+	}
+	fields := messageFields(result)
+	for i := 1; i < len(fields); i += 2 {
+		encoded, err := json.Marshal(fields[i])
+		if err != nil {
+			return "", notifyError("cannot encode webhook field")
+		}
+		fields[i] = string(encoded[1 : len(encoded)-1])
+	}
+	body := strings.NewReplacer(fields...).Replace(template)
+	if !json.Valid([]byte(body)) {
+		return "", notifyError("invalid webhook JSON body")
+	}
+	return body, nil
+}
+
 func (p *WebhookProvider) Send(ctx context.Context, result *NotifyResult) error {
 	if p.config.URL == "" {
-		return fmt.Errorf("webhook url is empty")
+		return notifyError("webhook url is empty")
 	}
 
 	method := p.config.Method
@@ -612,7 +654,10 @@ func (p *WebhookProvider) Send(ctx context.Context, result *NotifyResult) error 
 	if method == "POST" {
 		if p.config.BodyTemplate != "" {
 			// 使用自定义模板
-			content := FormatMessage(result, p.config.BodyTemplate)
+			content, err := p.renderBody(result)
+			if err != nil {
+				return err
+			}
 			body = strings.NewReader(content)
 		} else {
 			// 默认JSON格式
@@ -630,7 +675,7 @@ func (p *WebhookProvider) Send(ctx context.Context, result *NotifyResult) error 
 			}
 			data, err := json.Marshal(payload)
 			if err != nil {
-				return fmt.Errorf("marshal webhook payload: %w", err)
+				return notifyError("cannot encode webhook payload")
 			}
 			body = bytes.NewReader(data)
 		}
@@ -638,7 +683,7 @@ func (p *WebhookProvider) Send(ctx context.Context, result *NotifyResult) error 
 
 	req, err := http.NewRequestWithContext(ctx, method, p.config.URL, body)
 	if err != nil {
-		return err
+		return notifyError("invalid HTTP request")
 	}
 
 	// 设置默认Content-Type
@@ -651,16 +696,14 @@ func (p *WebhookProvider) Send(ctx context.Context, result *NotifyResult) error 
 		req.Header.Set(k, v)
 	}
 
-	client := &http.Client{Timeout: 30 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := deliveryClient.Do(req)
 	if err != nil {
-		return err
+		return httpRequestFailure(err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode >= 400 {
-		respBody, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("webhook request failed: %d - %s", resp.StatusCode, string(respBody))
+		return httpStatusFailure(resp.StatusCode)
 	}
 
 	return nil
@@ -670,18 +713,15 @@ func (p *WebhookProvider) Send(ctx context.Context, result *NotifyResult) error 
 
 // cardTitle 卡片标题：含状态 emoji 与最高严重度标签
 func cardTitle(result *NotifyResult) string {
-	emoji := "✅"
-	if result.Status == "FAILURE" {
-		emoji = "❌"
-	}
+	emoji, title := result.heading()
 	name := result.TaskName
 	if name == "" {
 		name = result.TaskId
 	}
 	if sev := topRiskSeverity(result.HighRiskInfo); sev != "" {
-		return fmt.Sprintf("%s [%s] %s", emoji, riskSeverityLabel(sev), name)
+		return fmt.Sprintf("%s %s [%s] %s", emoji, title, riskSeverityLabel(sev), name)
 	}
-	return fmt.Sprintf("%s %s", emoji, name)
+	return fmt.Sprintf("%s %s %s", emoji, title, name)
 }
 
 // cardHeaderColor 飞书 interactive 卡片 header 配色，随最高严重度变化
@@ -829,7 +869,7 @@ func primaryJumpURL(result *NotifyResult) string {
 // buildCardBody 卡片正文（markdown）：概览 + 最紧急 1-3 项 + 报告链接
 func buildCardBody(result *NotifyResult) string {
 	var b strings.Builder
-	b.WriteString("**概览**\n")
+	b.WriteString("**概览**" + result.reason() + "\n")
 	b.WriteString(fmt.Sprintf("发现资产 %d · 发现漏洞 %d", result.AssetCount, result.VulCount))
 	if hi := result.HighRiskInfo; hi != nil {
 		if len(hi.NewRisks) > 0 {
@@ -838,8 +878,11 @@ func buildCardBody(result *NotifyResult) string {
 		if hi.NewAssetCount > 0 {
 			b.WriteString(fmt.Sprintf(" · 新增资产 %d", hi.NewAssetCount))
 		}
-		if hi.FixedVulCount > 0 {
+		if result.Status == "SUCCESS" && hi.FixedVulCount > 0 {
 			b.WriteString(fmt.Sprintf(" · 已修复 %d", hi.FixedVulCount))
+		}
+		if len(hi.HighRiskFingerprints) > 0 {
+			b.WriteString("\n高危指纹: " + strings.Join(hi.HighRiskFingerprints, ", "))
 		}
 	}
 	b.WriteString("\n")
@@ -874,28 +917,32 @@ func cardBodyFor(result *NotifyResult, template string) string {
 // ============== Helper Functions ==============
 
 func postJSON(ctx context.Context, url string, payload interface{}) error {
+	return postChannelJSON(ctx, url, payload, "")
+}
+
+func postChannelJSON(ctx context.Context, url string, payload interface{}, channel string) error {
 	data, err := json.Marshal(payload)
 	if err != nil {
-		return err
+		return notifyError("cannot encode notification payload")
 	}
 
 	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(data))
 	if err != nil {
-		return err
+		return notifyError("invalid HTTP request")
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	client := &http.Client{Timeout: 30 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := deliveryClient.Do(req)
 	if err != nil {
-		return err
+		return httpRequestFailure(err)
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode >= 400 {
-		respBody, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("request failed: %d - %s", resp.StatusCode, string(respBody))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return httpStatusFailure(resp.StatusCode)
 	}
-
+	if channel != "" {
+		return checkChannelReceipt(resp.Body, channel)
+	}
 	return nil
 }

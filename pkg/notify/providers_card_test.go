@@ -9,12 +9,12 @@ import (
 // sampleResult 构造一条含混合严重度新风险的通知结果（T4.5 测试用）
 func sampleResult() *NotifyResult {
 	return &NotifyResult{
-		TaskId:    "task-1",
-		TaskName:  "每日扫描",
-		Status:    "SUCCESS",
+		TaskId:     "task-1",
+		TaskName:   "每日扫描",
+		Status:     "SUCCESS",
 		AssetCount: 10,
-		VulCount:  3,
-		ReportURL: "https://example.com/report?taskId=task-1",
+		VulCount:   3,
+		ReportURL:  "https://example.com/report?taskId=task-1",
 		HighRiskInfo: &HighRiskInfo{
 			NewRisks: []RiskSummary{
 				{Kind: "vuln", Severity: "high", Name: "Apache Log4j", Target: "10.0.0.1:8080"},

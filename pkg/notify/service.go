@@ -4,6 +4,8 @@ import (
 	"context"
 	"time"
 
+	"cscan/pkg/utils"
+
 	"github.com/zeromicro/go-zero/core/logx"
 )
 
@@ -32,13 +34,13 @@ func (s *NotifyService) SendTaskNotification(ctx context.Context, result *Notify
 
 // TaskCompleteInfo 任务完成信息（用于从Redis或数据库获取）
 type TaskCompleteInfo struct {
-	TaskId      string    `json:"taskId"`
-	TaskName    string    `json:"taskName"`
-	Status      string    `json:"status"`
-	AssetCount  int       `json:"assetCount"`
-	VulCount    int       `json:"vulCount"`
-	StartTime   time.Time `json:"startTime"`
-	EndTime     time.Time `json:"endTime"`
+	TaskId     string    `json:"taskId"`
+	TaskName   string    `json:"taskName"`
+	Status     string    `json:"status"`
+	AssetCount int       `json:"assetCount"`
+	VulCount   int       `json:"vulCount"`
+	StartTime  time.Time `json:"startTime"`
+	EndTime    time.Time `json:"endTime"`
 }
 
 // BuildNotifyResult 从任务完成信息构建通知结果
@@ -56,50 +58,50 @@ func BuildNotifyResult(info *TaskCompleteInfo) *NotifyResult {
 	}
 
 	return &NotifyResult{
-		TaskId:      info.TaskId,
-		TaskName:    info.TaskName,
-		Status:      info.Status,
-		AssetCount:  info.AssetCount,
-		VulCount:    info.VulCount,
-		Duration:    duration,
-		StartTime:   info.StartTime,
-		EndTime:     info.EndTime,
+		TaskId:     info.TaskId,
+		TaskName:   info.TaskName,
+		Status:     info.Status,
+		AssetCount: info.AssetCount,
+		VulCount:   info.VulCount,
+		Duration:   duration,
+		StartTime:  info.StartTime,
+		EndTime:    info.EndTime,
 	}
 }
 
 // SendNotificationAsync 异步发送通知（不阻塞主流程）
 // 支持高危过滤：如果配置了高危过滤且未检测到高危项，则跳过该配置的通知
 // 注意：ctx 仅用于传递 trace 等值，不继承其取消信号，确保通知不因请求结束而中断
-func SendNotificationAsync(_ context.Context, configs []ConfigItem, result *NotifyResult) {
+func SendNotificationAsync(ctx context.Context, configs []ConfigItem, result *NotifyResult) {
 	go func() {
 		defer func() {
 			if r := recover(); r != nil {
-				logx.Errorf("SendNotificationAsync panic: %v", r)
+				logx.Error("SendNotificationAsync panic")
 			}
 		}()
 
-		// 创建独立的context，不受父context取消影响
-		notifyCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		// 调用方结束请求不会中断投递，整批通知共用独立的超时。
+		notifyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
 
 		// 过滤需要发送通知的配置
 		filteredConfigs := filterConfigsByHighRisk(configs, result)
 		if len(filteredConfigs) == 0 {
-			logx.Infof("SendNotificationAsync: no configs to send after high-risk filtering, taskId=%s", result.TaskId)
+			logx.Info("SendNotificationAsync: no configs to send after high-risk filtering")
 			return
 		}
 
 		manager := NewNotifyManager()
 		if err := manager.LoadConfigs(filteredConfigs); err != nil {
-			logx.Errorf("Load notify configs failed: %v", err)
+			logx.Errorf("Load notify configs failed: %s", diagnostic(err))
 			return
 		}
 
 		sendErr := manager.Send(notifyCtx, result)
 		if sendErr != nil {
-			logx.Errorf("Send notification failed: %v", sendErr)
+			logx.Errorf("Send notification failed: %s", diagnostic(sendErr))
 		} else {
-			logx.Infof("Task notification sent: taskId=%s, status=%s", result.TaskId, result.Status)
+			logx.Info("Task notification processing finished")
 		}
 	}()
 }
@@ -110,8 +112,8 @@ func filterConfigsByHighRisk(configs []ConfigItem, result *NotifyResult) []Confi
 	// 预分配切片，避免频繁append导致内存重新分配
 	filtered := make([]ConfigItem, 0, len(configs))
 	for _, cfg := range configs {
-		// 如果未启用高危过滤，直接添加
-		if cfg.HighRiskFilter == nil || !cfg.HighRiskFilter.Enabled {
+		// 空条件沿用页面承诺的默认行为，即使已勾选启用也不拦截通知。
+		if f := cfg.HighRiskFilter; f == nil || !f.Enabled || !f.HasConditions() {
 			filtered = append(filtered, cfg)
 			continue
 		}
@@ -120,7 +122,7 @@ func filterConfigsByHighRisk(configs []ConfigItem, result *NotifyResult) []Confi
 		if shouldNotifyByHighRisk(cfg.HighRiskFilter, result) {
 			filtered = append(filtered, cfg)
 		} else {
-			logx.Infof("filterConfigsByHighRisk: skipping provider %s due to no high-risk match", cfg.Provider)
+			logx.Infof("filterConfigsByHighRisk: skipping provider %s due to no high-risk match", providerLabel(cfg.Provider))
 		}
 	}
 	return filtered
@@ -160,17 +162,8 @@ func shouldNotifyByHighRisk(filter *HighRiskFilter, result *NotifyResult) bool {
 		return true
 	}
 
-	// 检查高危指纹：使用map实现O(n)查找
-	if len(filter.HighRiskFingerprints) > 0 && len(info.HighRiskFingerprints) > 0 {
-		foundSet := make(map[string]struct{}, len(info.HighRiskFingerprints))
-		for _, fp := range info.HighRiskFingerprints {
-			foundSet[fp] = struct{}{}
-		}
-		for _, configFp := range filter.HighRiskFingerprints {
-			if _, exists := foundSet[configFp]; exists {
-				return true
-			}
-		}
+	if len(filter.matchedLabels(info)) > 0 {
+		return true
 	}
 
 	// 检查高危端口：使用map实现O(n)查找
@@ -203,4 +196,37 @@ func shouldNotifyByHighRisk(filter *HighRiskFilter, result *NotifyResult) bool {
 	}
 
 	return false
+}
+
+func (f *HighRiskFilter) matchedLabels(info *HighRiskInfo) []string {
+	return NewLabelFilter(f.HighRiskFingerprints).AppendMatches(nil, info.HighRiskFingerprints)
+}
+
+// LabelFilter 记录本次收集还未命中的标签。每次收集、每个渠道分别创建。
+type LabelFilter map[string]bool
+
+func NewLabelFilter(labels []string) LabelFilter {
+	keys := make(LabelFilter, len(labels))
+	for _, label := range labels {
+		if key := utils.NormalizeAppKey(label); key != "" {
+			keys[key] = true
+		}
+	}
+	return keys
+}
+
+// AppendMatches 逐批添加首次命中的展示名，避免为整个任务复制标签列表。
+func (keys LabelFilter) AppendMatches(matches []string, groups ...[]string) []string {
+	for _, labels := range groups {
+		if len(keys) == 0 {
+			break
+		}
+		for _, label := range labels {
+			if key := utils.NormalizeAppKey(label); keys[key] {
+				matches = append(matches, utils.AppDisplayName(label))
+				delete(keys, key)
+			}
+		}
+	}
+	return matches
 }

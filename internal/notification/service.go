@@ -3,7 +3,6 @@ package notification
 import (
 	"context"
 	"fmt"
-	"strings"
 	"time"
 
 	"cscan/internal/model"
@@ -12,6 +11,7 @@ import (
 	"github.com/redis/go-redis/v9"
 	"github.com/zeromicro/go-zero/core/logx"
 	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/bson/primitive"
 	"go.mongodb.org/mongo-driver/mongo"
 )
 
@@ -27,18 +27,32 @@ func NewService(db *mongo.Database, rdb *redis.Client) *Service {
 	return &Service{db: db, rdb: rdb}
 }
 
+var releaseNotification = redis.NewScript(`if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end`)
+
 // NotifyTaskCompleted 任务完成时触发通知（幂等）。
 // 使用 Redis SETNX cscan:task:notified:{id} TTL 24h 防止重复触发。
-func (s *Service) NotifyTaskCompleted(ctx context.Context, mainTaskID, status string) error {
-	// 1. 幂等检查：SETNX cscan:task:notified:{taskId} "1" 86400
+func (s *Service) NotifyTaskCompleted(ctx context.Context, mainTaskID, status string) (prepareErr error) {
+	// 1. 仅在投递前准备失败时释放本次占位。已入队的通知可能部分送达。
 	notifiedKey := fmt.Sprintf("cscan:task:notified:%s", mainTaskID)
-	ok, err := s.rdb.SetNX(ctx, notifiedKey, "1", 24*time.Hour).Result()
+	owner := primitive.NewObjectID().Hex()
+	ok, err := s.rdb.SetNX(ctx, notifiedKey, owner, 24*time.Hour).Result()
 	if err != nil {
-		logx.Errorf("[Notification] SETNX %s failed: %v", notifiedKey, err)
+		logx.Errorf("[Notification] SETNX failed: %T", err)
 		// Redis 故障时放行，确保通知不丢失
 	} else if !ok {
 		logx.Infof("[Notification] already notified, mainTaskId=%s", mainTaskID)
 		return nil
+	} else {
+		defer func() {
+			if prepareErr == nil {
+				return
+			}
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+			defer cancel()
+			if err := releaseNotification.Run(cleanup, s.rdb, []string{notifiedKey}, owner).Err(); err != nil {
+				logx.Errorf("[Notification] reservation release failed: %T", err)
+			}
+		}()
 	}
 
 	// 2. 查询主任务信息
@@ -72,10 +86,10 @@ func (s *Service) NotifyTaskCompleted(ctx context.Context, mainTaskID, status st
 	vulCount, _ := vulModel.CountByTaskId(ctx, mainTaskID)
 
 	// 5. 获取启用的通知配置
-	notifyConfigModel := model.NewNotifyConfigModel(s.db)
+	notifyConfigModel := model.NewNotifyConfigStore(s.db, s.rdb.Options().Password)
 	configs, err := notifyConfigModel.FindEnabled(ctx)
 	if err != nil {
-		return fmt.Errorf("find notify configs: %w", err)
+		return fmt.Errorf("find notify configs: %T", err)
 	}
 	if len(configs) == 0 {
 		logx.Infof("[Notification] no enabled notify configs, mainTaskId=%s", mainTaskID)
@@ -84,8 +98,11 @@ func (s *Service) NotifyTaskCompleted(ctx context.Context, mainTaskID, status st
 
 	// 6. 构建通知配置列表
 	var configItems []notify.ConfigItem
-	var webURL string
 	for _, c := range configs {
+		if c.CredentialsUnavailable {
+			logx.Error("[Notification] channel credentials unavailable, skipping channel")
+			continue
+		}
 		item := notify.ConfigItem{
 			Provider:        c.Provider,
 			Config:          c.Config,
@@ -105,28 +122,23 @@ func (s *Service) NotifyTaskCompleted(ctx context.Context, mainTaskID, status st
 			}
 		}
 		configItems = append(configItems, item)
-		if webURL == "" && c.WebURL != "" {
-			webURL = c.WebURL
-		}
+	}
+	if len(configItems) == 0 {
+		return model.ErrNotifyCredentialsUnavailable
 	}
 
 	// 7. 加载全局高危过滤配置并合并
 	s.mergeGlobalHighRiskFilter(ctx, configItems)
 
-	// 8. 构建报告 URL
-	reportURL := ""
-	if webURL != "" {
-		reportURL = fmt.Sprintf("%s/report?taskId=%s", strings.TrimSuffix(webURL, "/"), mainTaskID)
-	}
-
-	// 9. 构建通知结果
+	// 8. 各渠道发送时分别生成报告链接，公共数据中不放入任何渠道的地址。
+	status, warnings := task.ConfirmedOutcome(status)
 	result := &notify.NotifyResult{
-		TaskId:      mainTaskID,
-		TaskName:    task.Name,
-		Status:      status,
-		AssetCount:  int(assetCount),
-		VulCount:    int(vulCount),
-		ReportURL:   reportURL,
+		TaskId:       mainTaskID,
+		TaskName:     task.Name,
+		Status:       status,
+		WarningCodes: warnings,
+		AssetCount:   int(assetCount),
+		VulCount:     int(vulCount),
 	}
 	if task.StartTime != nil {
 		result.StartTime = *task.StartTime
@@ -145,16 +157,16 @@ func (s *Service) NotifyTaskCompleted(ctx context.Context, mainTaskID, status st
 		}
 	}
 
-	// 10. 收集高危信息
+	// 9. 收集高危信息
 	result.HighRiskInfo = collectHighRiskInfo(ctx, s.db, mainTaskID, configItems)
 
-	// 11. 首次扫描（刚建立基线）不产生新增资产通知
+	// 10. 首次扫描（刚建立基线）不产生新增资产通知
 	if baselineJustEstablished && result.HighRiskInfo != nil {
 		result.HighRiskInfo.NewAssetCount = 0
 		result.HighRiskInfo.NewAssetList = nil
 	}
 
-	// 12. 异步发送通知
+	// 11. 异步发送通知
 	notify.SendNotificationAsync(ctx, configItems, result)
 	logx.Infof("[Notification] notification queued: mainTaskId=%s, status=%s, assets=%d, vuls=%d", mainTaskID, status, assetCount, vulCount)
 
@@ -203,16 +215,9 @@ func (s *Service) mergeGlobalHighRiskFilter(ctx context.Context, configItems []n
 	}
 
 	for i := range configItems {
-		if configItems[i].HighRiskFilter == nil {
+		local := configItems[i].HighRiskFilter
+		if local == nil || (local.Enabled && !local.HasConditions()) {
 			configItems[i].HighRiskFilter = globalFilter
-		} else if configItems[i].HighRiskFilter.Enabled {
-			hasValid := len(configItems[i].HighRiskFilter.HighRiskFingerprints) > 0 ||
-				len(configItems[i].HighRiskFilter.HighRiskPorts) > 0 ||
-				len(configItems[i].HighRiskFilter.HighRiskPocSeverities) > 0 ||
-				configItems[i].HighRiskFilter.NewAssetNotify
-			if !hasValid {
-				configItems[i].HighRiskFilter = globalFilter
-			}
 		}
 	}
 }
