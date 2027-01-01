@@ -2,10 +2,10 @@ package model
 
 import (
 	"context"
+	"strconv"
 	"sync"
 	"time"
 
-	"github.com/zeromicro/go-zero/core/logx"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/bson/primitive"
 	"go.mongodb.org/mongo-driver/mongo"
@@ -332,6 +332,30 @@ func (m *FingerprintModel) Insert(ctx context.Context, doc *Fingerprint) error {
 	return err
 }
 
+// SeedCustomRules 的出厂标识不依赖用户可编辑的规则文本。同名的多条出厂
+// 规则按文件顺序区分，旧库仍按名称和规则匹配。
+func (m *FingerprintModel) SeedCustomRules(ctx context.Context, docs []Fingerprint) (int, error) {
+	counts := make(map[string]int)
+	for _, doc := range docs {
+		counts[doc.Name]++
+	}
+	now := time.Now()
+	seeds := make([]builtinSeed, 0, len(docs))
+	ordinal := make(map[string]int)
+	for _, doc := range docs {
+		doc.CreateTime, doc.UpdateTime = now, now
+		key := "custom:" + strconv.Itoa(ordinal[doc.Name]) + ":" + doc.Name
+		ordinal[doc.Name]++
+		match := bson.M{"name": doc.Name, "rule": doc.Rule}
+		if counts[doc.Name] == 1 {
+			// 首次升级时也保留已被改写的同名自定义规则。
+			match = bson.M{"name": doc.Name, "$or": bson.A{bson.M{"rule": doc.Rule}, bson.M{"source": "custom"}}}
+		}
+		seeds = append(seeds, builtinSeed{key, match, &doc, &doc.Id})
+	}
+	return seedBuiltins(ctx, m.coll, seeds)
+}
+
 func (m *FingerprintModel) Upsert(ctx context.Context, doc *Fingerprint) error {
 	if doc.Id.IsZero() {
 		doc.Id = primitive.NewObjectID()
@@ -389,8 +413,8 @@ func (m *FingerprintModel) Find(ctx context.Context, filter bson.M, page, pageSi
 		opts.SetSkip(int64((page - 1) * pageSize))
 		opts.SetLimit(int64(pageSize))
 	}
-	// 按创建时间倒序排序，最新添加的在前
-	opts.SetSort(bson.D{{Key: "create_time", Value: -1}, {Key: "name", Value: 1}})
+	// 同批导入可能同名、同创建时间，分页需要唯一的排序尾键。
+	opts.SetSort(bson.D{{Key: "create_time", Value: -1}, {Key: "name", Value: 1}, {Key: "_id", Value: 1}})
 
 	cursor, err := m.coll.Find(ctx, filter, opts)
 	if err != nil {
@@ -520,7 +544,10 @@ func (m *FingerprintModel) Update(ctx context.Context, id string, update bson.M)
 		return err
 	}
 	update["update_time"] = time.Now()
-	_, err = m.coll.UpdateOne(ctx, bson.M{"_id": oid}, bson.M{"$set": update})
+	result, err := m.coll.UpdateOne(ctx, bson.M{"_id": oid}, bson.M{"$set": update})
+	if err == nil && result.MatchedCount == 0 {
+		return mongo.ErrNoDocuments
+	}
 	return err
 }
 
@@ -613,10 +640,8 @@ func (m *FingerprintModel) DeleteBySource(ctx context.Context, source string) (i
 	return result.DeletedCount, nil
 }
 
-// BulkUpsert 批量插入或更新指纹
-// 去重原则：只有 name 和 rule 都完全相同才视为重复
-// 返回: 新插入数量, 更新数量(包括匹配但未修改的), 错误
-func (m *FingerprintModel) BulkUpsert(ctx context.Context, docs []*Fingerprint) (int, int, error) {
+// InsertMissing 按名称及规则去重，返回已确认新增和跳过的数量。重复导入不更改原记录。
+func (m *FingerprintModel) InsertMissing(ctx context.Context, docs []*Fingerprint) (int, int, error) {
 	if len(docs) == 0 {
 		return 0, 0, nil
 	}
@@ -635,40 +660,7 @@ func (m *FingerprintModel) BulkUpsert(ctx context.Context, docs []*Fingerprint) 
 
 		// 使用 name + rule 作为去重条件，只有两者都相同才视为重复
 		filter := bson.M{"name": doc.Name, "rule": doc.Rule}
-		// $set 不能包含 _id，否则已存在文档更新会报错（_id 不可变）
-		update := bson.M{
-			"$set": bson.M{
-				"name":           doc.Name,
-				"category":       doc.Category,
-				"website":        doc.Website,
-				"icon":           doc.Icon,
-				"description":    doc.Description,
-				"type":           doc.Type,
-				"active_paths":   doc.ActivePaths,
-				"headers":        doc.Headers,
-				"cookies":        doc.Cookies,
-				"html":           doc.HTML,
-				"scripts":        doc.Scripts,
-				"scriptSrc":      doc.ScriptSrc,
-				"js":             doc.JS,
-				"meta":           doc.Meta,
-				"css":            doc.CSS,
-				"url":            doc.URL,
-				"dom":            doc.Dom,
-				"rule":           doc.Rule,
-				"implies":        doc.Implies,
-				"excludes":       doc.Excludes,
-				"conflict_group": doc.ConflictGroup,
-				"coexistence":    doc.Coexistence,
-				"exclusive_with": doc.ExclusiveWith,
-				"cpe":            doc.CPE,
-				"source":         doc.Source,
-				"is_builtin":     doc.IsBuiltin,
-				"enabled":        doc.Enabled,
-				"update_time":    doc.UpdateTime,
-			},
-			"$setOnInsert": bson.M{"_id": doc.Id, "create_time": doc.CreateTime},
-		}
+		update := bson.M{"$setOnInsert": doc}
 		model := mongo.NewUpdateOneModel().SetFilter(filter).SetUpdate(update).SetUpsert(true)
 		models = append(models, model)
 	}
@@ -684,16 +676,15 @@ func (m *FingerprintModel) BulkUpsert(ctx context.Context, docs []*Fingerprint) 
 		}
 
 		result, err := m.coll.BulkWrite(ctx, models[i:end], options.BulkWrite().SetOrdered(false))
-		if err != nil {
-			logx.Errorf("[FingerprintModel] BulkWrite error: %v", err)
-			continue
+		if result != nil {
+			inserted += int(result.UpsertedCount)
+			matched += int(result.MatchedCount)
 		}
-		inserted += int(result.UpsertedCount)
-		// MatchedCount 包括已存在的记录（无论是否修改）
-		matched += int(result.MatchedCount)
+		if err != nil {
+			return inserted, matched, err
+		}
 	}
 
-	// 返回新插入数量和匹配更新数量
 	return inserted, matched, nil
 }
 
@@ -758,6 +749,16 @@ func (m *ActiveFingerprintModel) Insert(ctx context.Context, doc *ActiveFingerpr
 	doc.UpdateTime = now
 	_, err := m.coll.InsertOne(ctx, doc)
 	return err
+}
+
+func (m *ActiveFingerprintModel) SeedBuiltins(ctx context.Context, docs []ActiveFingerprint) (int, error) {
+	now := time.Now()
+	seeds := make([]builtinSeed, 0, len(docs))
+	for _, doc := range docs {
+		doc.CreateTime, doc.UpdateTime = now, now
+		seeds = append(seeds, builtinSeed{doc.Name, bson.M{"name": doc.Name}, &doc, &doc.Id})
+	}
+	return seedBuiltins(ctx, m.coll, seeds)
 }
 
 func (m *ActiveFingerprintModel) Upsert(ctx context.Context, doc *ActiveFingerprint) error {
@@ -892,11 +893,11 @@ func (m *ActiveFingerprintModel) BulkUpsert(ctx context.Context, docs []*ActiveF
 			"$set": bson.M{
 				"name":        doc.Name,
 				"paths":       doc.Paths,
-				"description": doc.Description,
-				"enabled":     doc.Enabled,
 				"update_time": doc.UpdateTime,
 			},
 			"$setOnInsert": bson.M{
+				"description": doc.Description,
+				"enabled":     doc.Enabled,
 				"create_time": doc.CreateTime,
 			},
 		}

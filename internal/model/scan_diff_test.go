@@ -2,42 +2,24 @@ package model
 
 import (
 	"context"
-	"os"
 	"testing"
 	"time"
 
+	"cscan/pkg/testdb"
+
 	"go.mongodb.org/mongo-driver/bson"
-	"go.mongodb.org/mongo-driver/mongo"
-	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
-// newTestScanDiffModel 仅在设置了 CSCAN_TEST_MONGO_URI 时连接测试库，否则返回 nil。
-// 避免在无 MongoDB 的环境下让 model 包测试直接失败。
-func newTestScanDiffModel(t *testing.T) (*ScanDiffModel, func()) {
-	uri := os.Getenv("CSCAN_TEST_MONGO_URI")
-	if uri == "" {
-		t.Skip("CSCAN_TEST_MONGO_URI not set, skip ScanDiff DB test")
+func TestScanDiffDatabaseIsolation(t *testing.T) {
+	first := NewScanDiffModel(testdb.Open(t))
+	second := NewScanDiffModel(testdb.Open(t))
+	if first.coll.Database().Name() == second.coll.Database().Name() {
+		t.Fatal("independent tests must not drop the same database")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	client, err := mongo.Connect(ctx, options.Client().ApplyURI(uri))
-	if err != nil {
-		t.Fatalf("connect mongo: %v", err)
-	}
-	db := client.Database("cscan_test")
-	cleanup := func() {
-		_ = db.Drop(context.Background())
-		_ = client.Disconnect(context.Background())
-	}
-	return NewScanDiffModel(db), cleanup
 }
 
 func TestScanDiff_DeleteOlderThan(t *testing.T) {
-	m, cleanup := newTestScanDiffModel(t)
-	if m == nil {
-		return
-	}
-	defer cleanup()
+	m := NewScanDiffModel(testdb.Open(t))
 
 	ctx := context.Background()
 	now := time.Now()
@@ -71,11 +53,7 @@ func TestScanDiff_DeleteOlderThan(t *testing.T) {
 }
 
 func TestScanDiff_BatchInsert_And_Count(t *testing.T) {
-	m, cleanup := newTestScanDiffModel(t)
-	if m == nil {
-		return
-	}
-	defer cleanup()
+	m := NewScanDiffModel(testdb.Open(t))
 
 	ctx := context.Background()
 	docs := []ScanDiff{

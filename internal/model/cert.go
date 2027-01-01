@@ -2,6 +2,7 @@ package model
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"go.mongodb.org/mongo-driver/bson"
@@ -70,8 +71,8 @@ func (m *CertModel) UpsertMany(ctx context.Context, results []*Cert) error {
 		}
 		update := bson.M{
 			"$setOnInsert": bson.M{
-				"task_id":      r.TaskId,
-				"create_time":  now,
+				"task_id":     r.TaskId,
+				"create_time": now,
 			},
 			"$set": bson.M{
 				"host":           r.Host,
@@ -111,7 +112,7 @@ func (m *CertModel) EnsureIndexes(ctx context.Context) error {
 				{Key: "port", Value: 1},
 				{Key: "serial_number", Value: 1},
 			},
-			Options: options.Index().SetUnique(true).SetBackground(true),
+			Options: options.Index().SetUnique(true),
 		},
 		{Keys: bson.D{{Key: "not_after", Value: 1}}},
 		{Keys: bson.D{{Key: "issuer_dn", Value: 1}}},
@@ -145,6 +146,9 @@ func (m *CertModel) FindByID(ctx context.Context, id string) (*Cert, error) {
 	}
 	var doc Cert
 	if err := m.coll.FindOne(ctx, bson.M{"_id": oid}).Decode(&doc); err != nil {
+		if errors.Is(err, mongo.ErrNoDocuments) {
+			return nil, nil
+		}
 		return nil, err
 	}
 	return &doc, nil

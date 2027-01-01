@@ -83,12 +83,12 @@ func (s *CertWriteService) SaveCerts(ctx context.Context, mainTaskID string, cer
 	}
 
 	if err := s.certModel.EnsureIndexes(ctx); err != nil {
-		logx.Errorf("[CertWriteService] EnsureIndexes failed: %v", err)
+		logx.Errorf("[CertWriteService] EnsureIndexes failed: %T", err)
 		return err
 	}
 
 	if err := s.certModel.UpsertMany(ctx, docs); err != nil {
-		logx.Errorf("[CertWriteService] UpsertMany failed: %v", err)
+		logx.Errorf("[CertWriteService] UpsertMany failed: %T", err)
 		return err
 	}
 

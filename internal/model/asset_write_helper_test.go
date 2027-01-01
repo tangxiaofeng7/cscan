@@ -5,8 +5,39 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/bson"
 )
+
+func TestAssetChangeMatchesStoredFields(t *testing.T) {
+	prior := &Asset{
+		Title: "retained", Labels: []string{"manual", "manual", "old"},
+		App: []string{"alpha", "alpha[source]"},
+		Ip:  IP{IpV4: []IPV4{{IPName: "192.0.2.7"}, {IPName: "192.0.2.8"}}},
+	}
+	t.Run("omitted data", func(t *testing.T) {
+		update, changes := BuildAssetUpdateDoc(&Asset{}, prior, AssetWriteOptions{})
+		require.Empty(t, changes)
+		require.NotContains(t, update["$set"], "update_time")
+	})
+	t.Run("label union", func(t *testing.T) {
+		input := &Asset{Labels: []string{"old", "batch", "batch"}}
+		_, changes := BuildAssetUpdateDoc(input, prior, AssetWriteOptions{})
+		require.Equal(t, []FieldChange{{Field: "labels", OldValue: "manual, manual, old", NewValue: "batch, manual, manual, old"}}, changes)
+	})
+	t.Run("no-op tag and IP order", func(t *testing.T) {
+		input := &Asset{Labels: []string{"old"}, Ip: IP{IpV4: []IPV4{{IPName: "192.0.2.8"}, {IPName: "192.0.2.7"}}}}
+		update, changes := BuildAssetUpdateDoc(input, prior, AssetWriteOptions{})
+		require.Empty(t, changes)
+		require.NotContains(t, update["$set"], "update_time")
+	})
+	t.Run("manual clear is limited to editable fields", func(t *testing.T) {
+		prev := *prior
+		prev.Memo = "note"
+		_, changes := BuildAssetUpdateDoc(&Asset{}, &prev, AssetWriteOptions{IsManual: true, AllowClearUserFields: true})
+		require.Equal(t, []FieldChange{{Field: "memo", OldValue: "note"}}, changes)
+	})
+}
 
 func setStr(m bson.M, key string) string {
 	if v, ok := m[key]; ok {
@@ -20,6 +51,43 @@ func setStr(m bson.M, key string) string {
 func setHas(m bson.M, key string) bool {
 	_, ok := m[key]
 	return ok
+}
+
+func TestRegistrationObservation(t *testing.T) {
+	none := ""
+	for _, tc := range []struct {
+		name, previous string
+		link           *string
+	}{
+		{"legacy", "business", nil},
+		{"legacy empty", "", nil},
+		{"explicit empty", "previous-observation", &none},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prior := &Asset{Source: "import", TaskId: tc.previous, BusinessTaskID: tc.link, Service: "https", IsHTTP: true, Memo: "private", ColorTag: "blue"}
+			incoming := &Asset{Source: "scan", OrgId: "unrelated", Service: "http", TaskId: "next", Title: "updated", Domain: "other.test", Category: "domain",
+				Memo: "overwritten", ColorTag: "red", Ip: IP{IpV4: []IPV4{{IPName: "203.0.113.44"}}}}
+			opts := AssetWriteOptions{TaskId: "next", IsDifferentTask: true}
+			update, changes := BuildAssetUpdateDoc(incoming, prior, opts)
+			fields := update["$set"].(bson.M)
+			for _, key := range []string{"source", "service", "is_http", "org_id", "business_app", "domain", "category", "ip", "memo", "color", "host", "authority", "port"} {
+				if setHas(fields, key) {
+					t.Errorf("unexpected write to %s", key)
+				}
+			}
+			if tc.link == nil && fields["business_task_id"] != tc.previous || tc.link != nil && setHas(fields, "business_task_id") {
+				t.Error("changed business association")
+			}
+			if fields["title"] != "updated" || fields["taskId"] != "next" {
+				t.Error("observation missing")
+			}
+			for _, delta := range [][]FieldChange{changes, DiffAssetChanges(prior, incoming, opts)} {
+				if len(delta) != 1 || delta[0].Field != "title" {
+					t.Errorf("unexpected changes: %+v", delta)
+				}
+			}
+		})
+	}
 }
 
 func TestBuildAssetUpdateDoc_NewAsset_IncludesSetOnInsert(t *testing.T) {
@@ -194,12 +262,53 @@ func TestDiffAssetChanges_CoversLargeFields(t *testing.T) {
 func TestDiffAssetChanges_NoneWhenEqual(t *testing.T) {
 	asset := &Asset{
 		Authority: "example.com:80",
-		Title:    "Same",
-		App:      []string{"nginx"},
+		Title:     "Same",
+		App:       []string{"nginx"},
 	}
 	changes := DiffAssetChanges(asset, asset, AssetWriteOptions{})
 	if len(changes) != 0 {
 		t.Errorf("expected no changes for identical assets, got %d", len(changes))
+	}
+}
+
+func TestAssetBannerChanges(t *testing.T) {
+	const direct = `{"responseHeaders":{"Content-Type":["text/plain"],"Server":["a\u0026b"]},"status":"200 OK","statusCode":200}`
+	const proxy = `{"status":"200 OK","statusCode":200,"responseHeaders":{"Server":["a&b"],"Content-Type":["text/plain"]}}`
+	const prefix = "first line\nsecond line\n"
+	for _, tc := range []struct {
+		name, old, next string
+		changed         bool
+	}{
+		{"enable proxy", direct, proxy, false},
+		{"disable proxy", proxy, direct, false},
+		{"prefixed metadata", prefix + direct, prefix + proxy, false},
+		{"omitted", direct, "", false},
+		{"first banner", "", direct, true},
+		{"text", "v1", "v2", true},
+		{"changed prefix", prefix + direct, "different\n" + proxy, true},
+		{"header value", direct, strings.Replace(proxy, "a&b", "a&c", 1), true},
+		{"array order", `{"h":["a","b"]}`, `{"h":["b","a"]}`, true},
+		{"extra field", `{"a":1}`, `{"a":1,"b":false}`, true},
+		{"large integer", `{"id":9007199254740992}`, `{"id":9007199254740993}`, true},
+		{"duplicate key", `{"a":1,"a":2}`, `{"a":2}`, true},
+		{"malformed", `{"a":1`, `{"a":2`, true},
+		{"trailing data", direct, proxy + "{}", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prior, next := &Asset{Banner: tc.old}, &Asset{Banner: tc.next}
+			update, changes := BuildAssetUpdateDoc(next, prior, AssetWriteOptions{})
+			require.Equal(t, changes, DiffAssetChanges(prior, next, AssetWriteOptions{}))
+			fields := update["$set"].(bson.M)
+			if !tc.changed {
+				require.Empty(t, changes)
+				require.NotContains(t, fields, "banner")
+				require.NotContains(t, fields, "update_time")
+				return
+			}
+			require.Equal(t, []FieldChange{{Field: "banner", OldValue: tc.old, NewValue: tc.next}}, changes)
+			require.Equal(t, tc.next, fields["banner"])
+			require.Contains(t, fields, "update_time")
+		})
 	}
 }
 

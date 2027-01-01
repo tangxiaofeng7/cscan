@@ -175,24 +175,8 @@ func (m *SubdomainDictModel) DeleteNonBuiltin(ctx context.Context) (int64, error
 	return result.DeletedCount, nil
 }
 
-// UpsertByName 根据名称更新或插入字典
-func (m *SubdomainDictModel) UpsertByName(ctx context.Context, doc *SubdomainDict) error {
-	now := time.Now()
-	filter := bson.M{"name": doc.Name}
-	update := bson.M{
-		"$set": bson.M{
-			"description": doc.Description,
-			"content":     doc.Content,
-			"word_count":  doc.WordCount,
-			"enabled":     doc.Enabled,
-			"is_builtin":  doc.IsBuiltin,
-			"update_time": now,
-		},
-		"$setOnInsert": bson.M{
-			"create_time": now,
-		},
-	}
-	opts := options.Update().SetUpsert(true)
-	_, err := m.coll.UpdateOne(ctx, filter, update, opts)
-	return err
+func (m *SubdomainDictModel) SeedBuiltin(ctx context.Context, doc SubdomainDict) (int, error) {
+	doc.CreateTime = time.Now()
+	doc.UpdateTime = doc.CreateTime
+	return seedBuiltins(ctx, m.coll, []builtinSeed{{doc.Name, bson.M{"name": doc.Name}, &doc, &doc.Id}})
 }

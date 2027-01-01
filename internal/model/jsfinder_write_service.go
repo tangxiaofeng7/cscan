@@ -73,11 +73,11 @@ func (s *JSFinderWriteService) SaveResults(ctx context.Context, mainTaskID strin
 	}
 
 	if err := s.jsModel.EnsureIndexes(ctx); err != nil {
-		logx.Errorf("[JSFinderWriteService] EnsureIndexes failed: %v", err)
+		logx.Errorf("[JSFinderWriteService] EnsureIndexes failed: %T", err)
 	}
 
 	if err := s.jsModel.UpsertMany(ctx, modelResults); err != nil {
-		logx.Errorf("[JSFinderWriteService] UpsertMany failed: %v", err)
+		logx.Errorf("[JSFinderWriteService] UpsertMany failed: %T", err)
 		return err
 	}
 

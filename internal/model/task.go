@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -125,9 +126,62 @@ func terminalTaskStatuses() bson.A {
 	}
 }
 
-// AggregateTaskScanSummary is the pure final-outcome function. expectedReports
-// includes synthetic sub-task completion reports, which count for completeness
-// but are ignored when evaluating scan-phase quality.
+// 旧回执可能只有成功数。已有的错误计数、原因或部分结论不能被 COMPLETE 掩盖。
+func phaseIssue(p TaskPhaseSummary) string {
+	c := p.Coverage
+	switch {
+	case c.TimedOut > 0:
+		return "timeout"
+	case c.Failed > 0:
+		return "execution_error"
+	case c.Unconfirmed > 0:
+		return "unconfirmed"
+	case min(c.Input, c.Attempted, c.Succeeded, c.Failed, c.TimedOut, c.Unconfirmed, c.Uncovered, c.Skipped, p.Assets, p.Vulnerabilities) < 0,
+		c.Uncovered > 0, p.VulnerabilityConclusion == VulnerabilityConclusionPartiallyEvaluated:
+		return "coverage_incomplete"
+	}
+	if code := blockingWarning(p.ReasonCodes); code != "" {
+		return code
+	}
+	switch p.Status {
+	case TaskPhaseComplete:
+		if (p.VulnerabilityConclusion == VulnerabilityConclusionFindings && p.Vulnerabilities == 0) ||
+			(p.VulnerabilityConclusion == VulnerabilityConclusionNoFindings && p.Vulnerabilities > 0) {
+			return "finding_count_mismatch"
+		}
+		if (p.Phase == "poc" || p.Phase == "pocscan") && p.VulnerabilityConclusion == VulnerabilityConclusionNotEvaluated {
+			return "coverage_incomplete"
+		}
+		if c.Skipped > 0 || (c.Input > 0 && c.Input != c.Succeeded) || (c.Attempted > 0 && c.Attempted != c.Succeeded) {
+			return "coverage_incomplete"
+		}
+	case TaskPhaseSkippedNotApplicable:
+		return ""
+	case TaskPhaseFailed:
+		return "execution_error"
+	case TaskPhaseCanceled:
+		return "canceled"
+	case TaskPhasePartial, TaskPhaseUncovered:
+		return "coverage_incomplete"
+	default:
+		return "unknown_phase_status"
+	}
+	return ""
+}
+
+var informationalCodes = []string{"", "no_match", "not_http", "not_applicable", "template_no_match"}
+
+func blockingWarning(codes []string) string {
+	for _, code := range codes {
+		if !slices.Contains(informationalCodes, code) {
+			return code
+		}
+	}
+	return ""
+}
+
+// AggregateTaskScanSummary counts synthetic completion reports and checks
+// their failure signals without adding phase counts to the reported totals.
 func AggregateTaskScanSummary(currentStatus string, expectedReports int, phases map[string]TaskPhaseSummary) TaskScanSummary {
 	reported := 0
 	effectiveReported := 0
@@ -177,38 +231,26 @@ func AggregateTaskScanSummary(currentStatus string, expectedReports int, phases 
 	}
 
 	for _, phase := range phases {
-		if phase.Phase == "complete" || phase.Phase == "subtask_complete" {
-			continue
-		}
 		if !hasFinalTotals {
-			if phase.Assets > summary.Assets {
-				summary.Assets = phase.Assets
-			}
-			if phase.Vulnerabilities > summary.Vulnerabilities {
-				summary.Vulnerabilities = phase.Vulnerabilities
-			}
+			summary.Assets = max(summary.Assets, phase.Assets)
+		} else if phase.Vulnerabilities > summary.Vulnerabilities {
+			degraded = true
+			summary.WarningCodes = append(summary.WarningCodes, "finding_count_mismatch")
 		}
+		summary.Vulnerabilities = max(summary.Vulnerabilities, phase.Vulnerabilities)
 		usable := phase.UsableResults || phase.Assets > 0 || phase.Vulnerabilities > 0 || phase.Coverage.Succeeded > 0
-		switch phase.Status {
-		case TaskPhaseComplete, TaskPhaseSkippedNotApplicable:
-		case TaskPhaseFailed:
+		if phase.Status == TaskPhaseFailed && !usable {
+			failedWithoutResult = true
+		}
+		if issue := phaseIssue(phase); issue != "" {
 			degraded = true
-			if !usable {
-				failedWithoutResult = true
-			}
-		case TaskPhasePartial, TaskPhaseUncovered, TaskPhaseCanceled:
-			degraded = true
-		default:
-			degraded = true
-			summary.WarningCodes = append(summary.WarningCodes, "unknown_phase_status")
+			summary.WarningCodes = append(summary.WarningCodes, issue)
 		}
 		if phase.Phase == "poc" || phase.Phase == "pocscan" {
 			if phase.Status == TaskPhaseUncovered {
 				pocUncovered = true
 			}
-			if phase.Status == TaskPhaseComplete || phase.Status == TaskPhasePartial {
-				anyEvaluatedPOC = phase.Coverage.Succeeded > 0 || phase.VulnerabilityConclusion == VulnerabilityConclusionNoFindings || phase.Vulnerabilities > 0
-			}
+			anyEvaluatedPOC = anyEvaluatedPOC || assessedPhase(phase)
 		}
 		summary.WarningCodes = append(summary.WarningCodes, phase.ReasonCodes...)
 	}
@@ -221,10 +263,10 @@ func AggregateTaskScanSummary(currentStatus string, expectedReports int, phases 
 	}
 	if summary.Vulnerabilities > 0 {
 		summary.VulnerabilityConclusion = VulnerabilityConclusionFindings
-	} else if pocUncovered && anyEvaluatedPOC {
-		summary.VulnerabilityConclusion = VulnerabilityConclusionPartiallyEvaluated
-	} else if pocUncovered || missing {
+	} else if failedWithoutResult || missing || !anyEvaluatedPOC {
 		summary.VulnerabilityConclusion = VulnerabilityConclusionNotEvaluated
+	} else if degraded {
+		summary.VulnerabilityConclusion = VulnerabilityConclusionPartiallyEvaluated
 	} else {
 		summary.VulnerabilityConclusion = VulnerabilityConclusionNoFindings
 	}
@@ -232,7 +274,7 @@ func AggregateTaskScanSummary(currentStatus string, expectedReports int, phases 
 	switch {
 	case failedWithoutResult:
 		summary.Outcome = TaskStatusFailure
-	case degraded || pocUncovered:
+	case degraded:
 		summary.Outcome = TaskStatusPartial
 	default:
 		summary.Outcome = TaskStatusSuccess
@@ -279,10 +321,7 @@ func AppendCoverageHint(result string, summary TaskScanSummary) string {
 	}
 	incomplete := make([]string, 0)
 	for _, phase := range summary.Phases {
-		if phase.Phase == "complete" || phase.Phase == "subtask_complete" {
-			continue
-		}
-		if phase.Status != TaskPhaseComplete && phase.Status != TaskPhaseSkippedNotApplicable {
+		if phaseIssue(phase) != "" {
 			incomplete = append(incomplete, phase.Phase)
 		}
 	}
@@ -315,6 +354,11 @@ type TaskCompletionReconciliation struct {
 }
 
 type MainTask struct {
+	Archived                     bool                          `bson:"archived,omitempty" json:"archived"`
+	ArchiveChangeCount           bson.RawValue                 `bson:"archive_change_count,omitempty" json:"-"`
+	ArchiveChanges               bson.RawValue                 `bson:"archive_changes,omitempty" json:"-"`
+	DraftRevision                int64                         `bson:"draft_revision,omitempty" json:"-"`
+	TargetIDs                    []string                      `bson:"target_ids" json:"-"`
 	Id                           primitive.ObjectID            `bson:"_id,omitempty" json:"id"`
 	TaskId                       string                        `bson:"task_id" json:"taskId"`
 	Name                         string                        `bson:"name" json:"name"`
@@ -327,6 +371,7 @@ type MainTask struct {
 	DispatchGeneration           string                        `bson:"dispatch_generation,omitempty" json:"dispatchGeneration,omitempty"`
 	DispatchIntent               string                        `bson:"dispatch_intent,omitempty" json:"dispatchIntent,omitempty"`
 	DispatchCreateTime           *time.Time                    `bson:"dispatch_create_time,omitempty" json:"dispatchCreateTime,omitempty"`
+	ReportStartTime              *time.Time                    `bson:"report_start_time,omitempty" json:"-"`
 	DispatchReconcileAttemptTime *time.Time                    `bson:"dispatch_reconcile_attempt_time,omitempty" json:"-"`
 	ControlIntent                *TaskControlIntent            `bson:"control_intent,omitempty" json:"controlIntent,omitempty"`
 	CompletionReconciliation     *TaskCompletionReconciliation `bson:"completion_reconciliation,omitempty" json:"-"`
@@ -401,6 +446,7 @@ func NewMainTaskModel(db *mongo.Database) *MainTaskModel {
 
 	// 创建索引
 	indexes := []mongo.IndexModel{
+		{Keys: bson.D{{Key: "target_ids", Value: 1}, {Key: "update_time", Value: -1}, {Key: "_id", Value: -1}}},
 		{Keys: bson.D{{Key: "task_id", Value: 1}}, Options: options.Index().SetUnique(true)},
 		{Keys: bson.D{{Key: "status", Value: 1}}},
 		{Keys: bson.D{{Key: "create_time", Value: -1}}},
@@ -429,7 +475,7 @@ func NewMainTaskModel(db *mongo.Database) *MainTaskModel {
 		}},
 	}
 	if err := ensureIndexes(coll, indexes); err != nil {
-		logx.Errorf("[MainTaskModel] create indexes failed for %s: %v", coll.Name(), err)
+		logx.Errorf("[MainTaskModel] create indexes failed for %s: %T", coll.Name(), err)
 	}
 
 	return &MainTaskModel{
@@ -437,7 +483,25 @@ func NewMainTaskModel(db *mongo.Database) *MainTaskModel {
 	}
 }
 
+func registeredTargetIDs(target string) []string {
+	seen := map[string]bool{}
+	var ids []string
+	for _, token := range utils.SplitTargetTokens(target) {
+		kind, value, ok := utils.ParseScanTarget(token)
+		if !ok {
+			continue
+		}
+		id := EncodeTargetID(AssetTargetType(kind), value)
+		if !seen[id] {
+			ids = append(ids, id)
+			seen[id] = true
+		}
+	}
+	return ids
+}
+
 func (m *MainTaskModel) Insert(ctx context.Context, doc *MainTask) error {
+	doc.TargetIDs = registeredTargetIDs(doc.Target)
 	if doc.Id.IsZero() {
 		doc.Id = primitive.NewObjectID()
 	}
@@ -478,8 +542,20 @@ func (m *MainTaskModel) FindByTaskId(ctx context.Context, taskId string) (*MainT
 }
 
 func (m *MainTaskModel) Find(ctx context.Context, filter bson.M, page, pageSize int) ([]MainTask, error) {
+	return m.findPage(ctx, filter, page, pageSize, options.Find())
+}
+
+// FindRecordPage 仅供记录列表使用。归档审计信息只在读取单条详情时需要。
+func (m *MainTaskModel) FindRecordPage(ctx context.Context, filter bson.M, page, pageSize int) ([]MainTask, error) {
+	opts := options.Find().SetProjection(bson.M{
+		"archive_changes": 0, "archive_change_count": 0,
+		"archive_changed_by": 0, "archive_changed_at": 0,
+	})
+	return m.findPage(ctx, filter, page, pageSize, opts)
+}
+
+func (m *MainTaskModel) findPage(ctx context.Context, filter bson.M, page, pageSize int, opts *options.FindOptions) ([]MainTask, error) {
 	page, pageSize = NormalizePage(page, pageSize)
-	opts := options.Find()
 	if page > 0 && pageSize > 0 {
 		opts.SetSkip(int64((page - 1) * pageSize))
 		opts.SetLimit(int64(pageSize))
@@ -564,10 +640,42 @@ func (m *MainTaskModel) EstimatedCount(ctx context.Context) (int64, error) {
 	return m.coll.EstimatedDocumentCount(ctx)
 }
 
+// UpdateDraft 仅更新修订号匹配的未归档草稿，每次成功保存都会递增修订号。
+func (m *MainTaskModel) UpdateDraft(ctx context.Context, id primitive.ObjectID, revision int64, update bson.M) (bool, error) {
+	if revision < 0 {
+		return false, nil
+	}
+	if target, changed := update["target"].(string); changed {
+		update["target_ids"] = registeredTargetIDs(target)
+	}
+	update["update_time"] = time.Now()
+	filter := bson.M{"_id": id, "status": TaskStatusCreated, "archived": bson.M{"$ne": true}}
+	// 防止读取后元数据损坏。普通相等条件也会匹配数组元素和数值相同的其他类型。
+	filter["$expr"] = bson.M{"$and": bson.A{
+		bson.M{"$eq": bson.A{bson.M{"$type": "$status"}, "string"}},
+		bson.M{"$in": bson.A{bson.M{"$type": "$archived"}, bson.A{"bool", "missing"}}},
+		bson.M{"$in": bson.A{bson.M{"$type": "$draft_revision"}, bson.A{"int", "long", "missing"}}},
+	}}
+	if revision == 0 {
+		// 旧文档没有修订号，首次保存时由 $inc 创建该字段。
+		filter["$or"] = bson.A{bson.M{"draft_revision": int64(0)}, bson.M{"draft_revision": bson.M{"$exists": false}}}
+	} else {
+		filter["draft_revision"] = revision
+	}
+	result, err := m.coll.UpdateOne(ctx, filter, bson.M{"$set": update, "$inc": bson.M{"draft_revision": int64(1)}})
+	if err != nil {
+		return false, err
+	}
+	return result.MatchedCount == 1 && result.ModifiedCount == 1, nil
+}
+
 func (m *MainTaskModel) Update(ctx context.Context, id string, update bson.M) error {
 	oid, err := primitive.ObjectIDFromHex(id)
 	if err != nil {
 		return err
+	}
+	if target, changed := update["target"].(string); changed {
+		update["target_ids"] = registeredTargetIDs(target)
 	}
 	update["update_time"] = time.Now()
 	_, err = m.coll.UpdateOne(ctx, bson.M{"_id": oid}, bson.M{"$set": update})
@@ -578,14 +686,15 @@ func (m *MainTaskModel) Update(ctx context.Context, id string, update bson.M) er
 }
 
 // mapTaskStatusToScanStatus 主任务状态 → 资产空间搜索的目标扫描状态
-// （与 assettargetlistlogic 懒同步的 mapTaskStatusToScan 保持同一口径）
 func mapTaskStatusToScanStatus(status string) string {
 	switch status {
 	case TaskStatusCreated, TaskStatusPending, TaskStatusPaused:
 		return "pending"
 	case TaskStatusStarted:
 		return "in_progress"
-	case TaskStatusSuccess, TaskStatusPartial:
+	case TaskStatusPartial:
+		return "partial"
+	case TaskStatusSuccess, TaskStatusLegacyCompleted:
 		return "completed"
 	case TaskStatusFailure:
 		return "failed"
@@ -634,6 +743,9 @@ func (m *MainTaskModel) UpdateWithResult(ctx context.Context, id string, update 
 	if err != nil {
 		return nil, err
 	}
+	if target, changed := update["target"].(string); changed {
+		update["target_ids"] = registeredTargetIDs(target)
+	}
 	update["update_time"] = time.Now()
 	result, err := m.coll.UpdateOne(ctx, bson.M{"_id": oid}, bson.M{"$set": update})
 	if err == nil {
@@ -672,6 +784,9 @@ func (m *MainTaskModel) BatchDelete(ctx context.Context, ids []string) (int64, e
 
 // UpdateByTaskId 根据 taskId 更新任务
 func (m *MainTaskModel) UpdateByTaskId(ctx context.Context, taskId string, update bson.M) error {
+	if target, changed := update["target"].(string); changed {
+		update["target_ids"] = registeredTargetIDs(target)
+	}
 	update["update_time"] = time.Now()
 	_, err := m.coll.UpdateOne(ctx, bson.M{"task_id": taskId}, bson.M{"$set": update})
 	return err
@@ -867,11 +982,9 @@ func (m *MainTaskModel) FinalizeFromScanSummary(ctx context.Context, id string) 
 		return nil, false, err
 	}
 	if res.ModifiedCount > 0 {
-		scanStatus := "completed"
-		if summary.Outcome == TaskStatusFailure {
-			scanStatus = "failed"
-		}
+		scanStatus := mapTaskStatusToScanStatus(summary.Outcome)
 		m.syncScanStatusToTargets(ctx, task.Target, scanStatus)
+		m.recordCompletedReport(ctx, id, task.DispatchGeneration, summary.Outcome)
 	}
 	return &summary, res.ModifiedCount > 0, nil
 }
@@ -1142,18 +1255,34 @@ func (m *TaskProfileModel) Insert(ctx context.Context, doc *TaskProfile) error {
 	return err
 }
 
-func (m *TaskProfileModel) Update(ctx context.Context, id string, doc *TaskProfile) error {
-	oid, err := primitive.ObjectIDFromHex(id)
-	if err != nil {
-		return err
+func (p *TaskProfile) ManagementRestricted() bool {
+	return PrivateSetting(p.Name) || PrivateSetting(p.Description) || RestrictedConfig(p.Config)
+}
+
+// 比较原字段本身，兼容缺失的可选字段，并将用户内容作为字面量处理。
+func storedFieldEquals(field string, fallback, old any) bson.M {
+	value := bson.M{"$ifNull": bson.A{"$" + field, fallback}}
+	return bson.M{"$eq": bson.A{value, bson.M{"$literal": old}}}
+}
+
+func (m *TaskProfileModel) Update(ctx context.Context, current, doc *TaskProfile) error {
+	if current == nil || current.Id.IsZero() || current.ManagementRestricted() {
+		return mongo.ErrNoDocuments
 	}
+	filter := bson.M{"_id": current.Id, "$expr": bson.M{"$and": bson.A{
+		storedFieldEquals("name", "", current.Name), storedFieldEquals("description", "", current.Description),
+		storedFieldEquals("config", "", current.Config), storedFieldEquals("update_time", time.Time{}, current.UpdateTime),
+	}}}
 	update := bson.M{
 		"name":        doc.Name,
 		"description": doc.Description,
 		"config":      doc.Config,
-		"update_time": time.Now(),
+		"update_time": nextRecordTime(current.UpdateTime),
 	}
-	_, err = m.coll.UpdateOne(ctx, bson.M{"_id": oid}, bson.M{"$set": update})
+	result, err := m.coll.UpdateOne(ctx, filter, bson.M{"$set": update}, options.Update().SetCollation(&options.Collation{Locale: "simple"}))
+	if err == nil && result.MatchedCount == 0 {
+		return mongo.ErrNoDocuments
+	}
 	return err
 }
 
@@ -1162,6 +1291,9 @@ func (m *TaskProfileModel) Delete(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	_, err = m.coll.DeleteOne(ctx, bson.M{"_id": oid})
+	result, err := m.coll.DeleteOne(ctx, bson.M{"_id": oid})
+	if err == nil && result.DeletedCount == 0 {
+		return mongo.ErrNoDocuments
+	}
 	return err
 }

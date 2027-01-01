@@ -2,6 +2,7 @@ package model
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"time"
 
@@ -179,6 +180,38 @@ func (m *HttpServiceModel) GetConfig(ctx context.Context) (*HttpServiceConfig, e
 		}, nil
 	}
 	return &config, err
+}
+
+// SeedBuiltins 保留旧库的端口设置和映射，只补充尚未初始化的记录。
+func (m *HttpServiceModel) SeedBuiltins(ctx context.Context, config HttpServiceConfig, mappings []HttpServiceMapping) (int, error) {
+	now := time.Now()
+	if len(config.HttpPorts)+len(config.HttpsPorts)+len(config.NonHttpPorts) > 0 {
+		config.CreateTime, config.UpdateTime = now, now
+		if _, err := seedBuiltins(ctx, m.configColl, []builtinSeed{{"global", bson.M{}, &config, &config.Id}}); err != nil {
+			return 0, err
+		}
+	}
+	existing, err := m.GetMappings(ctx)
+	if err != nil {
+		return 0, err
+	}
+	// 旧映射可能保留大小写，不能再插入一个小写副本。
+	names := make(map[string]string, len(existing))
+	for _, item := range existing {
+		names[strings.ToLower(item.ServiceName)] = item.ServiceName
+	}
+	seeds := make([]builtinSeed, 0, len(mappings))
+	for _, item := range mappings {
+		item.CreateTime, item.UpdateTime = now, now
+		name := item.ServiceName
+		if old, ok := names[name]; ok {
+			name = old
+		}
+		seeds = append(seeds, builtinSeed{item.ServiceName, bson.M{"service_name": name}, &item, &item.Id})
+	}
+	inserted, err := seedBuiltins(ctx, m.mappingColl, seeds)
+	m.RefreshCache(ctx)
+	return inserted, err
 }
 
 // SaveConfig 保存HTTP服务配置

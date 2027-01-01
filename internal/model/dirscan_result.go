@@ -2,6 +2,7 @@ package model
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"github.com/zeromicro/go-zero/core/logx"
@@ -34,23 +35,19 @@ type DirScanResult struct {
 	UpdateTime    time.Time          `bson:"update_time" json:"updateTime"`
 	ScanTime      time.Time          `bson:"scan_time,omitempty" json:"scanTime,omitempty"`
 	Version       int64              `bson:"version,omitempty" json:"version,omitempty"`
-
-	// AI研判字段
-	AIStatus     string    `bson:"ai_status,omitempty" json:"aiStatus,omitempty"`
-	AIResult     string    `bson:"ai_result,omitempty" json:"aiResult,omitempty"`
-	AIAnalyzedAt time.Time `bson:"ai_analyzed_at,omitempty" json:"aiAnalyzedAt,omitempty"`
-	AIReason     string    `bson:"ai_reason,omitempty" json:"aiReason,omitempty"`
 }
 
 // DirScanResultModel 目录扫描结果模型
 type DirScanResultModel struct {
-	coll *mongo.Collection
+	coll        *mongo.Collection
+	indexMu     sync.Mutex
+	ledgerReady bool
 }
 
-// dirScanResultIndexes url 刻意用非唯一索引：UpsertMany 按 url 过滤的 upsert 已保证逻辑去重，
-// 唯一索引会因存量重复数据创建失败导致索引永远缺失（写路径退化为全表扫描）。
+// 保留普通 URL 查询索引，覆盖旧库可能重复的行。
 var dirScanResultIndexes = []mongo.IndexModel{
 	{Keys: bson.D{{Key: "main_task_id", Value: 1}}},
+	{Keys: bson.D{{Key: "report_pending.main_task_id", Value: 1}}},
 	{Keys: bson.D{{Key: "authority", Value: 1}}},
 	{Keys: bson.D{{Key: "url", Value: 1}}},
 	{Keys: bson.D{{Key: "create_time", Value: -1}}},
@@ -63,7 +60,6 @@ var dirScanResultIndexes = []mongo.IndexModel{
 	}},
 	{Keys: bson.D{{Key: "scan_time", Value: -1}}},
 	{Keys: bson.D{{Key: "version", Value: 1}}},
-	{Keys: bson.D{{Key: "ai_status", Value: 1}}},
 	{Keys: bson.D{{Key: "status_code", Value: 1}}},
 }
 
@@ -71,7 +67,7 @@ var dirScanResultIndexes = []mongo.IndexModel{
 func NewDirScanResultModel(db *mongo.Database) *DirScanResultModel {
 	coll := db.Collection("dirscan_result")
 	if err := ensureIndexes(coll, dirScanResultIndexes); err != nil {
-		logx.Errorf("[DirScanResultModel] ensureIndexes failed for %s: %v", coll.Name(), err)
+		logx.Errorf("[DirScanResultModel] ensureIndexes failed for %s: %T", coll.Name(), err)
 	}
 	return &DirScanResultModel{
 		coll: coll,
@@ -86,6 +82,26 @@ func (m *DirScanResultModel) Collection() *mongo.Collection {
 // EnsureIndexes 创建索引
 func (m *DirScanResultModel) EnsureIndexes(ctx context.Context) error {
 	_, err := m.coll.Indexes().CreateMany(ctx, dirScanResultIndexes)
+	if err != nil {
+		return err
+	}
+	return m.ensureLedgerIndex(ctx)
+}
+
+// 只约束新建台账。索引键与 upsert 等值条件一致，MongoDB 可重试并发首写。
+// 同名索引定义冲突不能被通用查询索引的容错逻辑忽略。
+func (m *DirScanResultModel) ensureLedgerIndex(ctx context.Context) error {
+	m.indexMu.Lock()
+	defer m.indexMu.Unlock()
+	if m.ledgerReady {
+		return nil
+	}
+	_, err := m.coll.Indexes().CreateOne(ctx, mongo.IndexModel{
+		Keys: bson.D{{Key: "url", Value: -1}},
+		Options: options.Index().SetName("directory_ledger_url").SetUnique(true).
+			SetPartialFilterExpression(bson.M{"ledger_unique": true}),
+	})
+	m.ledgerReady = err == nil
 	return err
 }
 
@@ -141,13 +157,25 @@ func (m *DirScanResultModel) InsertMany(ctx context.Context, docs []*DirScanResu
 	return err
 }
 
-// Upsert 插入或更新（基于URL去重）。
-// 注意：request/response 在重复扫描时更新，但 AI 研判字段（ai_*）不覆盖，保护人工/AI 标注结果。
-func (m *DirScanResultModel) Upsert(ctx context.Context, doc *DirScanResult) error {
-	if doc.Id.IsZero() {
-		doc.Id = primitive.NewObjectID()
+// 只保留白名单字段，原始请求、响应及研判内容均不进入待留证数据。
+// 释放暂存时也用同一份字段核对已提交的快照。
+func directoryReportFields(doc *DirScanResult, observed time.Time) bson.M {
+	return bson.M{
+		"create_time": observed, "authority": doc.Authority, "url": doc.URL, "path": doc.Path,
+		"status_code": doc.StatusCode, "content_length": doc.ContentLength,
+		"content_type": doc.ContentType, "title": doc.Title,
 	}
-	now := time.Now()
+}
+
+// 同一个 URL 只有一条台账。终态留证之前，为每个任务原子保留最近一次的报告字段。
+func directoryUpdate(doc *DirScanResult, now time.Time, batch bool) mongo.Pipeline {
+	id := doc.Id
+	if batch {
+		id = primitive.NewObjectID()
+	} else if id.IsZero() {
+		id = primitive.NewObjectID()
+		doc.Id = id
+	}
 	if doc.CreateTime.IsZero() {
 		doc.CreateTime = now
 	}
@@ -158,43 +186,55 @@ func (m *DirScanResultModel) Upsert(ctx context.Context, doc *DirScanResult) err
 		doc.Version = 1
 	}
 
-	filter := bson.M{"url": doc.URL}
-	update := bson.M{
-		"$set": bson.M{
-			"main_task_id":   doc.MainTaskId,
-			"authority":      doc.Authority,
-			"host":           doc.Host,
-			"port":           doc.Port,
-			"path":           doc.Path,
-			"status_code":    doc.StatusCode,
-			"content_length": doc.ContentLength,
-			"content_type":   doc.ContentType,
-			"title":          doc.Title,
-			"redirect_url":   doc.RedirectURL,
-			"content_words":  doc.ContentWords,
-			"content_lines":  doc.ContentLines,
-			"duration":       doc.Duration,
-			"scan_time":      doc.ScanTime,
-			"version":        doc.Version,
-			"update_time":    now,
-			// request/response 大字段随扫描结果更新
-			"request":  doc.Request,
-			"response": doc.Response,
-		},
-		"$setOnInsert": bson.M{
-			"_id":         doc.Id,
-			"create_time": doc.CreateTime,
-		},
+	initial := bson.M{"_id": id, "create_time": doc.CreateTime}
+	latest := bson.M{
+		"main_task_id": doc.MainTaskId, "scan_time": doc.ScanTime, "update_time": now, "version": doc.Version,
+		"status_code": doc.StatusCode, "content_length": doc.ContentLength, "content_type": doc.ContentType,
+		"title": doc.Title, "redirect_url": doc.RedirectURL, "content_words": doc.ContentWords,
+		"content_lines": doc.ContentLines, "duration": doc.Duration, "request": doc.Request, "response": doc.Response,
 	}
+	// 保留原有批量写入的首次归属字段与单条更新语义。
+	identity := latest
+	if batch {
+		identity = initial
+	}
+	identity["authority"], identity["host"], identity["port"], identity["path"] = doc.Authority, doc.Host, doc.Port, doc.Path
+
+	isInsert := bson.M{"$eq": bson.A{bson.M{"$type": "$_id"}, "missing"}}
+	merge := bson.A{
+		bson.M{"$literal": initial}, "$$ROOT", bson.M{"$literal": latest},
+		bson.M{"$cond": bson.A{isInsert, bson.M{"ledger_unique": true}, bson.M{}}},
+	}
+	if doc.MainTaskId != "" {
+		observation := directoryReportFields(doc, doc.ScanTime)
+		observation["main_task_id"] = doc.MainTaskId
+		others := bson.M{"$filter": bson.M{
+			"input": bson.M{"$ifNull": bson.A{"$report_pending", bson.A{}}},
+			"cond":  bson.M{"$ne": bson.A{"$$this.main_task_id", bson.M{"$literal": doc.MainTaskId}}},
+		}}
+		merge = append(merge, bson.M{"report_pending": bson.M{"$concatArrays": bson.A{bson.M{"$literal": bson.A{observation}}, others}}})
+	}
+	return mongo.Pipeline{{{Key: "$replaceWith", Value: bson.M{"$mergeObjects": merge}}}}
+}
+
+// Upsert 插入或更新（基于URL去重），保留已有研判字段。
+func (m *DirScanResultModel) Upsert(ctx context.Context, doc *DirScanResult) error {
+	if err := m.ensureLedgerIndex(ctx); err != nil {
+		return err
+	}
+	filter := bson.M{"url": doc.URL}
 	opts := options.Update().SetUpsert(true)
-	_, err := m.coll.UpdateOne(ctx, filter, update, opts)
+	_, err := m.coll.UpdateOne(ctx, filter, directoryUpdate(doc, time.Now(), false), opts)
 	return err
 }
 
-// UpsertMany 批量 upsert：基于URL去重，重复扫描刷新update_time，AI研判字段不被覆盖。
+// UpsertMany 基于 URL 去重，重复扫描刷新 update_time。
 func (m *DirScanResultModel) UpsertMany(ctx context.Context, docs []*DirScanResult) error {
 	if len(docs) == 0 {
 		return nil
+	}
+	if err := m.ensureLedgerIndex(ctx); err != nil {
+		return err
 	}
 	now := time.Now()
 	const batchSize = 200
@@ -207,45 +247,9 @@ func (m *DirScanResultModel) UpsertMany(ctx context.Context, docs []*DirScanResu
 
 		var models []mongo.WriteModel
 		for _, doc := range batch {
-			if doc.CreateTime.IsZero() {
-				doc.CreateTime = now
-			}
-			if doc.ScanTime.IsZero() {
-				doc.ScanTime = now
-			}
-			if doc.Version == 0 {
-				doc.Version = 1
-			}
-
-			filter := bson.M{"url": doc.URL}
-			setOnInsert := bson.M{
-				"_id":          primitive.NewObjectID(),
-				"main_task_id": doc.MainTaskId,
-				"create_time":  doc.CreateTime,
-				"authority":    doc.Authority,
-				"host":         doc.Host,
-				"port":         doc.Port,
-				"path":         doc.Path,
-			}
-			set := bson.M{
-				"update_time":    now,
-				"scan_time":      doc.ScanTime,
-				"version":        doc.Version,
-				"status_code":    doc.StatusCode,
-				"content_length": doc.ContentLength,
-				"content_type":   doc.ContentType,
-				"title":          doc.Title,
-				"redirect_url":   doc.RedirectURL,
-				"content_words":  doc.ContentWords,
-				"content_lines":  doc.ContentLines,
-				"duration":       doc.Duration,
-				"request":        doc.Request,
-				"response":       doc.Response,
-			}
-			update := bson.M{"$setOnInsert": setOnInsert, "$set": set}
 			model := mongo.NewUpdateOneModel().
-				SetFilter(filter).
-				SetUpdate(update).
+				SetFilter(bson.M{"url": doc.URL}).
+				SetUpdate(directoryUpdate(doc, now, true)).
 				SetUpsert(true)
 			models = append(models, model)
 		}
@@ -297,7 +301,7 @@ func (m *DirScanResultModel) FindByFilterWithSortAndProjection(ctx context.Conte
 	case "duration":
 		opts.SetSort(bson.D{{Key: "duration", Value: sortValue}, {Key: "create_time", Value: -1}})
 	default:
-		opts.SetSort(bson.D{{Key: "create_time", Value: -1}})
+		opts.SetSort(bson.D{{Key: "create_time", Value: -1}, {Key: "_id", Value: -1}})
 	}
 
 	cursor, err := m.coll.Find(ctx, filter, opts)
@@ -341,28 +345,26 @@ func (m *DirScanResultModel) FindByTaskId(ctx context.Context, taskId string) ([
 	return m.FindByFilter(ctx, bson.M{"main_task_id": taskId}, 0, 0)
 }
 
+var ErrInvalidDirectoryIDs = ErrInvalidRecordIDs
+
 // Delete 删除单条记录
 func (m *DirScanResultModel) Delete(ctx context.Context, id string) error {
 	oid, err := primitive.ObjectIDFromHex(id)
-	if err != nil {
-		return err
+	if err != nil || oid.IsZero() {
+		return ErrInvalidDirectoryIDs
 	}
-	_, err = m.coll.DeleteOne(ctx, bson.M{"_id": oid})
+	result, err := m.coll.DeleteOne(ctx, bson.M{"_id": oid})
+	if err == nil && result.DeletedCount == 0 {
+		return mongo.ErrNoDocuments
+	}
 	return err
 }
 
-// DeleteByIds 批量删除
+// DeleteByIds 在写入前校验整批编号。已不存在的记录不计入实际删除数。
 func (m *DirScanResultModel) DeleteByIds(ctx context.Context, ids []string) (int64, error) {
-	var oids []primitive.ObjectID
-	for _, id := range ids {
-		oid, err := primitive.ObjectIDFromHex(id)
-		if err != nil {
-			continue
-		}
-		oids = append(oids, oid)
-	}
-	if len(oids) == 0 {
-		return 0, nil
+	oids, err := ParseRecordIDs(ids)
+	if err != nil {
+		return 0, err
 	}
 	result, err := m.coll.DeleteMany(ctx, bson.M{"_id": bson.M{"$in": oids}})
 	if err != nil {
@@ -433,87 +435,4 @@ func (m *DirScanResultModel) Stat(ctx context.Context) (map[string]int64, error)
 		}
 	}
 	return stat, nil
-}
-
-// UpdateAIResult 回写单条AI研判结果
-func (m *DirScanResultModel) UpdateAIResult(ctx context.Context, id string, status, result, reason string, analyzedAt time.Time) error {
-	oid, err := primitive.ObjectIDFromHex(id)
-	if err != nil {
-		return err
-	}
-	_, err = m.coll.UpdateOne(ctx, bson.M{"_id": oid}, bson.M{"$set": bson.M{
-		"ai_status":      status,
-		"ai_result":      result,
-		"ai_reason":      reason,
-		"ai_analyzed_at": analyzedAt,
-		"update_time":    analyzedAt,
-	}})
-	return err
-}
-
-// FindPendingForAnalysis 拉取待研判数据（ai_status != "completed"）
-func (m *DirScanResultModel) FindPendingForAnalysis(ctx context.Context, limit int64) ([]*DirScanResult, error) {
-	filter := bson.M{"ai_status": bson.M{"$ne": "completed"}}
-	opts := options.Find().SetSort(bson.D{{Key: "create_time", Value: -1}})
-	if limit > 0 {
-		opts.SetLimit(limit)
-	}
-	cursor, err := m.coll.Find(ctx, filter, opts)
-	if err != nil {
-		return nil, err
-	}
-	defer cursor.Close(ctx)
-	var docs []*DirScanResult
-	if err = cursor.All(ctx, &docs); err != nil {
-		return nil, err
-	}
-	return docs, nil
-}
-
-// FindPendingByFilter 按自定义过滤条件拉取待研判数据（自动加上 ai_status != completed）
-func (m *DirScanResultModel) FindPendingByFilter(ctx context.Context, filter bson.M, limit int64) ([]*DirScanResult, error) {
-	filter["ai_status"] = bson.M{"$ne": "completed"}
-	opts := options.Find().SetSort(bson.D{{Key: "create_time", Value: -1}})
-	if limit > 0 {
-		opts.SetLimit(limit)
-	}
-	cursor, err := m.coll.Find(ctx, filter, opts)
-	if err != nil {
-		return nil, err
-	}
-	defer cursor.Close(ctx)
-	var docs []*DirScanResult
-	if err = cursor.All(ctx, &docs); err != nil {
-		return nil, err
-	}
-	return docs, nil
-}
-
-// FindPendingByIds 按ID列表拉取待研判数据（自动过滤已完成的）
-func (m *DirScanResultModel) FindPendingByIds(ctx context.Context, ids []string) ([]*DirScanResult, error) {
-	oids := make([]primitive.ObjectID, 0, len(ids))
-	for _, id := range ids {
-		oid, err := primitive.ObjectIDFromHex(id)
-		if err == nil {
-			oids = append(oids, oid)
-		}
-	}
-	if len(oids) == 0 {
-		return nil, nil
-	}
-	filter := bson.M{
-		"_id":       bson.M{"$in": oids},
-		"ai_status": bson.M{"$ne": "completed"},
-	}
-	opts := options.Find().SetSort(bson.D{{Key: "create_time", Value: -1}})
-	cursor, err := m.coll.Find(ctx, filter, opts)
-	if err != nil {
-		return nil, err
-	}
-	defer cursor.Close(ctx)
-	var docs []*DirScanResult
-	if err = cursor.All(ctx, &docs); err != nil {
-		return nil, err
-	}
-	return docs, nil
 }

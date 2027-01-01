@@ -2,33 +2,13 @@ package model
 
 import (
 	"context"
-	"os"
 	"testing"
 	"time"
 
-	"go.mongodb.org/mongo-driver/bson"
-	"go.mongodb.org/mongo-driver/mongo"
-	"go.mongodb.org/mongo-driver/mongo/options"
-)
+	"cscan/pkg/testdb"
 
-// newTestVulModel 仅在设置了 CSCAN_TEST_MONGO_URI 时连接真实库；否则测试 skip。
-func newTestVulModel(t *testing.T) (*VulModel, func()) {
-	uri := os.Getenv("CSCAN_TEST_MONGO_URI")
-	if uri == "" {
-		t.Skip("CSCAN_TEST_MONGO_URI not set, skip Vul DB test")
-	}
-	ctx := context.Background()
-	client, err := mongo.Connect(ctx, options.Client().ApplyURI(uri))
-	if err != nil {
-		t.Fatalf("mongo connect failed: %v", err)
-	}
-	db := client.Database("cscan_test_vul_" + t.Name())
-	cleanup := func() {
-		_ = db.Drop(ctx)
-		_ = client.Disconnect(ctx)
-	}
-	return NewVulModel(db), cleanup
-}
+	"go.mongodb.org/mongo-driver/bson"
+)
 
 // TestShouldResurrect 纯逻辑单测：仅 fixed 应复活为 open（T1.3）。
 func TestShouldResurrect(t *testing.T) {
@@ -50,8 +30,7 @@ func TestShouldResurrect(t *testing.T) {
 
 // TestVul_UpsertResurrectsFixed 验证修复态漏洞被再次扫到时自动回到 open 并清空 fixed_at。
 func TestVul_UpsertResurrectsFixed(t *testing.T) {
-	m, cleanup := newTestVulModel(t)
-	defer cleanup()
+	m := NewVulModel(testdb.Open(t))
 	ctx := context.Background()
 
 	doc := &Vul{
@@ -66,6 +45,13 @@ func TestVul_UpsertResurrectsFixed(t *testing.T) {
 	}
 	if _, err := m.Upsert(ctx, doc); err != nil {
 		t.Fatalf("first upsert failed: %v", err)
+	}
+	rows, err := m.Find(ctx, bson.M{"host": doc.Host}, 0, 0)
+	if err != nil || len(rows) != 1 || rows[0].Status != VulStatusOpen {
+		t.Fatalf("expected a new open record: %v", err)
+	}
+	if n, err := m.MarkFixed(ctx, []string{rows[0].Id.Hex()}, VulFixSourceManual); err != nil || n != 1 {
+		t.Fatalf("prepare fixed record: changed=%d err=%v", n, err)
 	}
 	// 复扫：同 key 再次 upsert（模拟修复后又复现）
 	if _, err := m.Upsert(ctx, doc); err != nil {
@@ -88,8 +74,7 @@ func TestVul_UpsertResurrectsFixed(t *testing.T) {
 
 // TestVul_MarkAndAggregateStatus 验证批量标记与按状态聚合计数一致。
 func TestVul_MarkAndAggregateStatus(t *testing.T) {
-	m, cleanup := newTestVulModel(t)
-	defer cleanup()
+	m := NewVulModel(testdb.Open(t))
 	ctx := context.Background()
 
 	docs := []*Vul{
@@ -97,18 +82,24 @@ func TestVul_MarkAndAggregateStatus(t *testing.T) {
 		{Host: "b.com", Port: 80, PocFile: "p", Url: "http://b.com", Severity: "low", Status: VulStatusFixed},
 		{Host: "c.com", Port: 80, PocFile: "p", Url: "http://c.com", Severity: "info", Status: VulStatusIgnored},
 	}
-	for _, d := range docs {
+	var firstID string
+	for i, d := range docs {
+		want := d.Status
 		if _, err := m.Upsert(ctx, d); err != nil {
 			t.Fatalf("upsert failed: %v", err)
 		}
-	}
-	// 取第一个文档 id 并标记为 fixed
-	var firstID string
-	if v, err := m.Find(ctx, bson.M{"host": "a.com", "port": 80}, 0, 0); err == nil && len(v) > 0 {
-		firstID = v[0].Id.Hex()
-	}
-	if firstID == "" {
-		t.Fatal("cannot find first doc id")
+		rows, err := m.Find(ctx, bson.M{"host": d.Host}, 0, 0)
+		if err != nil || len(rows) != 1 || rows[0].Status != VulStatusOpen {
+			t.Fatalf("new record %d must start open: %v", i, err)
+		}
+		id := rows[0].Id.Hex()
+		if i == 0 {
+			firstID = id
+			continue
+		}
+		if n, err := m.changeResolution(ctx, []string{id}, want, VulFixSourceManual); err != nil || n != 1 {
+			t.Fatalf("prepare %s: changed=%d err=%v", want, n, err)
+		}
 	}
 	if _, err := m.MarkFixed(ctx, []string{firstID}, VulFixSourceManual); err != nil {
 		t.Fatalf("MarkFixed failed: %v", err)

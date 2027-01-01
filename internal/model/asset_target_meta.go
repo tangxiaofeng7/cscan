@@ -29,38 +29,44 @@ const (
 // _id 编码为 "{type}:{value}"，例如 "domain:example.com" / "ip:1.2.3.4"，
 // 保证 (type, value) 全局唯一且 IP/主域名严格分开。
 type AssetTargetMeta struct {
-	Id                    string    `bson:"_id" json:"id"`
-	TargetType            string    `bson:"target_type" json:"targetType"`
-	TargetValue           string    `bson:"target_value" json:"targetValue"`
-	Labels                []string  `bson:"labels,omitempty" json:"labels"`
-	Memo                  string    `bson:"memo,omitempty" json:"memo"`
-	ColorTag              string    `bson:"color_tag,omitempty" json:"colorTag"`
-	LastScanTime          time.Time `bson:"last_scan_time,omitempty" json:"lastScanTime"`
-	FirstSeenTime         time.Time `bson:"first_seen_time,omitempty" json:"firstSeenTime"`
-	TaskCount             int       `bson:"task_count,omitempty" json:"taskCount"`
-	ScanStatus            string    `bson:"scan_status,omitempty" json:"scanStatus,omitempty"`     // pending/in_progress/completed/failed/cancelled
-	Source                string    `bson:"source,omitempty" json:"source,omitempty"`             // MANUAL/INTERNAL_NETWORK/integration name
-	InternalNetworkId     string    `bson:"internal_network_id,omitempty" json:"internalNetworkId,omitempty"`
-	TotalAssetServices    int       `bson:"total_asset_services,omitempty" json:"totalAssetServices,omitempty"`
-	CreateTime            time.Time `bson:"create_time" json:"createTime"`
-	UpdateTime            time.Time `bson:"update_time" json:"updateTime"`
+	RelatedTaskStatus    string                 `bson:"related_task_status,omitempty" json:"relatedTaskStatus,omitempty"`
+	Archived             bool                   `bson:"archived,omitempty" json:"archived"`
+	Registration         *InventoryRegistration `bson:"registration,omitempty" json:"registration,omitempty"`
+	RegistrationRevision int64                  `bson:"registration_revision,omitempty" json:"registrationRevision"`
+	SnapshotAt           map[string]time.Time   `bson:"snapshot_at,omitempty" json:"-"`
+	SnapshotFailed       map[string]bool        `bson:"snapshot_failed,omitempty" json:"-"`
+	Id                   string                 `bson:"_id" json:"id"`
+	TargetType           string                 `bson:"target_type" json:"targetType"`
+	TargetValue          string                 `bson:"target_value" json:"targetValue"`
+	Labels               []string               `bson:"labels,omitempty" json:"labels"`
+	Memo                 string                 `bson:"memo,omitempty" json:"memo"`
+	ColorTag             string                 `bson:"color_tag,omitempty" json:"colorTag"`
+	LastScanTime         time.Time              `bson:"last_scan_time,omitempty" json:"lastScanTime"`
+	FirstSeenTime        time.Time              `bson:"first_seen_time,omitempty" json:"firstSeenTime"`
+	TaskCount            int                    `bson:"task_count,omitempty" json:"taskCount"`
+	ScanStatus           string                 `bson:"scan_status,omitempty" json:"scanStatus,omitempty"` // pending/in_progress/completed/failed/cancelled
+	Source               string                 `bson:"source,omitempty" json:"source,omitempty"`          // MANUAL/INTERNAL_NETWORK/integration name
+	InternalNetworkId    string                 `bson:"internal_network_id,omitempty" json:"internalNetworkId,omitempty"`
+	TotalAssetServices   int                    `bson:"total_asset_services,omitempty" json:"totalAssetServices,omitempty"`
+	CreateTime           time.Time              `bson:"create_time" json:"createTime"`
+	UpdateTime           time.Time              `bson:"update_time" json:"updateTime"`
 
 	// Phase 4 denormalize 字段：list 行内联 exposure/risk 气泡。
 	// risk_updated_at 控制是否需要懒回填（>maxAge 或零值即转 detail 实时算并写回）。
-	ExposureSubdomains    int       `bson:"exp_subdomains,omitempty" json:"expSubdomains,omitempty"`
-	ExposureIps           int       `bson:"exp_ips,omitempty"        json:"expIps,omitempty"`
-	ExposurePorts         int       `bson:"exp_ports,omitempty"      json:"expPorts,omitempty"`
-	ExposureSites         int       `bson:"exp_sites,omitempty"      json:"expSites,omitempty"`
-	ExposureIcons         int       `bson:"exp_icons,omitempty"      json:"expIcons,omitempty"`
-	ExposureApps          int       `bson:"exp_apps,omitempty"       json:"expApps,omitempty"`
-	ExposureDirs          int       `bson:"exp_dirs,omitempty"       json:"expDirs,omitempty"`
-	ExposureJs            int       `bson:"exp_js,omitempty"         json:"expJs,omitempty"`
-	ExposureScreenshots   int       `bson:"exp_screenshots,omitempty" json:"expScreenshots,omitempty"`
-	RiskSensitiveInfo     int       `bson:"risk_sensitive_info,omitempty" json:"riskSensitiveInfo,omitempty"`
-	RiskSensitiveDir      int       `bson:"risk_sensitive_dir,omitempty"  json:"riskSensitiveDir,omitempty"`
-	RiskVulnHigh          int       `bson:"risk_vuln_high,omitempty"      json:"riskVulnHigh,omitempty"`
-	RiskVulnTotal         int       `bson:"risk_vuln_total,omitempty"     json:"riskVulnTotal,omitempty"`
-	RiskUpdatedAt         time.Time `bson:"risk_updated_at,omitempty"      json:"riskUpdatedAt,omitempty"`
+	ExposureSubdomains  int       `bson:"exp_subdomains,omitempty" json:"expSubdomains,omitempty"`
+	ExposureIps         int       `bson:"exp_ips,omitempty"        json:"expIps,omitempty"`
+	ExposurePorts       int       `bson:"exp_ports,omitempty"      json:"expPorts,omitempty"`
+	ExposureSites       int       `bson:"exp_sites,omitempty"      json:"expSites,omitempty"`
+	ExposureIcons       int       `bson:"exp_icons,omitempty"      json:"expIcons,omitempty"`
+	ExposureApps        int       `bson:"exp_apps,omitempty"       json:"expApps,omitempty"`
+	ExposureDirs        int       `bson:"exp_dirs,omitempty"       json:"expDirs,omitempty"`
+	ExposureJs          int       `bson:"exp_js,omitempty"         json:"expJs,omitempty"`
+	ExposureScreenshots int       `bson:"exp_screenshots,omitempty" json:"expScreenshots,omitempty"`
+	RiskSensitiveInfo   int       `bson:"risk_sensitive_info,omitempty" json:"riskSensitiveInfo,omitempty"`
+	RiskSensitiveDir    int       `bson:"risk_sensitive_dir,omitempty"  json:"riskSensitiveDir,omitempty"`
+	RiskVulnHigh        int       `bson:"risk_vuln_high,omitempty"      json:"riskVulnHigh,omitempty"`
+	RiskVulnTotal       int       `bson:"risk_vuln_total,omitempty"     json:"riskVulnTotal,omitempty"`
+	RiskUpdatedAt       time.Time `bson:"risk_updated_at,omitempty"      json:"riskUpdatedAt,omitempty"`
 }
 
 // EncodeTargetID 将 (type, value) 编码为 _id。RFC 3986 限定 host 不含 ':'，
@@ -100,7 +106,7 @@ func NewAssetTargetMetaModel(db *mongo.Database) *AssetTargetMetaModel {
 		{Keys: bson.D{{Key: "internal_network_id", Value: 1}}},
 	}
 	if err := ensureIndexes(coll, indexes); err != nil {
-		logx.Errorf("[AssetTargetMetaModel] create indexes failed for %s: %v", coll.Name(), err)
+		logx.Errorf("[AssetTargetMetaModel] create indexes failed for %s: %T", coll.Name(), err)
 	}
 	return &AssetTargetMetaModel{coll: coll}
 }
@@ -117,10 +123,18 @@ func (m *AssetTargetMetaModel) FindByID(ctx context.Context, id string) (*AssetT
 }
 
 func (m *AssetTargetMetaModel) FindByIDs(ctx context.Context, ids []string) ([]AssetTargetMeta, error) {
+	return m.findByIDs(ctx, ids)
+}
+
+func (m *AssetTargetMetaModel) FindArchiveFlags(ctx context.Context, ids []string) ([]AssetTargetMeta, error) {
+	return m.findByIDs(ctx, ids, options.Find().SetProjection(bson.M{"_id": 1, "archived": 1}))
+}
+
+func (m *AssetTargetMetaModel) findByIDs(ctx context.Context, ids []string, opts ...*options.FindOptions) ([]AssetTargetMeta, error) {
 	if len(ids) == 0 {
 		return nil, nil
 	}
-	cursor, err := m.coll.Find(ctx, bson.M{"_id": bson.M{"$in": ids}})
+	cursor, err := m.coll.Find(ctx, bson.M{"_id": bson.M{"$in": ids}}, opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -135,6 +149,11 @@ func (m *AssetTargetMetaModel) FindByIDs(ctx context.Context, ids []string) ([]A
 // Upsert 创建或更新顶层资产元信息。doc.Id 与 doc.TargetType/TargetValue 必须一致；
 // 调用方应通过 EncodeTargetID 构造 Id。
 func (m *AssetTargetMetaModel) Upsert(ctx context.Context, doc *AssetTargetMeta) error {
+	return m.upsert(ctx, doc, nil)
+}
+
+// 顶层资料直接编辑时覆盖标签，子记录归并时仅追加，同一次写入完成。
+func (m *AssetTargetMetaModel) upsert(ctx context.Context, doc *AssetTargetMeta, additionalLabels []string) error {
 	if doc.Id == "" {
 		return errors.New("asset target meta id is empty")
 	}
@@ -143,9 +162,9 @@ func (m *AssetTargetMetaModel) Upsert(ctx context.Context, doc *AssetTargetMeta)
 	}
 	now := time.Now()
 	setFields := bson.M{
-		"target_type":    doc.TargetType,
-		"target_value":   doc.TargetValue,
-		"update_time":   now,
+		"target_type":  doc.TargetType,
+		"target_value": doc.TargetValue,
+		"update_time":  now,
 	}
 	if doc.ScanStatus != "" {
 		setFields["scan_status"] = doc.ScanStatus
@@ -182,6 +201,9 @@ func (m *AssetTargetMetaModel) Upsert(ctx context.Context, doc *AssetTargetMeta)
 		"$setOnInsert": bson.M{
 			"create_time": now,
 		},
+	}
+	if len(additionalLabels) > 0 {
+		update["$addToSet"] = bson.M{"labels": bson.M{"$each": additionalLabels}}
 	}
 	opts := options.Update().SetUpsert(true)
 	_, err := m.coll.UpdateOne(ctx, bson.M{"_id": doc.Id}, update, opts)
@@ -246,6 +268,8 @@ func (m *AssetTargetMetaModel) cleanupGhostSubdomainTargets(ctx context.Context,
 	escaped := regexp.QuoteMeta(root)
 	cursor, err := m.coll.Find(ctx, bson.M{
 		"target_type":  "domain",
+		"archived":     bson.M{"$ne": true},
+		"registration": bson.M{"$exists": false},
 		"target_value": bson.M{"$regex": "\\." + escaped + "$", "$options": "i"},
 	})
 	if err != nil {
@@ -253,37 +277,59 @@ func (m *AssetTargetMetaModel) cleanupGhostSubdomainTargets(ctx context.Context,
 	}
 	defer cursor.Close(ctx)
 
-	var ghosts []AssetTargetMeta
-	if err := cursor.All(ctx, &ghosts); err != nil {
-		return
-	}
-
 	rootId := EncodeTargetID(AssetTargetTypeDomain, root)
-	for _, g := range ghosts {
-		// 仅清理无资产且未在扫描的占位目标；已产生资产/扫描中的保守保留
-		if g.TotalAssetServices > 0 || (g.ScanStatus != "" && g.ScanStatus != "pending") {
+	for cursor.Next(ctx) {
+		var g AssetTargetMeta
+		if err := cursor.Decode(&g); err != nil {
+			logx.Errorf("[AssetTargetMetaModel] read legacy metadata: %T", err)
 			continue
 		}
-		if len(g.Labels) > 0 {
-			_ = m.AddLabelsToTarget(ctx, rootId, g.Labels)
+		// 只处理可确定归属的旧占位项，保留已有资产或来源信息的记录。
+		if g.TotalAssetServices > 0 || (g.ScanStatus != "" && g.ScanStatus != "pending") ||
+			g.InternalNetworkId != "" || g.Source != "" || utils.GetRootDomain(g.TargetValue) != root ||
+			g.Id != EncodeTargetID(AssetTargetTypeDomain, g.TargetValue) || g.Id == rootId {
+			continue
 		}
-		if g.Memo != "" || g.ColorTag != "" {
-			if root, err := m.FindByID(ctx, rootId); err == nil && root != nil {
-				if root.Memo == "" && g.Memo != "" {
-					_ = m.UpdateMemo(ctx, rootId, g.Memo)
-				}
-				if root.ColorTag == "" && g.ColorTag != "" {
-					_ = m.UpdateColorTag(ctx, rootId, g.ColorTag)
-				}
+
+		// 父项不存在、用户字段冲突或写入失败时，保留原记录供后续核对。
+		filter := bson.M{"_id": rootId, "target_type": "domain", "target_value": root, "archived": bson.M{"$ne": true}}
+		fields := bson.M{"update_time": time.Now()}
+		for name, value := range map[string]string{"memo": g.Memo, "color_tag": g.ColorTag} {
+			if value != "" {
+				filter[name] = bson.M{"$in": bson.A{nil, "", value}}
+				fields[name] = value
 			}
 		}
-		_, _ = m.coll.DeleteOne(ctx, bson.M{"_id": g.Id})
-		logx.Infof("[AssetTargetMetaModel] removed ghost subdomain target %s (merged into %s)", g.Id, rootId)
+		update := bson.M{"$set": fields}
+		if len(g.Labels) > 0 {
+			update["$addToSet"] = bson.M{"labels": bson.M{"$each": g.Labels}}
+		}
+		merged, err := m.coll.UpdateOne(ctx, filter, update)
+		if err != nil {
+			logx.Errorf("[AssetTargetMetaModel] merge legacy metadata: %T", err)
+			continue
+		}
+		if merged.MatchedCount == 0 {
+			continue
+		}
+
+		// 仅删除此次读取的原始版本。并发修改或新增旧版字段时不得覆盖用户数据。
+		unchanged := bson.M{"$eq": bson.A{"$$ROOT", bson.M{"$literal": cursor.Current}}}
+		result, err := m.coll.DeleteOne(ctx, bson.M{"_id": g.Id, "$expr": unchanged})
+		if err != nil {
+			logx.Errorf("[AssetTargetMetaModel] remove merged metadata: %T", err)
+		} else if result.DeletedCount == 1 {
+			logx.Infof("[AssetTargetMetaModel] merged legacy target %s into %s", g.Id, rootId)
+		}
+	}
+	if err := cursor.Err(); err != nil {
+		logx.Errorf("[AssetTargetMetaModel] read legacy metadata: %T", err)
 	}
 }
 
 // UpdateLabels 仅更新标签
-func (m *AssetTargetMetaModel) UpdateLabels(ctx context.Context, id string, labels []string) error {	_, err := m.coll.UpdateOne(ctx,
+func (m *AssetTargetMetaModel) UpdateLabels(ctx context.Context, id string, labels []string) error {
+	_, err := m.coll.UpdateOne(ctx,
 		bson.M{"_id": id},
 		bson.M{"$set": bson.M{"labels": labels, "update_time": time.Now()}})
 	return err
@@ -363,21 +409,21 @@ type RiskSnapshot struct {
 func (m *AssetTargetMetaModel) UpdateDenormalized(ctx context.Context, id string, exp ExposureSnapshot, risk RiskSnapshot) error {
 	now := time.Now()
 	setFields := bson.M{
-		"exp_subdomains":     exp.Subdomains,
-		"exp_ips":            exp.Ips,
-		"exp_ports":          exp.Ports,
-		"exp_sites":          exp.Sites,
-		"exp_icons":          exp.Icons,
-		"exp_apps":           exp.Apps,
-		"exp_dirs":           exp.Dirs,
-		"exp_js":             exp.Js,
-		"exp_screenshots":    exp.Screenshots,
+		"exp_subdomains":      exp.Subdomains,
+		"exp_ips":             exp.Ips,
+		"exp_ports":           exp.Ports,
+		"exp_sites":           exp.Sites,
+		"exp_icons":           exp.Icons,
+		"exp_apps":            exp.Apps,
+		"exp_dirs":            exp.Dirs,
+		"exp_js":              exp.Js,
+		"exp_screenshots":     exp.Screenshots,
 		"risk_sensitive_info": risk.SensitiveInfo,
 		"risk_sensitive_dir":  risk.SensitiveDir,
 		"risk_vuln_high":      risk.VulnHigh,
 		"risk_vuln_total":     risk.VulnTotal,
-		"risk_updated_at":    now,
-		"update_time":        now,
+		"risk_updated_at":     now,
+		"update_time":         now,
 	}
 	_, err := m.coll.UpdateOne(ctx, bson.M{"_id": id}, bson.M{"$set": setFields})
 	return err
@@ -441,7 +487,11 @@ func (m *AssetTargetMetaModel) DeleteByFilter(ctx context.Context, filter bson.M
 
 // FindPage 分页查询，支持按 type/labels/scanStatus/source/internalNetworkId/关键字过滤，按指定字段降序排序。
 // sortField 为空时默认 "last_scan_time"。
-func (m *AssetTargetMetaModel) FindPage(ctx context.Context, targetType, query string, labels []string, page, pageSize int, sortField string, scanStatus, source, internalNetworkId string) ([]AssetTargetMeta, int64, error) {
+func (m *AssetTargetMetaModel) FindPage(ctx context.Context, targetType, query string, labels []string, page, pageSize int, sortField string, scanStatus, source, scope string, archived bool) ([]AssetTargetMeta, int64, error) {
+	return m.findTargetPage(ctx, targetType, query, labels, page, pageSize, sortField, scanStatus, source, scope, archived, nil)
+}
+
+func (m *AssetTargetMetaModel) findTargetPage(ctx context.Context, targetType, query string, labels []string, page, pageSize int, sortField string, scanStatus, source, scope string, archived bool, verifiedIDs []string) ([]AssetTargetMeta, int64, error) {
 	if sortField == "" {
 		sortField = "last_scan_time"
 	}
@@ -449,26 +499,50 @@ func (m *AssetTargetMetaModel) FindPage(ctx context.Context, targetType, query s
 	if targetType != "" {
 		filter["target_type"] = targetType
 	}
-	if scanStatus == "unscanned" {
-		// 未扫描：空间引擎等导入资产 scan_status 为空/缺失，归为该类
-		filter["scan_status"] = bson.M{"$in": []interface{}{nil, ""}}
-	} else if scanStatus != "" {
-		filter["scan_status"] = scanStatus
+	filter["archived"] = bson.M{"$ne": true}
+	if archived {
+		filter["archived"] = true
+	}
+	var states map[string]string
+	if scanStatus != "" {
+		var err error
+		states, err = m.LatestTargetStates(ctx, nil)
+		if err != nil {
+			return nil, 0, err
+		}
+		ids := bson.A{}
+		unknown := scanStatus == "unknown" || scanStatus == "unscanned"
+		for id, status := range states {
+			if (unknown && status != "") || (!unknown && status == scanStatus) {
+				ids = append(ids, id)
+			}
+		}
+		op := "$in"
+		if unknown {
+			op = "$nin"
+		}
+		filter["_id"] = bson.M{op: ids}
 	}
 	if source != "" {
 		filter["source"] = source
 	}
-	switch internalNetworkId {
-	case "__notnull__":
-		filter["internal_network_id"] = bson.M{"$exists": true, "$nin": []interface{}{nil, ""}}
-	case "__null__":
-		filter["internal_network_id"] = bson.M{"$in": []interface{}{nil, ""}}
+	switch scope {
+	case "unknown":
+		filter["registration.network"] = bson.M{"$nin": bson.A{"internal", "external"}}
+	case "internal", "external":
+		filter["registration.network"] = scope
+	case "":
+	default:
+		return nil, 0, errors.New("unknown inventory scope")
 	}
 	if len(labels) > 0 {
 		filter["labels"] = bson.M{"$in": labels}
 	}
 	if query != "" {
-		filter["target_value"] = bson.M{"$regex": query, "$options": "i"}
+		filter["target_value"] = bson.M{"$regex": regexp.QuoteMeta(query), "$options": "i"}
+	}
+	if verifiedIDs != nil {
+		filter["_id"] = bson.M{"$in": verifiedIDs}
 	}
 
 	total, err := m.coll.CountDocuments(ctx, filter)
@@ -476,7 +550,10 @@ func (m *AssetTargetMetaModel) FindPage(ctx context.Context, targetType, query s
 		return nil, 0, err
 	}
 
-	opts := options.Find().SetSort(bson.D{{Key: sortField, Value: -1}})
+	if page > 0 && pageSize > 0 && (total == 0 || int64(page-1) > (total-1)/int64(pageSize)) {
+		return []AssetTargetMeta{}, total, nil
+	}
+	opts := options.Find().SetSort(bson.D{{Key: sortField, Value: -1}, {Key: "_id", Value: 1}})
 	if page > 0 && pageSize > 0 {
 		opts.SetSkip(int64((page - 1) * pageSize))
 		opts.SetLimit(int64(pageSize))
@@ -492,5 +569,52 @@ func (m *AssetTargetMetaModel) FindPage(ctx context.Context, targetType, query s
 	if err = cursor.All(ctx, &docs); err != nil {
 		return nil, 0, err
 	}
+	if states == nil && len(docs) > 0 {
+		ids := make([]string, len(docs))
+		for i := range docs {
+			ids[i] = docs[i].Id
+		}
+		states, err = m.LatestTargetStates(ctx, ids)
+		if err != nil {
+			return nil, 0, err
+		}
+	}
+	for i := range docs {
+		docs[i].RelatedTaskStatus = states[docs[i].Id]
+	}
 	return docs, total, nil
+}
+
+// LatestTargetStates 直接读取关联任务。延迟的资产同步不会改写显示状态。
+// 普通浏览只查当前页，按状态筛选时在分页之前计算。
+func (m *AssetTargetMetaModel) LatestTargetStates(ctx context.Context, ids []string) (map[string]string, error) {
+	match := bson.M{"target_ids": bson.M{"$type": "string"}}
+	if ids != nil {
+		match = bson.M{"target_ids": bson.M{"$in": ids}}
+	}
+	pipeline := []bson.M{
+		{"$match": match},
+		{"$project": bson.M{"target_ids": 1, "update_time": 1, "status": 1}},
+		{"$sort": bson.D{{Key: "update_time", Value: -1}, {Key: "_id", Value: -1}}},
+		{"$unwind": "$target_ids"},
+		{"$match": match},
+		{"$group": bson.M{"_id": "$target_ids", "status": bson.M{"$first": "$status"}}},
+	}
+	cur, err := m.coll.Database().Collection("maintask").Aggregate(ctx, pipeline, options.Aggregate().SetAllowDiskUse(true))
+	if err != nil {
+		return nil, err
+	}
+	defer cur.Close(ctx)
+	states := map[string]string{}
+	for cur.Next(ctx) {
+		var row struct {
+			ID     string `bson:"_id"`
+			Status string
+		}
+		if err := cur.Decode(&row); err != nil {
+			return nil, err
+		}
+		states[row.ID] = mapTaskStatusToScanStatus(row.Status)
+	}
+	return states, cur.Err()
 }

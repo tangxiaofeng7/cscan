@@ -268,6 +268,12 @@ func (m *MainTaskModel) ClaimDispatch(
 	sameGeneration := bson.M{"$eq": bson.A{
 		bson.M{"$ifNull": bson.A{"$dispatch_generation", ""}}, generation,
 	}}
+	// A new execution must never inherit a previous run's resume window.
+	if intent == DispatchIntentInitial {
+		set["report_start_time"] = "$$REMOVE"
+	} else {
+		set["report_start_time"] = resumeReportStart()
+	}
 	// An exact idempotent claim preserves its scheduling cursor. A replacement
 	// generation starts at the durable dispatch owner creation time.
 	set["dispatch_reconcile_attempt_time"] = bson.M{"$cond": bson.A{
@@ -304,6 +310,12 @@ func (m *MainTaskModel) ClaimDispatch(
 	return &task, nil
 }
 
+// Evaluate against the previous generation in the same update that advances
+// dispatch_create_time. The scheduler still requires a fresh timestamp per resume.
+func resumeReportStart() bson.M {
+	return bson.M{"$ifNull": bson.A{"$report_start_time", "$dispatch_create_time"}}
+}
+
 // ClaimResumeDispatch atomically replaces one PAUSED generation with a new
 // PENDING generation and retires only the exact PAUSE intent observed by the
 // caller. An already-reconciled (absent) intent is accepted, but any different
@@ -335,13 +347,13 @@ func (m *MainTaskModel) ClaimResumeDispatch(
 	ownerTime := dispatchReconciliationOwnerTime(metadata)
 	set := bson.M{
 		"status":                          TaskStatusPending,
-		"dispatch_generation":             generation,
+		"dispatch_generation":             bson.M{"$literal": generation},
 		"dispatch_intent":                 DispatchIntentResume,
 		"dispatch_reconcile_attempt_time": ownerTime,
 		"update_time":                     time.Now(),
 	}
 	for key, value := range metadata {
-		set[key] = value
+		set[key] = bson.M{"$literal": value}
 	}
 	absentIntent := bson.A{
 		bson.M{"control_intent": bson.M{"$exists": false}},
@@ -357,13 +369,10 @@ func (m *MainTaskModel) ClaimResumeDispatch(
 		"dispatch_generation": previousGeneration,
 		"$or":                 intentFilter,
 	}
-	update := bson.M{
-		"$set": set,
-		"$unset": bson.M{
-			"control_intent":            "",
-			"completion_reconciliation": "",
-		},
-	}
+	set["report_start_time"] = resumeReportStart()
+	set["control_intent"] = "$$REMOVE"
+	set["completion_reconciliation"] = "$$REMOVE"
+	update := mongo.Pipeline{{{Key: "$set", Value: set}}}
 	var task MainTask
 	err = m.coll.FindOneAndUpdate(ctx, filter, update,
 		options.FindOneAndUpdate().SetReturnDocument(options.After)).Decode(&task)
@@ -513,10 +522,11 @@ func (m *MainTaskModel) TransitionDispatchStatus(
 	return result.MatchedCount == 1, nil
 }
 
-// RecordPhaseSummaryForDispatch stores a report only for the active runnable
-// dispatch. Report keys are immutable first-write-wins identities: an exact
-// duplicate may refresh reconciliation ownership, but never its payload.
-func (m *MainTaskModel) RecordPhaseSummaryForDispatch(
+// RecordLeasedPhaseSummaryForDispatch requires the caller to hold the exact
+// lease operation guard, verify the parent, child and dispatch, and derive the
+// lease identity from that guard. Never use an identity from the report body.
+// A duplicate may refresh reconciliation ownership but never its payload.
+func (m *MainTaskModel) RecordLeasedPhaseSummaryForDispatch(
 	ctx context.Context,
 	id, generation, reportKey string,
 	phase TaskPhaseSummary,
@@ -538,6 +548,7 @@ func (m *MainTaskModel) RecordPhaseSummaryForDispatch(
 	marker := completionReconciliationRefreshExpression(generation, now)
 	activeFilter := bson.M{
 		"_id":                 oid,
+		"archived":            bson.M{"$ne": true},
 		"dispatch_generation": generation,
 		"status":              bson.M{"$in": bson.A{TaskStatusPending, TaskStatusStarted}},
 	}
@@ -567,18 +578,32 @@ func (m *MainTaskModel) RecordPhaseSummaryForDispatch(
 	}
 
 	current, err := m.FindById(ctx, id)
-	if err != nil || current == nil {
-		return current, false, err
+	if err != nil {
+		return nil, false, err
 	}
-	if current.DispatchGeneration != generation {
+	if current == nil || current.Archived || current.DispatchGeneration != generation {
 		return nil, false, ErrTaskDispatchConflict
 	}
 	persisted, duplicate := taskPhaseMap(current.ScanSummary)[reportKey]
 	if !duplicate {
 		return nil, false, DispatchStateError(current, generation)
 	}
-	if phase.SubTaskId == "" || phase.LeaseGeneration == "" ||
-		persisted.SubTaskId != phase.SubTaskId || persisted.LeaseGeneration != phase.LeaseGeneration {
+	if phase.SubTaskId == "" || phase.LeaseGeneration == "" || persisted.SubTaskId != phase.SubTaskId {
+		return nil, false, ErrTaskDispatchConflict
+	}
+	if persisted.LeaseGeneration != phase.LeaseGeneration {
+		// The current holder cannot replace a previous holder's evidence.
+		// Reject the receipt and fail only this exact active dispatch.
+		if IsRunnableTaskStatus(current.Status) && persisted.LeaseGeneration != "" &&
+			persisted.Phase == phase.Phase && phase.Phase != "" && phase.Phase != "complete" &&
+			phase.Phase != "subtask_complete" && reportKey == TaskPhaseReportKey(phase.SubTaskId, phase.Phase) {
+			activeFilter[phasePath+".sub_task_id"] = persisted.SubTaskId
+			activeFilter[phasePath+".phase"] = persisted.Phase
+			activeFilter[phasePath+".lease_generation"] = persisted.LeaseGeneration
+			if err := m.failPhaseLeaseConflict(ctx, current.Target, activeFilter); err != nil {
+				return nil, false, err
+			}
+		}
 		return nil, false, ErrTaskDispatchConflict
 	}
 	if !IsRunnableTaskStatus(current.Status) && !IsSemanticTerminalTaskStatus(current.Status) {
@@ -589,6 +614,7 @@ func (m *MainTaskModel) RecordPhaseSummaryForDispatch(
 	// identity. A conflicting duplicate is never allowed to replace evidence.
 	duplicateFilter := bson.M{
 		"_id":                 oid,
+		"archived":            bson.M{"$ne": true},
 		"dispatch_generation": generation,
 		"status": bson.M{"$in": bson.A{
 			TaskStatusPending, TaskStatusStarted, TaskStatusSuccess, TaskStatusPartial,
@@ -614,6 +640,37 @@ func (m *MainTaskModel) RecordPhaseSummaryForDispatch(
 		return nil, false, findErr
 	}
 	return nil, false, DispatchStateError(fresh, generation)
+}
+
+func (m *MainTaskModel) failPhaseLeaseConflict(ctx context.Context, target string, filter bson.M) error {
+	now := time.Now().UTC()
+	// Evaluate against the live document. A sibling may have recorded a
+	// finding since the conflict was read. Never replace the phases map.
+	phases := bson.M{"$objectToArray": "$scan_summary.phases"}
+	positive := bson.M{"$map": bson.M{
+		"input": phases, "as": "phase",
+		"in": bson.M{"$gt": bson.A{"$$phase.v.vulnerabilities", 0}},
+	}}
+	hasFindings := bson.M{"$or": bson.A{
+		bson.M{"$gt": bson.A{"$scan_summary.vulnerabilities", 0}},
+		bson.M{"$anyElementTrue": bson.A{positive}},
+	}}
+	result, err := m.coll.UpdateOne(ctx, filter, mongo.Pipeline{{{Key: "$set", Value: bson.M{
+		"status": TaskStatusFailure, "end_time": now, "update_time": now,
+		"result":               "阶段回执租约冲突，任务已失败，已保留原有记录",
+		"scan_summary.outcome": TaskStatusFailure, "scan_summary.complete": false,
+		"scan_summary.vulnerability_conclusion": bson.M{"$cond": bson.A{
+			hasFindings, VulnerabilityConclusionFindings, VulnerabilityConclusionNotEvaluated,
+		}},
+		"scan_summary.warning_codes": bson.M{"$setUnion": bson.A{
+			bson.M{"$ifNull": bson.A{"$scan_summary.warning_codes", bson.A{}}},
+			bson.A{"phase_lease_conflict"},
+		}},
+	}}}})
+	if err == nil && result.ModifiedCount == 1 {
+		m.syncScanStatusToTargets(ctx, target, mapTaskStatusToScanStatus(TaskStatusFailure))
+	}
+	return err
 }
 
 // FinalizeFromScanSummaryForDispatch atomically claims the terminal state for
@@ -678,11 +735,9 @@ func (m *MainTaskModel) FinalizeFromScanSummaryForDispatch(ctx context.Context, 
 		return nil, false, err
 	}
 	if result.ModifiedCount > 0 {
-		scanStatus := "completed"
-		if summary.Outcome == TaskStatusFailure {
-			scanStatus = "failed"
-		}
+		scanStatus := mapTaskStatusToScanStatus(summary.Outcome)
 		m.syncScanStatusToTargets(ctx, task.Target, scanStatus)
+		m.recordCompletedReport(ctx, id, generation, summary.Outcome)
 		return &summary, true, nil
 	}
 

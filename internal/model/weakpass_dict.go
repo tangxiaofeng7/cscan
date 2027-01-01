@@ -319,55 +319,9 @@ func (m *WeakpassDictModel) DeleteNonBuiltin(ctx context.Context) (int64, error)
 	return result.DeletedCount, nil
 }
 
-// UpsertByName 根据名称更新或插入字典
-func (m *WeakpassDictModel) UpsertByName(ctx context.Context, doc *WeakpassDict) error {
-	now := time.Now()
-	filter := bson.M{"name": doc.Name}
-	update := bson.M{
-		"$set": bson.M{
-			"description": doc.Description,
-			"service":     doc.Service,
-			"content":     doc.Content,
-			"word_count":  doc.WordCount,
-			"enabled":     doc.Enabled,
-			"is_builtin":  doc.IsBuiltin,
-			"update_time": now,
-		},
-		"$setOnInsert": bson.M{
-			"create_time": now,
-		},
-	}
-	opts := options.Update().SetUpsert(true)
-	_, err := m.coll.UpdateOne(ctx, filter, update, opts)
-	return err
-}
-
 // InitBuiltinDicts 初始化内置字典 - 从文件导入
 // 字典文件格式: [service]\nuser:pass\nuser:pass\n[service2]\nuser:pass
-func (m *WeakpassDictModel) InitBuiltinDicts(ctx context.Context) error {
-	// 确定字典文件路径
-	dictFile := "/app/rules/weakpass/default-weakpass.txt"
-
-	// 尝试多个可能的位置
-	if _, err := os.Stat(dictFile); os.IsNotExist(err) {
-		dictFile = "rules/weakpass/default-weakpass.txt"
-	}
-	if _, err := os.Stat(dictFile); os.IsNotExist(err) {
-		dictFile = "../rules/weakpass/default-weakpass.txt"
-	}
-	if _, err := os.Stat(dictFile); os.IsNotExist(err) {
-		dictFile = "../../rules/weakpass/default-weakpass.txt"
-	}
-	if _, err := os.Stat(dictFile); os.IsNotExist(err) {
-		logx.Errorf("[WeakpassDict] Weakpass dict file not found at: %s", dictFile)
-		return fmt.Errorf("weakpass dict file not found")
-	}
-
-	return m.initFromFile(ctx, dictFile)
-}
-
-// initFromFile 从文件导入内置字典
-func (m *WeakpassDictModel) initFromFile(ctx context.Context, filePath string) error {
+func (m *WeakpassDictModel) InitBuiltinDicts(ctx context.Context, filePath string) error {
 	logx.Infof("[WeakpassDict] Loading builtin dicts from: %s", filePath)
 
 	data, err := os.ReadFile(filePath)
@@ -393,8 +347,8 @@ func (m *WeakpassDictModel) initFromFile(ctx context.Context, filePath string) e
 	logx.Infof("[WeakpassDict] Parsed %d service groups from file", len(groups))
 
 	// 按服务类型分组导入
-	totalImported := 0
-	totalSkipped := 0
+	var seeds []builtinSeed
+	now := time.Now()
 
 	for service, entries := range groups {
 		if len(entries) == 0 {
@@ -421,33 +375,16 @@ func (m *WeakpassDictModel) initFromFile(ctx context.Context, filePath string) e
 			WordCount:   len(entries),
 			Enabled:     true,
 			IsBuiltin:   true,
+			CreateTime:  now,
+			UpdateTime:  now,
 		}
-
-		// 检查是否已存在
-		existing, _ := m.FindByName(ctx, dictName)
-		if existing != nil && existing.IsBuiltin {
-			// 已存在且是内置字典，更新内容但不改变启用状态
-			dict.Id = existing.Id
-			dict.Enabled = existing.Enabled
-			dict.CreateTime = existing.CreateTime
-			if err := m.Update(ctx, dict.Id.Hex(), dict); err != nil {
-				logx.Errorf("[WeakpassDict] Failed to update dict %s: %v", dictName, err)
-				totalSkipped++
-			} else {
-				totalImported++
-			}
-		} else {
-			// 新建字典
-			if err := m.UpsertByName(ctx, dict); err != nil {
-				logx.Errorf("[WeakpassDict] Failed to upsert dict %s: %v", dictName, err)
-				totalSkipped++
-			} else {
-				totalImported++
-			}
-		}
+		seeds = append(seeds, builtinSeed{service, bson.M{"name": dictName}, dict, &dict.Id})
 	}
-
-	logx.Infof("[WeakpassDict] Builtin dicts initialized: %d imported/updated, %d skipped", totalImported, totalSkipped)
+	inserted, err := seedBuiltins(ctx, m.coll, seeds)
+	if err != nil {
+		return err
+	}
+	logx.Infof("[WeakpassDict] Builtin dicts initialized: %d imported, %d skipped", inserted, len(seeds)-inserted)
 	return nil
 }
 

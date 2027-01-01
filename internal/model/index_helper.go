@@ -2,8 +2,13 @@ package model
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"runtime"
+	"slices"
 	"sync"
+	"time"
+	"weak"
 
 	"github.com/zeromicro/go-zero/core/logx"
 	"go.mongodb.org/mongo-driver/mongo"
@@ -11,23 +16,52 @@ import (
 
 var indexOnce sync.Map
 
+type indexKey struct {
+	db          weak.Pointer[mongo.Database]
+	name        string
+	definitions string
+}
+
+type indexAttempt struct {
+	once sync.Once
+	err  error
+}
+
 // ensureIndexes 创建索引。
-// 行为约定：
-//   - 索引冲突（IndexOptionsConflict / already exists / duplicate key）视为可恢复，记录 warning 后返回 nil，允许服务继续启动；
-//   - 其他基础设施错误返回 error，调用方可决定是否重试或降级启动。
+// 同一库、集合和索引定义共享本次结果，失败和兼容的旧定义冲突均不缓存。
 func ensureIndexes(coll *mongo.Collection, indexes []mongo.IndexModel) error {
-	key := coll.Name()
-	if _, loaded := indexOnce.LoadOrStore(key, true); !loaded {
-		_, err := coll.Indexes().CreateMany(context.Background(), indexes)
-		if err != nil {
-			if isIndexConflictError(err) {
-				logx.Infof("[index_helper] index conflict for %s, skip: %v", coll.Name(), err)
-				return nil
-			}
-			return err
-		}
+	definitions, err := json.Marshal(indexes)
+	if err != nil {
+		return err
 	}
-	return nil
+	key := indexKey{weak.Make(coll.Database()), coll.Name(), string(definitions)}
+	value, _ := indexOnce.LoadOrStore(key, &indexAttempt{})
+	attempt := value.(*indexAttempt)
+	attempt.once.Do(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		// 驱动补写 Options.Name 时不应修改并发请求共享的定义。
+		indexes = slices.Clone(indexes)
+		for i := range indexes {
+			if indexes[i].Options != nil {
+				opts := *indexes[i].Options
+				indexes[i].Options = &opts
+			}
+		}
+		_, err := coll.Indexes().CreateMany(ctx, indexes)
+		if err != nil {
+			indexOnce.Delete(key)
+			if isIndexConflictError(err) {
+				logx.Infof("[index_helper] index conflict for %s, skip: %T", coll.Name(), err)
+				return
+			}
+			attempt.err = err
+			return
+		}
+		// 缓存不能延长数据库连接的生命周期。
+		runtime.AddCleanup(coll.Database(), func(k indexKey) { indexOnce.Delete(k) }, key)
+	})
+	return attempt.err
 }
 
 // isIndexConflictError 判断是否为索引定义冲突类错误（已存在或选项冲突）。

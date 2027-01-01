@@ -28,17 +28,17 @@ type TagMapping struct {
 // CustomPoc 自定义POC
 type CustomPoc struct {
 	Id          primitive.ObjectID `bson:"_id,omitempty" json:"id"`
-	Name        string             `bson:"name" json:"name"`               // POC名称
-	TemplateId  string             `bson:"template_id" json:"templateId"`  // 模板ID（唯一标识）
-	Severity    string             `bson:"severity" json:"severity"`       // 严重级别: critical/high/medium/low/info
-	Tags        []string           `bson:"tags" json:"tags"`               // 标签
-	Author      string             `bson:"author" json:"author"`           // 作者
-	Description string             `bson:"description" json:"description"` // 描述
-	Protocol    string             `bson:"protocol" json:"protocol"`       // 请求协议: http/dns/network/ssl/file/headless等
+	Name        string             `bson:"name" json:"name"`                           // POC名称
+	TemplateId  string             `bson:"template_id" json:"templateId"`              // 模板ID（唯一标识）
+	Severity    string             `bson:"severity" json:"severity"`                   // 严重级别: critical/high/medium/low/info
+	Tags        []string           `bson:"tags" json:"tags"`                           // 标签
+	Author      string             `bson:"author" json:"author"`                       // 作者
+	Description string             `bson:"description" json:"description"`             // 描述
+	Protocol    string             `bson:"protocol" json:"protocol"`                   // 请求协议: http/dns/network/ssl/file/headless等
 	Vendor      string             `bson:"vendor,omitempty" json:"vendor,omitempty"`   // 厂商(metadata.vendor)
 	Product     string             `bson:"product,omitempty" json:"product,omitempty"` // 产品(metadata.product)
-	Content     string             `bson:"content" json:"content"`         // YAML内容
-	Enabled     bool               `bson:"enabled" json:"enabled"`         // 是否启用
+	Content     string             `bson:"content" json:"content"`                     // YAML内容
+	Enabled     bool               `bson:"enabled" json:"enabled"`                     // 是否启用
 	CreateTime  time.Time          `bson:"create_time" json:"createTime"`
 	UpdateTime  time.Time          `bson:"update_time" json:"updateTime"`
 
@@ -142,7 +142,10 @@ func (m *TagMappingModel) Update(ctx context.Context, id string, doc *TagMapping
 		"enabled":     doc.Enabled,
 		"update_time": time.Now(),
 	}
-	_, err = m.coll.UpdateOne(ctx, bson.M{"_id": oid}, bson.M{"$set": update})
+	result, err := m.coll.UpdateOne(ctx, bson.M{"_id": oid}, bson.M{"$set": update})
+	if err == nil && result.MatchedCount == 0 {
+		return mongo.ErrNoDocuments
+	}
 	return err
 }
 
@@ -151,7 +154,10 @@ func (m *TagMappingModel) Delete(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	_, err = m.coll.DeleteOne(ctx, bson.M{"_id": oid})
+	result, err := m.coll.DeleteOne(ctx, bson.M{"_id": oid})
+	if err == nil && result.DeletedCount == 0 {
+		return mongo.ErrNoDocuments
+	}
 	return err
 }
 
@@ -269,6 +275,12 @@ func contentMetadataSet(content string) bson.M {
 		set["protocol"] = ""
 	}
 	return set
+}
+
+func (m *CustomPocModel) SeedBuiltin(ctx context.Context, doc CustomPoc) (int, error) {
+	doc.CreateTime = time.Now()
+	doc.UpdateTime = doc.CreateTime
+	return seedBuiltins(ctx, m.coll, []builtinSeed{{doc.TemplateId, bson.M{"template_id": doc.TemplateId}, &doc, &doc.Id}})
 }
 
 func (m *CustomPocModel) Insert(ctx context.Context, doc *CustomPoc) error {
@@ -506,20 +518,23 @@ func (m *CustomPocModel) FindByIds(ctx context.Context, ids []string) ([]CustomP
 // NucleiTemplate Nuclei默认模板（从模板目录同步）
 type NucleiTemplate struct {
 	Id          primitive.ObjectID `bson:"_id,omitempty" json:"id"`
-	TemplateId  string             `bson:"template_id" json:"templateId"`  // 模板ID
-	Name        string             `bson:"name" json:"name"`               // 模板名称
-	Author      string             `bson:"author" json:"author"`           // 作者
-	Severity    string             `bson:"severity" json:"severity"`       // 严重级别: critical/high/medium/low/info
-	Description string             `bson:"description" json:"description"` // 描述
-	Tags        []string           `bson:"tags" json:"tags"`               // 标签
-	Category    string             `bson:"category" json:"category"`       // 分类(目录名)
-	Protocol    string             `bson:"protocol" json:"protocol"`       // 请求协议: http/dns/network/ssl/file/headless等
-	Vendor      string             `bson:"vendor,omitempty" json:"vendor,omitempty"`   // 厂商(metadata.vendor)
-	Product     string             `bson:"product,omitempty" json:"product,omitempty"` // 产品(metadata.product)
-	FilePath    string             `bson:"file_path" json:"filePath"`      // 相对文件路径
-	Content     string             `bson:"content" json:"content"`         // YAML内容
-	Enabled     bool               `bson:"enabled" json:"enabled"`         // 是否启用
-	SyncTime    time.Time          `bson:"sync_time" json:"syncTime"`      // 同步时间
+	TemplateId  string             `bson:"template_id" json:"templateId"`    // 模板ID
+	Name        string             `bson:"name" json:"name"`                 // 模板名称
+	Author      string             `bson:"author" json:"author"`             // 作者
+	Severity    string             `bson:"severity" json:"severity"`         // 严重级别: critical/high/medium/low/info
+	Description string             `bson:"description" json:"description"`   // 描述
+	Tags        []string           `bson:"tags" json:"tags"`                 // 标签
+	Category    string             `bson:"category" json:"category"`         // 分类(目录名)
+	Protocol    string             `bson:"protocol" json:"protocol"`         // 请求协议: http/dns/network/ssl/file/headless等
+	Vendor      string             `bson:"vendor" json:"vendor,omitempty"`   // 厂商(metadata.vendor)
+	Product     string             `bson:"product" json:"product,omitempty"` // 产品为空仍需落库，缺字段表示待迁移
+	FilePath    string             `bson:"file_path" json:"filePath"`        // 相对文件路径
+	Content     string             `bson:"content" json:"content"`           // YAML内容
+	Enabled     bool               `bson:"enabled" json:"enabled"`           // 是否启用
+	SyncTime    time.Time          `bson:"sync_time" json:"syncTime"`        // 同步时间
+	// 模板类别标记（code / dos / fuzz）：同步/导入时按内容判定并刷新，首次入库默认停用；
+	// 不影响管理员此后显式启用的状态。旧数据无此字段
+	DisabledReason string `bson:"disabled_reason,omitempty" json:"disabledReason,omitempty"`
 
 	// 漏洞知识库字段
 	CvssScore   float64  `bson:"cvss_score,omitempty" json:"cvssScore,omitempty"`     // CVSS评分
@@ -646,32 +661,43 @@ func (m *NucleiTemplateModel) Upsert(ctx context.Context, doc *NucleiTemplate) e
 	// $set 不能包含 _id，否则已存在文档更新会报错（_id 不可变）
 	update := bson.M{
 		"$set": bson.M{
-			"template_id":  doc.TemplateId,
-			"name":         doc.Name,
-			"author":       doc.Author,
-			"severity":     doc.Severity,
-			"description":  doc.Description,
-			"tags":         doc.Tags,
-			"category":     doc.Category,
-			"protocol":     doc.Protocol,
-			"vendor":       doc.Vendor,
-			"product":      doc.Product,
-			"file_path":    doc.FilePath,
-			"content":      doc.Content,
-			"enabled":      doc.Enabled,
-			"sync_time":    doc.SyncTime,
-			"cvss_score":   doc.CvssScore,
-			"cvss_metrics": doc.CvssMetrics,
-			"cve_ids":      doc.CveIds,
-			"cwe_ids":      doc.CweIds,
-			"references":   doc.References,
-			"remediation":  doc.Remediation,
+			"template_id":     doc.TemplateId,
+			"name":            doc.Name,
+			"author":          doc.Author,
+			"severity":        doc.Severity,
+			"description":     doc.Description,
+			"tags":            doc.Tags,
+			"category":        doc.Category,
+			"protocol":        doc.Protocol,
+			"vendor":          doc.Vendor,
+			"product":         doc.Product,
+			"file_path":       doc.FilePath,
+			"content":         doc.Content,
+			"sync_time":       doc.SyncTime,
+			"cvss_score":      doc.CvssScore,
+			"cvss_metrics":    doc.CvssMetrics,
+			"cve_ids":         doc.CveIds,
+			"cwe_ids":         doc.CweIds,
+			"references":      doc.References,
+			"remediation":     doc.Remediation,
+			"disabled_reason": doc.DisabledReason,
 		},
-		"$setOnInsert": bson.M{"_id": doc.Id},
+		"$setOnInsert": bson.M{"_id": doc.Id, "enabled": doc.Enabled},
 	}
 	opts := options.Update().SetUpsert(true)
 	_, err := m.coll.UpdateOne(ctx, filter, update, opts)
 	return err
+}
+
+func (m *NucleiTemplateModel) SeedBuiltins(ctx context.Context, docs []*NucleiTemplate) (int, error) {
+	now := time.Now()
+	seeds := make([]builtinSeed, 0, len(docs))
+	for _, src := range docs {
+		doc := *src
+		doc.SyncTime = now
+		seeds = append(seeds, builtinSeed{doc.TemplateId, bson.M{"template_id": doc.TemplateId}, &doc, &doc.Id})
+	}
+	return seedBuiltins(ctx, m.coll, seeds)
 }
 
 func (m *NucleiTemplateModel) BulkUpsert(ctx context.Context, docs []*NucleiTemplate) error {
@@ -703,7 +729,6 @@ func (m *NucleiTemplateModel) BulkUpsert(ctx context.Context, docs []*NucleiTemp
 				"product":      doc.Product,
 				"file_path":    doc.FilePath,
 				"content":      doc.Content,
-				"enabled":      doc.Enabled,
 				"sync_time":    doc.SyncTime,
 				"cvss_score":   doc.CvssScore,
 				"cvss_metrics": doc.CvssMetrics,
@@ -712,7 +737,7 @@ func (m *NucleiTemplateModel) BulkUpsert(ctx context.Context, docs []*NucleiTemp
 				"references":   doc.References,
 				"remediation":  doc.Remediation,
 			},
-			"$setOnInsert": bson.M{"_id": doc.Id},
+			"$setOnInsert": bson.M{"_id": doc.Id, "enabled": doc.Enabled},
 		}
 		models = append(models, mongo.NewUpdateOneModel().SetFilter(filter).SetUpdate(update).SetUpsert(true))
 	}

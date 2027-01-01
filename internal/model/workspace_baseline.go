@@ -17,13 +17,13 @@ const DefaultNewAssetWindowDays = 7
 // WorkspaceBaseline 记录每个工作空间的首次扫描基线，用于抑制首次扫描的全量新增通知（G2）。
 // 集合: workspace_baseline（全局单集合 + workspace_id 过滤，参照 crontask 模式）。
 type WorkspaceBaseline struct {
-	Id                   primitive.ObjectID `bson:"_id,omitempty" json:"id"`
-	WorkspaceId          string             `bson:"workspace_id" json:"workspaceId"`
+	Id                    primitive.ObjectID `bson:"_id,omitempty" json:"id"`
+	WorkspaceId           string             `bson:"workspace_id" json:"workspaceId"`
 	BaselineEstablishedAt time.Time          `bson:"baseline_established_at,omitempty" json:"baselineEstablishedAt,omitempty"`
-	BaselineTaskId       string             `bson:"baseline_task_id,omitempty" json:"baselineTaskId,omitempty"`
-	NewAssetWindowDays   int                `bson:"new_asset_window_days" json:"newAssetWindowDays"`
-	CreateTime           time.Time          `bson:"create_time" json:"createTime"`
-	UpdateTime           time.Time          `bson:"update_time" json:"updateTime"`
+	BaselineTaskId        string             `bson:"baseline_task_id,omitempty" json:"baselineTaskId,omitempty"`
+	NewAssetWindowDays    int                `bson:"new_asset_window_days" json:"newAssetWindowDays"`
+	CreateTime            time.Time          `bson:"create_time" json:"createTime"`
+	UpdateTime            time.Time          `bson:"update_time" json:"updateTime"`
 }
 
 // IsEstablished 基线是否已建立（非首次扫描）
@@ -50,7 +50,7 @@ func NewWorkspaceBaselineModel(db *mongo.Database) *WorkspaceBaselineModel {
 		{Keys: bson.D{{Key: "workspace_id", Value: 1}}},
 	}
 	if err := ensureIndexes(coll, indexes); err != nil {
-		logx.Errorf("[WorkspaceBaseline] ensureIndexes failed: %v", err)
+		logx.Errorf("[WorkspaceBaseline] ensureIndexes failed: %T", err)
 	}
 	return &WorkspaceBaselineModel{coll: coll}
 }
@@ -75,13 +75,13 @@ func (m *WorkspaceBaselineModel) Establish(ctx context.Context, workspaceId, tas
 	update := bson.M{
 		"$set": bson.M{
 			"baseline_established_at": now,
-			"baseline_task_id":       taskId,
-			"new_asset_window_days":  DefaultNewAssetWindowDays,
-			"update_time":            now,
+			"baseline_task_id":        taskId,
+			"new_asset_window_days":   DefaultNewAssetWindowDays,
+			"update_time":             now,
 		},
 		"$setOnInsert": bson.M{
 			"workspace_id": workspaceId,
-			"create_time": now,
+			"create_time":  now,
 		},
 	}
 	opts := options.Update().SetUpsert(true)

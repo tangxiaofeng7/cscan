@@ -2,10 +2,10 @@ package model
 
 import (
 	"context"
-	"os"
-	"strings"
 	"testing"
 	"time"
+
+	"cscan/pkg/testdb"
 
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/bson/primitive"
@@ -17,11 +17,7 @@ import (
 // This prevents a normal unit-test run from modifying a developer's local data.
 func mongoTestDB(t *testing.T) (*mongo.Database, func()) {
 	t.Helper()
-	uri := os.Getenv("CSCAN_TEST_MONGO_URI")
-	if uri == "" {
-		t.Skip("CSCAN_TEST_MONGO_URI not set, skip asset inventory DB test")
-	}
-
+	uri := testdb.URI(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	client, err := mongo.Connect(ctx, options.Client().ApplyURI(uri))
@@ -33,12 +29,18 @@ func mongoTestDB(t *testing.T) (*mongo.Database, func()) {
 		t.Fatalf("ping MongoDB: %v", err)
 	}
 
-	db := client.Database("cscan_test_asset_inventory_" + strings.ReplaceAll(t.Name(), "/", "_"))
+	// MongoDB database names must be shorter than 64 bytes, even for long subtest names.
+	db := client.Database("cscan_inventory_" + primitive.NewObjectID().Hex())
+	t.Logf("isolated database %s", db.Name())
 	cleanup := func() {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cleanupCancel()
-		_ = db.Drop(cleanupCtx)
-		_ = client.Disconnect(cleanupCtx)
+		if err := db.Drop(cleanupCtx); err != nil {
+			t.Errorf("drop isolated database: %v", err)
+		}
+		if err := client.Disconnect(cleanupCtx); err != nil {
+			t.Errorf("disconnect: %v", err)
+		}
 	}
 	return db, cleanup
 }

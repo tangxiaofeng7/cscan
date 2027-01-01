@@ -2,11 +2,14 @@ package model
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/bson/primitive"
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
+	"go.mongodb.org/mongo-driver/mongo/readpref"
 )
 
 const (
@@ -20,6 +23,7 @@ const (
 
 // Role 角色定义
 type Role struct {
+	Revision     string      `bson:"revision,omitempty" json:"revision"`
 	Id           interface{} `bson:"_id,omitempty" json:"id"`
 	Name         string      `bson:"name" json:"name"`                // 角色名: superadmin / admin / user / 自定义
 	DisplayName  string      `bson:"display_name" json:"displayName"` // 显示名
@@ -29,6 +33,10 @@ type Role struct {
 	IsSuperadmin bool        `bson:"is_superadmin" json:"isSuperadmin"` // 是否拥有管理员接口权限
 	CreateTime   time.Time   `bson:"create_time" json:"createTime"`
 	UpdateTime   time.Time   `bson:"update_time" json:"updateTime"`
+
+	// Separate from the role editor's revision. A completed assignment
+	// invalidates a pending deletion, not an administrator's menu draft.
+	AssignmentRevision string `bson:"assignment_revision,omitempty" json:"-"`
 }
 
 // RoleModel 角色数据访问
@@ -43,24 +51,61 @@ func NewRoleModel(db *mongo.Database) *RoleModel {
 }
 
 func (m *RoleModel) EnsureIndexes() error {
+	return m.EnsureUniqueName(context.Background())
+}
+
+func (m *RoleModel) EnsureUniqueName(ctx context.Context) error {
 	idx := mongo.IndexModel{
 		Keys:    bson.D{{Key: "name", Value: 1}},
 		Options: options.Index().SetUnique(true),
 	}
-	_, err := m.coll.Indexes().CreateOne(context.Background(), idx)
+	_, err := m.coll.Indexes().CreateOne(ctx, idx)
+	if !isIndexConflictError(err) {
+		return err
+	}
+	// Older deployments may have named the index explicitly. Ask MongoDB
+	// to verify the full definition under that name, including uniqueness.
+	cursor, listErr := m.coll.Indexes().List(ctx)
+	if listErr != nil {
+		return listErr
+	}
+	var indexes []struct {
+		Name   string `bson:"name"`
+		Keys   bson.D `bson:"key"`
+		Unique bool   `bson:"unique"`
+	}
+	if listErr = cursor.All(ctx, &indexes); listErr != nil {
+		return listErr
+	}
+	for _, existing := range indexes {
+		if existing.Unique && len(existing.Keys) == 1 && existing.Keys[0].Key == "name" {
+			idx.Options.SetName(existing.Name)
+			if _, err = m.coll.Indexes().CreateOne(ctx, idx); err == nil {
+				return nil
+			}
+		}
+	}
 	return err
 }
 
 func (m *RoleModel) FindByName(ctx context.Context, name string) (*Role, error) {
-	var doc Role
-	err := m.coll.FindOne(ctx, bson.M{"name": name}).Decode(&doc)
+	// Older databases may still have duplicate names if index creation failed.
+	// Neither permissions nor edits may depend on which record MongoDB returns first.
+	cursor, err := m.coll.Find(ctx, bson.M{"name": name}, options.Find().SetLimit(2))
 	if err != nil {
-		if err == mongo.ErrNoDocuments {
-			return nil, nil
-		}
 		return nil, err
 	}
-	return &doc, nil
+	var roles []Role
+	if err := cursor.All(ctx, &roles); err != nil {
+		return nil, err
+	}
+	if len(roles) == 0 {
+		return nil, nil
+	}
+	if len(roles) != 1 || roles[0].Name != name {
+		return nil, errors.New("ambiguous role name")
+	}
+	return &roles[0], nil
 }
 
 func (m *RoleModel) FindAll(ctx context.Context) ([]Role, error) {
@@ -68,7 +113,7 @@ func (m *RoleModel) FindAll(ctx context.Context) ([]Role, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer cursor.Close(ctx)
+	// Cursor.All owns cleanup, including when iteration or decoding fails.
 	var docs []Role
 	if err = cursor.All(ctx, &docs); err != nil {
 		return nil, err
@@ -78,20 +123,94 @@ func (m *RoleModel) FindAll(ctx context.Context) ([]Role, error) {
 
 func (m *RoleModel) Insert(ctx context.Context, doc *Role) error {
 	now := time.Now()
+	doc.Revision = primitive.NewObjectID().Hex()
 	doc.CreateTime = now
 	doc.UpdateTime = now
 	_, err := m.coll.InsertOne(ctx, doc)
 	return err
 }
 
-func (m *RoleModel) Update(ctx context.Context, name string, update bson.M) error {
+// Existing roles get a real revision on their first guarded write.
+func (r *Role) EditRevision() string {
+	if r.Revision == "" {
+		return "initial"
+	}
+	return r.Revision
+}
+
+func (r *Role) editFilter(deleting bool) bson.M {
+	filter := bson.M{"_id": r.Id, "name": r.Name, "revision": r.Revision}
+	if r.Revision == "" {
+		filter["revision"] = bson.M{"$in": bson.A{nil, ""}}
+	}
+	// Older writers may not advance revision. Compare the exact snapshot,
+	// including array shape, without interpreting labels as field references.
+	current := bson.A{
+		"$name", bson.M{"$ifNull": bson.A{"$revision", ""}},
+		bson.M{"$ifNull": bson.A{"$display_name", ""}}, bson.M{"$ifNull": bson.A{"$description", ""}},
+		bson.M{"$ifNull": bson.A{"$is_built_in", false}}, bson.M{"$ifNull": bson.A{"$is_superadmin", false}},
+		bson.M{"$ifNull": bson.A{"$menu_paths", nil}},
+	}
+	expected := bson.A{r.Name, r.Revision, r.DisplayName, r.Description, r.IsBuiltIn, r.IsSuperadmin, r.MenuPaths}
+	if deleting {
+		if r.AssignmentRevision == "" {
+			filter["assignment_revision"] = bson.M{"$exists": false}
+		} else {
+			current = append(current, "$assignment_revision")
+			expected = append(expected, r.AssignmentRevision)
+		}
+	}
+	filter["$expr"] = bson.M{"$eq": bson.A{current, bson.M{"$literal": expected}}}
+	return filter
+}
+
+func (m *RoleModel) Update(ctx context.Context, role *Role, update bson.M) error {
 	update["update_time"] = time.Now()
-	_, err := m.coll.UpdateOne(ctx, bson.M{"name": name}, bson.M{"$set": update})
+	update["revision"] = primitive.NewObjectID().Hex()
+	result, err := m.coll.UpdateOne(ctx, role.editFilter(false), bson.M{"$set": update})
+	if err == nil && result.MatchedCount == 0 {
+		return mongo.ErrNoDocuments
+	}
 	return err
 }
 
-func (m *RoleModel) Delete(ctx context.Context, name string) error {
-	_, err := m.coll.DeleteOne(ctx, bson.M{"name": name})
+func (m *RoleModel) Delete(ctx context.Context, role *Role) error {
+	filter := role.editFilter(true)
+	filter["$or"] = bson.A{
+		bson.M{"pending_assignments": bson.M{"$exists": false}},
+		bson.M{"pending_assignments": bson.M{"$size": 0}},
+	}
+	result, err := m.coll.DeleteOne(ctx, filter)
+	if err == nil && result.DeletedCount == 0 {
+		return mongo.ErrNoDocuments
+	}
+	return err
+}
+
+// ReserveAssignment pins the exact role authorized for the account write.
+// Deletion checks both pending reservations and completions since its read.
+func (m *RoleModel) ReserveAssignment(ctx context.Context, role *Role, userID primitive.ObjectID) (primitive.ObjectID, error) {
+	id := primitive.NewObjectID()
+	marker := bson.M{"id": id, "user_id": userID}
+	result, err := m.coll.UpdateOne(ctx, role.editFilter(false), bson.M{"$push": bson.M{"pending_assignments": marker}})
+	if err != nil {
+		return primitive.NilObjectID, err
+	}
+	if result.MatchedCount == 0 {
+		return primitive.NilObjectID, mongo.ErrNoDocuments
+	}
+	return id, nil
+}
+
+func (m *RoleModel) FinishAssignment(ctx context.Context, role *Role, id primitive.ObjectID) error {
+	filter := bson.M{"_id": role.Id, "name": role.Name, "pending_assignments.id": id}
+	result, err := m.coll.UpdateOne(ctx, filter, bson.M{
+		"$pull": bson.M{"pending_assignments": bson.M{"id": id}},
+		"$set":  bson.M{"assignment_revision": id.Hex()},
+	})
+	if err == nil && result.MatchedCount == 0 {
+		return mongo.ErrNoDocuments
+	}
 	return err
 }
 
@@ -99,6 +218,10 @@ func (m *RoleModel) Delete(ctx context.Context, name string) error {
 // 已存在的角色只补齐内置标记与管理员标记，不覆盖管理员已调整过的 menu_paths；
 // superadmin 例外——始终强制全量菜单，避免误配置把自己锁在系统外。
 func (m *RoleModel) EnsureBuiltInRoles(ctx context.Context) error {
+	// Never update an arbitrary built-in role after a failed index migration.
+	if err := m.EnsureUniqueName(ctx); err != nil {
+		return err
+	}
 	all := MenuPathList()
 	builtIns := []Role{
 		{Name: RoleSuperadmin, DisplayName: "超级管理员", Description: "拥有全部菜单与管理接口权限", MenuPaths: all, IsBuiltIn: true, IsSuperadmin: true},
@@ -146,31 +269,32 @@ func (m *RoleModel) EnsureBuiltInRoles(ctx context.Context) error {
 
 // CountUsersByRole 统计仍在使用指定角色的用户数，用于删除角色前的占用检查
 func (m *RoleModel) CountUsersByRole(ctx context.Context, roleName string) (int64, error) {
-	return m.coll.Database().Collection(UserCollection).CountDocuments(ctx, bson.M{"role": roleName})
+	users := m.coll.Database().Collection(UserCollection, options.Collection().SetReadPreference(readpref.Primary()))
+	return users.CountDocuments(ctx, bson.M{"role": roleName})
 }
 
-// MenuPathList 返回系统全部可配置菜单路径（与前端路由一致）
+// 列表与行尾新建共用一行，但分别授权。接口权限和角色菜单使用相同的路径。
+const (
+	MenuTask           = "/task"
+	MenuTaskCreate     = "/task/create"
+	MenuCronTask       = "/cron-task"
+	MenuCronTaskCreate = "/cron-task/create"
+	MenuScanTemplate   = "/task/template"
+)
+
+// MenuPathList 和普通用户共用基础菜单。扩展菜单只进入可配置清单。
 func MenuPathList() []string {
-	return []string{
-		"/dashboard",
-		"/asset-management/space-search",
-		"/task",
-		"/task/create",
-		"/task/edit/:id",
-		"/task/detail",
-		"/task/template",
-		"/report",
+	return append(DefaultUserMenuPaths(),
 		"/space-engine/online-search",
 		"/space-engine/api-config",
 		"/space-engine/cron-task",
-		"/cron-task",
-		"/cron-task/create",
-		"/cron-task/edit/:id",
 		"/settings-subfinder",
 		"/poc",
 		"/fingerprint",
 		"/blacklist",
+		"/proxy-pool",
 		"/ai-config",
+		"/settings-mcp",
 		"/worker",
 		"/worker-logs",
 		"/settings-notify",
@@ -180,25 +304,54 @@ func MenuPathList() []string {
 		"/organization",
 		"/settings-branding",
 		"/settings-role",
-	}
+	)
 }
 
-// DefaultUserMenuPaths 内置 user 角色的默认菜单：资产/任务可见，系统管理不可见
+// DefaultUserMenuPaths 仅用于内置 user 的初始授权。列表、新建、详情和编辑均独立授权。
 func DefaultUserMenuPaths() []string {
 	return []string{
 		"/dashboard",
 		"/asset-management/space-search",
-		"/task",
-		"/task/create",
-		"/task/edit/:id",
-		"/task/detail",
-		"/task/template",
+		MenuTask, MenuTaskCreate,
+		MenuCronTask, MenuCronTaskCreate,
+		MenuScanTemplate,
 		"/report",
-		"/cron-task",
-		"/cron-task/create",
+		// 需要具体记录的子页不作为菜单入口。
+		"/task/detail",
+		"/task/edit/:id",
 		"/cron-task/edit/:id",
-		"/worker",
 	}
+}
+
+// AssignableMenuPaths mirrors the console's role editor. Delegated
+// administrators cannot receive the built-in-only management menu.
+func AssignableMenuPaths(roleName string, isAdmin bool, paths []string) []string {
+	builtinAdmin := roleName == RoleAdmin || roleName == RoleSuperadmin
+	result := make([]string, 0, len(paths))
+	seen := make(map[string]bool, len(paths))
+	for _, path := range paths {
+		// 兼容旧角色已经授予的出口代理菜单，不给未授权的角色增加权限。
+		if path == "/settings-proxy" {
+			path = "/proxy-pool"
+		}
+		if seen[path] || !IsValidMenuPath(path) {
+			continue
+		}
+		switch path {
+		case "/settings-mcp":
+			if !builtinAdmin {
+				continue
+			}
+		case "/ai-config", "/user", "/registration-config", "/organization", "/settings-branding",
+			"/settings-role", "/settings-notify", "/proxy-pool", "/worker", "/worker-logs":
+			if !builtinAdmin && (!isAdmin || roleName == RoleUser) {
+				continue
+			}
+		}
+		seen[path] = true
+		result = append(result, path)
+	}
+	return result
 }
 
 // IsValidMenuPath 校验菜单路径是否在系统可配置范围内

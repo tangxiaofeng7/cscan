@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"go.mongodb.org/mongo-driver/bson"
-	"go.mongodb.org/mongo-driver/bson/bsontype"
 	"go.mongodb.org/mongo-driver/bson/primitive"
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
@@ -654,17 +653,17 @@ func executorRawContainsValidatorMarker(raw bson.Raw) bool {
 	for _, element := range elements {
 		value := element.Value()
 		switch value.Type {
-		case bsontype.EmbeddedDocument:
+		case bson.TypeEmbeddedDocument:
 			if executorRawContainsValidatorMarker(value.Document()) {
 				return true
 			}
-		case bsontype.Array:
+		case bson.TypeArray:
 			values, err := value.Array().Values()
 			if err != nil {
 				continue
 			}
 			for _, arrayValue := range values {
-				if arrayValue.Type == bsontype.EmbeddedDocument && executorRawContainsValidatorMarker(arrayValue.Document()) {
+				if arrayValue.Type == bson.TypeEmbeddedDocument && executorRawContainsValidatorMarker(arrayValue.Document()) {
 					return true
 				}
 			}
@@ -1235,10 +1234,10 @@ func executorRawIdentifier(raw bson.Raw, field string) (string, bool) {
 		return "", false
 	}
 	switch value.Type {
-	case bsontype.String:
+	case bson.TypeString:
 		text := value.StringValue()
 		return text, text != ""
-	case bsontype.ObjectID:
+	case bson.TypeObjectID:
 		id := value.ObjectID()
 		return id.Hex(), !id.IsZero()
 	default:
@@ -1248,11 +1247,11 @@ func executorRawIdentifier(raw bson.Raw, field string) (string, bool) {
 
 func executorRawEffectiveTime(raw bson.Raw) primitive.DateTime {
 	for _, field := range []string{"update_time", "create_time"} {
-		if value, err := raw.LookupErr(field); err == nil && value.Type == bsontype.DateTime {
+		if value, err := raw.LookupErr(field); err == nil && value.Type == bson.TypeDateTime {
 			return primitive.DateTime(value.DateTime())
 		}
 	}
-	if value, err := raw.LookupErr("_id"); err == nil && value.Type == bsontype.ObjectID {
+	if value, err := raw.LookupErr("_id"); err == nil && value.Type == bson.TypeObjectID {
 		return primitive.NewDateTimeFromTime(value.ObjectID().Timestamp())
 	}
 	return primitive.NewDateTimeFromTime(time.Unix(0, 0).UTC())
@@ -1519,7 +1518,7 @@ func executorExtremeDateTime(
 	found := false
 	for _, snapshot := range snapshots {
 		value, err := snapshot.document.LookupErr(field)
-		if err != nil || value.Type != bsontype.DateTime {
+		if err != nil || value.Type != bson.TypeDateTime {
 			continue
 		}
 		candidate := primitive.DateTime(value.DateTime())
@@ -1719,13 +1718,13 @@ func executorPriorityValue(raw bson.Raw) (present bool, priority int, valid bool
 
 	var numeric int64
 	switch value.Type {
-	case bsontype.Int32:
+	case bson.TypeInt32:
 		numeric = int64(value.Int32())
 		canonical = numeric >= executorTaskPriorityMin && numeric <= executorTaskPriorityMax
-	case bsontype.Int64:
+	case bson.TypeInt64:
 		numeric = value.Int64()
 		canonical = numeric >= executorTaskPriorityMin && numeric <= executorTaskPriorityMax
-	case bsontype.Double:
+	case bson.TypeDouble:
 		doubleValue := value.Double()
 		if math.IsNaN(doubleValue) || math.IsInf(doubleValue, 0) || math.Trunc(doubleValue) != doubleValue {
 			return true, 0, false, false

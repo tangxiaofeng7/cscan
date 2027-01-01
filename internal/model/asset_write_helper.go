@@ -1,9 +1,14 @@
 package model
 
 import (
+	"bytes"
+	"encoding/json/jsontext"
+	"slices"
 	"sort"
 	"strings"
 	"time"
+
+	"cscan/pkg/utils"
 
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/bson/primitive"
@@ -30,22 +35,14 @@ type AssetWriteOptions struct {
 // AppDisplayName 返回技术条目的展示名：剥掉 [来源] 后缀与 :版本号，保留原始大小写。
 // NormalizeAppKey 即其忽略大小写形式。
 func AppDisplayName(app string) string {
-	name := strings.TrimSpace(app)
-	// 剥掉末尾的 [来源] 后缀，口径与前端 getTechName 的 /\[[^\]]*\]\s*$/ 一致
-	if i := strings.LastIndex(name, "["); i >= 0 && strings.HasSuffix(name, "]") {
-		name = strings.TrimSpace(name[:i])
-	}
-	if colon := strings.Index(name, ":"); colon > 0 {
-		name = strings.TrimSpace(name[:colon])
-	}
-	return name
+	return utils.AppDisplayName(app)
 }
 
 // NormalizeAppKey 返回技术条目的归一化比较键：剥掉 [来源] 后缀与 :版本号后忽略大小写。
 // 与前端展示归一化口径一致（web/src/utils/tech.js getTechName），
 // 用于把 "Nginx[httpx]"、"Nginx:1.18[httpx+custom(id)]"、"nginx" 识别为同一技术。
 func NormalizeAppKey(app string) string {
-	return strings.ToLower(AppDisplayName(app))
+	return utils.NormalizeAppKey(app)
 }
 
 // MergeAppsDedup 按归一化键合并既有与新检测的技术条目并去重：
@@ -97,6 +94,12 @@ func BuildAssetSetOnInsert(now time.Time, taskId string) bson.M {
 	}
 }
 
+// Registered addresses, ownership and service identity are administrator data.
+// Omit them entirely on observation writes so concurrent edits also survive.
+func preserveRegistration(existing *Asset, opts AssetWriteOptions) bool {
+	return existing != nil && existing.Source == "import" && !opts.IsManual
+}
+
 // BuildAssetUpdateDoc builds the MongoDB update document for an asset write.
 // Returns the update doc and the field-level diff (changes) against existing.
 // existing == nil means the asset is new; the doc will include $setOnInsert.
@@ -130,26 +133,41 @@ func BuildAssetUpdateDoc(newAsset *Asset, existing *Asset, opts AssetWriteOption
 	setFields := bson.M{}
 	addToSet := bson.M{}
 
-	// Core identity fields (always written; identity-bearing).
-	setFields["host"] = newAsset.Host
-	setFields["port"] = newAsset.Port
-	setFields["authority"] = newAsset.Authority
-	setFields["is_http"] = newAsset.IsHTTP
-
-	// Business fields — omit-if-empty to preserve existing data.
-	if newAsset.Service != "" {
-		setFields["service"] = newAsset.Service
-	}
-	if newAsset.Source != "" {
-		setFields["source"] = newAsset.Source
-	}
-	if newAsset.Category != "" {
-		setFields["category"] = newAsset.Category
+	registered := preserveRegistration(existing, opts)
+	if registered {
+		// Older imports used taskId for the business association, including
+		// the unassigned value. Preserve it before advancing the observation.
+		if existing.BusinessTaskID == nil && newAsset.TaskId != "" {
+			setFields["business_task_id"] = existing.TaskId
+		}
+	} else {
+		setFields["host"] = newAsset.Host
+		setFields["port"] = newAsset.Port
+		setFields["authority"] = newAsset.Authority
+		setFields["is_http"] = newAsset.IsHTTP
+		if newAsset.Service != "" {
+			setFields["service"] = newAsset.Service
+		}
+		if newAsset.Source != "" {
+			setFields["source"] = newAsset.Source
+		}
+		if newAsset.Category != "" {
+			setFields["category"] = newAsset.Category
+		}
+		if newAsset.Domain != "" {
+			setFields["domain"] = newAsset.Domain
+		}
+		if newAsset.OrgId != "" {
+			setFields["org_id"] = newAsset.OrgId
+		}
+		if len(newAsset.Ip.IpV4) > 0 || len(newAsset.Ip.IpV6) > 0 {
+			setFields["ip"] = newAsset.Ip
+		}
 	}
 	if newAsset.Server != "" {
 		setFields["server"] = newAsset.Server
 	}
-	if newAsset.Banner != "" {
+	if newAsset.Banner != "" && (isNew || slices.ContainsFunc(changes, func(c FieldChange) bool { return c.Field == "banner" })) {
 		setFields["banner"] = newAsset.Banner
 	}
 	if newAsset.Title != "" {
@@ -186,21 +204,11 @@ func BuildAssetUpdateDoc(newAsset *Asset, existing *Asset, opts AssetWriteOption
 	if newAsset.CName != "" {
 		setFields["cname"] = newAsset.CName
 	}
-	if newAsset.Domain != "" {
-		setFields["domain"] = newAsset.Domain
-	}
-	if newAsset.OrgId != "" {
-		setFields["org_id"] = newAsset.OrgId
-	}
-	if len(newAsset.Ip.IpV4) > 0 || len(newAsset.Ip.IpV6) > 0 {
-		setFields["ip"] = newAsset.Ip
-	}
-
 	// User-editable fields — manual writes may clear; others omit-if-empty.
-	if opts.AllowClearUserFields {
+	if !registered && opts.AllowClearUserFields {
 		setFields["memo"] = newAsset.Memo
 		setFields["color"] = newAsset.ColorTag
-	} else {
+	} else if !registered {
 		if newAsset.Memo != "" {
 			setFields["memo"] = newAsset.Memo
 		}
@@ -213,13 +221,11 @@ func BuildAssetUpdateDoc(newAsset *Asset, existing *Asset, opts AssetWriteOption
 	// app: 归一化合并去重后整体 $set（而非 $addToSet 累积），
 	// 收敛多轮流式入库产生的来源后缀变体（"Nginx[httpx]" vs "Nginx[custom(id)]"）；
 	// 合并结果与库内一致时不写，保持 omit-if-empty 语义。
-	var appChanged bool
 	if len(newAsset.App) > 0 {
 		if isNew {
 			setFields["app"] = newAsset.App
 		} else if merged := MergeAppsDedup(existing.App, newAsset.App); sortedJoin(merged) != sortedJoin(existing.App) {
 			setFields["app"] = merged
-			appChanged = true
 		}
 	}
 	if len(newAsset.Labels) > 0 {
@@ -228,8 +234,7 @@ func BuildAssetUpdateDoc(newAsset *Asset, existing *Asset, opts AssetWriteOption
 
 	// update_time: only advance when there is a real change or the asset is new.
 	// Avoids no-op writes regressing the field.
-	hasChange := len(changes) > 0 || len(addToSet) > 0 || appChanged
-	if isNew || hasChange || opts.IsDifferentTask {
+	if isNew || len(changes) > 0 || opts.IsDifferentTask {
 		setFields["update_time"] = now
 	}
 
@@ -291,7 +296,7 @@ func diffAssetChanges(existing *Asset, newAsset *Asset, opts AssetWriteOptions) 
 		}
 		// empty new value = "not provided" — omit-if-empty skips the write,
 		// so don't report a change for it (unless manual clear is allowed).
-		if newV == "" && !opts.AllowClearUserFields {
+		if newV == "" && !(opts.AllowClearUserFields && (field == "memo" || field == "color")) {
 			return
 		}
 		changes = append(changes, FieldChange{
@@ -302,43 +307,50 @@ func diffAssetChanges(existing *Asset, newAsset *Asset, opts AssetWriteOptions) 
 	}
 
 	addChange("title", existing.Title, newAsset.Title, 200)
-	addChange("service", existing.Service, newAsset.Service, 0)
+	registered := preserveRegistration(existing, opts)
+	if !registered {
+		addChange("service", existing.Service, newAsset.Service, 0)
+		addChange("domain", existing.Domain, newAsset.Domain, 0)
+		addChange("category", existing.Category, newAsset.Category, 0)
+		addChange("source", existing.Source, newAsset.Source, 0)
+		addChange("org_id", existing.OrgId, newAsset.OrgId, 0)
+	}
 	addChange("httpStatus", existing.HttpStatus, newAsset.HttpStatus, 0)
 	addChange("server", existing.Server, newAsset.Server, 0)
-	addChange("banner", existing.Banner, newAsset.Banner, 200)
+	if opts.IsManual || !sameBanner(existing.Banner, newAsset.Banner) {
+		addChange("banner", existing.Banner, newAsset.Banner, 200)
+	}
 	addChange("iconHash", existing.IconHash, newAsset.IconHash, 0)
 	addChange("header", existing.HttpHeader, newAsset.HttpHeader, 500)
 	addChange("body", existing.HttpBody, newAsset.HttpBody, 500)
 	addChange("screenshot", existing.Screenshot, newAsset.Screenshot, 0)
 	addChange("cert", existing.Cert, newAsset.Cert, 500)
 	addChange("cname", existing.CName, newAsset.CName, 0)
-	addChange("domain", existing.Domain, newAsset.Domain, 0)
-	addChange("category", existing.Category, newAsset.Category, 0)
-	addChange("source", existing.Source, newAsset.Source, 0)
-	addChange("org_id", existing.OrgId, newAsset.OrgId, 0)
 
 	// App: compare by the normalized merge result (same as the actual $set
 	// payload), so a re-detect with a different source suffix that collapses
 	// to the stored variant is not reported as a change.
-	if mergedApp := MergeAppsDedup(existing.App, newAsset.App); sortedJoin(mergedApp) != sortedJoin(existing.App) {
-		changes = append(changes, FieldChange{
-			Field:    "app",
-			OldValue: truncateForChange(sortedJoin(existing.App), 500),
-			NewValue: truncateForChange(sortedJoin(mergedApp), 500),
-		})
+	if len(newAsset.App) > 0 {
+		mergedApp := MergeAppsDedup(existing.App, newAsset.App)
+		if sortedJoin(mergedApp) != sortedJoin(existing.App) {
+			changes = append(changes, FieldChange{
+				Field:    "app",
+				OldValue: truncateForChange(sortedJoin(existing.App), 500),
+				NewValue: truncateForChange(sortedJoin(mergedApp), 500),
+			})
+		}
 	}
 
-	// Labels: sorted join compares order-independent.
-	if sortedJoin(existing.Labels) != sortedJoin(newAsset.Labels) {
+	if merged := mergeLabels(existing.Labels, newAsset.Labels); len(merged) > len(existing.Labels) {
 		changes = append(changes, FieldChange{
 			Field:    "labels",
 			OldValue: truncateForChange(sortedJoin(existing.Labels), 500),
-			NewValue: truncateForChange(sortedJoin(newAsset.Labels), 500),
+			NewValue: truncateForChange(sortedJoin(merged), 500),
 		})
 	}
 
 	// Ip: compare IPv4 / IPv6 name lists.
-	if ipChanged(existing.Ip, newAsset.Ip) {
+	if !registered && (len(newAsset.Ip.IpV4) > 0 || len(newAsset.Ip.IpV6) > 0) && ipChanged(existing.Ip, newAsset.Ip) {
 		changes = append(changes, FieldChange{
 			Field:    "ip",
 			OldValue: truncateForChange(ipSummary(existing.Ip), 200),
@@ -347,7 +359,7 @@ func diffAssetChanges(existing *Asset, newAsset *Asset, opts AssetWriteOptions) 
 	}
 
 	// User-editable fields only matter for manual writes.
-	if opts.AllowClearUserFields {
+	if !registered && opts.AllowClearUserFields {
 		addChange("memo", existing.Memo, newAsset.Memo, 0)
 		addChange("color", existing.ColorTag, newAsset.ColorTag, 0)
 	}
@@ -355,21 +367,34 @@ func diffAssetChanges(existing *Asset, newAsset *Asset, opts AssetWriteOptions) 
 	return changes
 }
 
+// fingerprintx 将元数据作为最后一行 JSON 追加到原文。直连和代理可能只差
+// 对象键顺序或字符串转义。保留原文、数组顺序和数字精度，解析失败时按原文比较。
+func sameBanner(a, b string) bool {
+	if a == b {
+		return true
+	}
+	i := strings.LastIndexByte(a, '\n') + 1
+	if i != strings.LastIndexByte(b, '\n')+1 || a[:i] != b[:i] {
+		return false
+	}
+	a, b = a[i:], b[i:]
+	if !strings.HasPrefix(a, "{") || !strings.HasPrefix(b, "{") {
+		return false
+	}
+	order := jsontext.ReorderRawObjects(true)
+	left, err := jsontext.AppendFormat(nil, a, order)
+	if err != nil {
+		return false
+	}
+	right, err := jsontext.AppendFormat(nil, b, order)
+	return err == nil && bytes.Equal(left, right)
+}
+
 func ipChanged(a, b IP) bool {
 	if len(a.IpV4) != len(b.IpV4) || len(a.IpV6) != len(b.IpV6) {
 		return true
 	}
-	for i := range a.IpV4 {
-		if a.IpV4[i].IPName != b.IpV4[i].IPName {
-			return true
-		}
-	}
-	for i := range a.IpV6 {
-		if a.IpV6[i].IPName != b.IpV6[i].IPName {
-			return true
-		}
-	}
-	return false
+	return ipSummary(a) != ipSummary(b)
 }
 
 func ipSummary(ip IP) string {
@@ -380,7 +405,7 @@ func ipSummary(ip IP) string {
 	for _, v := range ip.IpV6 {
 		parts = append(parts, v.IPName)
 	}
-	return strings.Join(parts, ", ")
+	return sortedJoin(parts)
 }
 
 // sortedJoin sorts and joins a string slice for order-independent comparison.

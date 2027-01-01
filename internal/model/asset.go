@@ -3,8 +3,10 @@ package model
 import (
 	"context"
 	"errors"
+	"net/netip"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/zeromicro/go-zero/core/logx"
@@ -13,6 +15,17 @@ import (
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
 )
+
+var hostLabels = regexp.MustCompile(`^([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)*[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$`)
+
+// ValidAssetHost checks the syntax shared by manual import and inventory reads.
+// It deliberately does not normalize the stored value or perform DNS lookups.
+func ValidAssetHost(host string) bool {
+	if ip, err := netip.ParseAddr(host); err == nil {
+		return ip.Zone() == ""
+	}
+	return len(host) <= 253 && hostLabels.MatchString(host)
+}
 
 type IPV4 struct {
 	IPName   string `bson:"ip" json:"ip"`
@@ -56,6 +69,8 @@ type Asset struct {
 	Screenshot                   string              `bson:"screenshot,omitempty" json:"screenshot"`
 	Labels                       []string            `bson:"labels,omitempty" json:"labels"` // 自定义标签
 	OrgId                        string              `bson:"org_id,omitempty" json:"orgId"`
+	BusinessApp                  string              `bson:"business_app,omitempty" json:"-"`     // 手动登记的业务应用，独立于技术指纹
+	BusinessTaskID               *string             `bson:"business_task_id,omitempty" json:"-"` // 手工关联。空串表示明确无关联，缺字段兼容旧数据。
 	ColorTag                     string              `bson:"color,omitempty" json:"colorTag"`
 	Memo                         string              `bson:"memo,omitempty" json:"memo"`
 	IsCDN                        bool                `bson:"cdn,omitempty" json:"isCdn"`
@@ -76,10 +91,19 @@ type Asset struct {
 	// 新增字段 - 风险评分
 	RiskScore float64 `bson:"risk_score,omitempty" json:"riskScore,omitempty"` // 0-100
 	RiskLevel string  `bson:"risk_level,omitempty" json:"riskLevel,omitempty"` // critical/high/medium/low/info/unknown
+
+	// Stored atomically with a new manual import until history and target metadata are durable.
+	PendingImport *AssetHistory `bson:"pending_import,omitempty" json:"-"`
+	// Stored with a change until both its timeline and task snapshot are durable.
+	PendingObservation *AssetHistory `bson:"pending_observation,omitempty" json:"-"`
+	// A manual edit and its original audit event must survive a failed history write together.
+	PendingManual *AssetHistory `bson:"pending_manual,omitempty" json:"-"`
 }
 
 type AssetModel struct {
-	coll *mongo.Collection
+	coll               *mongo.Collection
+	importIndexMu      sync.Mutex
+	importIndexesReady bool
 }
 
 func NewAssetModel(db *mongo.Database) *AssetModel {
@@ -88,6 +112,9 @@ func NewAssetModel(db *mongo.Database) *AssetModel {
 	// 创建索引
 	indexes := []mongo.IndexModel{
 		{Keys: bson.D{{Key: "host", Value: 1}, {Key: "port", Value: 1}}},
+		// 手工登记使用相同的排序规则匹配旧域名，非唯一索引允许历史重复记录并存。
+		{Keys: bson.D{{Key: "host", Value: 1}, {Key: "port", Value: 1}},
+			Options: options.Index().SetName("manual_import_host_port_ci").SetCollation(&manualHostCollation)},
 		{Keys: bson.D{{Key: "authority", Value: 1}}},
 		{Keys: bson.D{{Key: "update_time", Value: -1}}},
 		{Keys: bson.D{{Key: "service", Value: 1}}},
@@ -96,12 +123,14 @@ func NewAssetModel(db *mongo.Database) *AssetModel {
 		{Keys: bson.D{{Key: "risk_score", Value: -1}}},
 		// 新增索引 - 支持"较昨日"时间窗口统计
 		{Keys: bson.D{{Key: "first_seen_time", Value: -1}}},
+		// Legacy and unverified rows do not need a coverage index entry.
+		{Keys: bson.D{{Key: "assessment_ref.key", Value: 1}}, Options: options.Index().SetSparse(true)},
 		// 新增索引 - 支持按状态码/端口过滤的精确匹配（避免全表扫描）
 		{Keys: bson.D{{Key: "status", Value: 1}}},
 		{Keys: bson.D{{Key: "port", Value: 1}}},
 	}
 	if err := ensureIndexes(coll, indexes); err != nil {
-		logx.Errorf("[AssetModel] create indexes failed for %s: %v", coll.Name(), err)
+		logx.Errorf("[AssetModel] create indexes failed for %s: %T", coll.Name(), err)
 	}
 
 	return &AssetModel{
@@ -117,6 +146,9 @@ func (m *AssetModel) Insert(ctx context.Context, doc *Asset) error {
 	doc.CreateTime = now
 	doc.UpdateTime = now
 	doc.IsNewAsset = true
+	if doc.PendingImport != nil {
+		doc.PendingImport.CreateTime = now
+	}
 	if doc.FirstSeenTime.IsZero() {
 		doc.FirstSeenTime = now
 	}
@@ -215,18 +247,19 @@ func (m *AssetModel) FindByHostPort(ctx context.Context, host string, port int) 
 	return &doc, nil
 }
 
+func assetInsertFilter(asset *Asset) bson.M {
+	if asset.Port > 0 {
+		return bson.M{"host": asset.Host, "port": asset.Port}
+	}
+	return bson.M{"authority": asset.Authority}
+}
+
 // InsertIfAbsent 以 (host,port)/authority 为键原子插入：键已存在时不写入并返回 false。
 // 用 $setOnInsert upsert 取代「先查后插」，消除并发写入
 // （异步批量落库通道满回退同步直写时与后台 flush 并发）产生重复文档的竞态，
 // 重复文档会让资产数量虚高且各处统计口径永久对不上。
 func (m *AssetModel) InsertIfAbsent(ctx context.Context, asset *Asset) (bool, error) {
-	var filter bson.M
-	if asset.Port > 0 {
-		filter = bson.M{"host": asset.Host, "port": asset.Port}
-	} else {
-		filter = bson.M{"authority": asset.Authority}
-	}
-	res, err := m.coll.UpdateOne(ctx, filter,
+	res, err := m.coll.UpdateOne(ctx, assetInsertFilter(asset),
 		bson.M{"$setOnInsert": asset},
 		options.Update().SetUpsert(true),
 	)
@@ -271,9 +304,13 @@ func (m *AssetModel) FindWithSort(ctx context.Context, filter bson.M, page, page
 	return docs, nil
 }
 
+// MaxSubdomainPullHosts 单次计划执行最多从库中补充的子域名数量，防止把整个资产库塞进一个任务
+const MaxSubdomainPullHosts = 5000
+
 // FindSubdomainHostsByRootDomain 查询根域名下所有已存在的子域名 host 列表（去重）
-// 用于定时任务"同步拉取所有子域名"功能，把数据库中已有的子域名资产加入扫描目标
-func (m *AssetModel) FindSubdomainHostsByRootDomain(ctx context.Context, rootDomains []string) ([]string, error) {
+// 用于定时任务"同步拉取所有子域名"功能，把数据库中已有的子域名资产加入扫描目标。
+// orgId 非空时只取该组织的资产：组织计划不能顺带扫描其他组织的暴露面
+func (m *AssetModel) FindSubdomainHostsByRootDomain(ctx context.Context, rootDomains []string, orgId string, limit int64) ([]string, error) {
 	if len(rootDomains) == 0 {
 		return nil, nil
 	}
@@ -295,7 +332,13 @@ func (m *AssetModel) FindSubdomainHostsByRootDomain(ctx context.Context, rootDom
 	}
 
 	filter := bson.M{"$or": regexPatterns}
+	if orgId != "" {
+		filter["org_id"] = orgId
+	}
 	opts := options.Find().SetProjection(bson.M{"host": 1, "_id": 0})
+	if limit > 0 {
+		opts.SetLimit(limit)
+	}
 
 	cursor, err := m.coll.Find(ctx, filter, opts)
 	if err != nil {
@@ -367,7 +410,7 @@ func (m *AssetModel) findPagedWithProjection(ctx context.Context, filter bson.M,
 		opts.SetLimit(int64(pageSize))
 	}
 	opts.SetProjection(projection)
-	opts.SetSort(bson.D{{Key: "update_time", Value: -1}})
+	opts.SetSort(bson.D{{Key: "update_time", Value: -1}, {Key: "_id", Value: -1}})
 
 	cursor, err := m.coll.Find(ctx, filter, opts)
 	if err != nil {
@@ -435,6 +478,13 @@ func (m *AssetModel) FindForTargetInventory(ctx context.Context, filter bson.M, 
 	return m.findPagedWithProjection(ctx, filter, page, pageSize, AssetListProjection)
 }
 
+// FindDomainKeys 只读取确定域名分组所需的字段，不解码可能仍待核对的历史回执。
+func (m *AssetModel) FindDomainKeys(ctx context.Context, ids []primitive.ObjectID) ([]Asset, error) {
+	return m.findPagedWithProjection(ctx, bson.M{"_id": bson.M{"$in": ids}}, 0, 0, bson.M{
+		"_id": 1, "domain": 1, "host": 1, "authority": 1,
+	})
+}
+
 // FindAllForAgg 按 filter 全量查询（仅投影 AssetAggProjection，update_time 降序），
 // 供 DomainList/IPList/DomainStat/IPStat 等"全量文档去重聚合后再内存分页"的接口使用。
 // 不能走 FindWithSort：NormalizePage 出于外部接口防滥用把 pageSize 钳到 100，
@@ -498,10 +548,44 @@ func (m *AssetModel) FindForFingerprint(ctx context.Context, filter bson.M, page
 	return m.findPagedWithProjection(ctx, filter, page, pageSize, AssetFingerprintProjection)
 }
 
-// FindWithScreenshot 截图查询专用，包含 screenshot 字段
-func (m *AssetModel) FindWithScreenshot(ctx context.Context, filter bson.M, page, pageSize int) ([]Asset, error) {
-	page, pageSize = NormalizePage(page, pageSize)
-	return m.findPagedWithProjection(ctx, filter, page, pageSize, AssetScreenshotProjection)
+// ScreenshotPage 仅取当前页的展示字段，详情正文、响应头和待补回执不进入清单。
+func (m *AssetModel) ScreenshotPage(ctx context.Context, filter bson.M, page, size int, byName bool) ([]Asset, int64, error) {
+	page, size = NormalizePage(max(page, 1), max(size, 1))
+	total, err := m.Count(ctx, filter)
+	if err != nil || total == 0 || int64(page-1) > (total-1)/int64(size) {
+		return nil, total, err
+	}
+	fields := bson.M{
+		"_id": 1, "host": 1, "port": 1, "ip": 1, "status": 1, "title": 1,
+		"screenshot": 1, "create_time": 1, "update_time": 1, "app": 1, "service": 1, "authority": 1,
+	}
+	order := bson.D{{Key: "update_time", Value: -1}, {Key: "_id", Value: -1}}
+	pipeline := mongo.Pipeline{{{Key: "$match", Value: filter}}}
+	if byName {
+		// 台账主机名和地址使用 ASCII。同名时按更新时间和 ID 稳定分页。
+		fields["sortHost"] = bson.M{"$toLower": bson.M{"$convert": bson.M{
+			"input": "$host", "to": "string", "onError": "", "onNull": "",
+		}}}
+		pipeline = append(pipeline, bson.D{{Key: "$project", Value: fields}})
+		order = append(bson.D{{Key: "sortHost", Value: 1}}, order...)
+	}
+	pipeline = append(pipeline,
+		bson.D{{Key: "$sort", Value: order}},
+		bson.D{{Key: "$skip", Value: int64(page-1) * int64(size)}},
+		bson.D{{Key: "$limit", Value: int64(size)}},
+	)
+	if !byName {
+		pipeline = append(pipeline, bson.D{{Key: "$project", Value: fields}})
+	}
+	cursor, err := m.coll.Aggregate(ctx, pipeline, options.Aggregate().SetAllowDiskUse(true))
+	if err != nil {
+		return nil, 0, err
+	}
+	var rows []Asset
+	if err := cursor.All(ctx, &rows); err != nil {
+		return nil, 0, err
+	}
+	return rows, total, nil
 }
 
 // FindForSite 站点列表专用，保留 icon_hash_bytes 用于展示 favicon
@@ -751,7 +835,14 @@ func (m *AssetModel) UpdateWithRaw(ctx context.Context, id string, rawUpdate bso
 			setFields["update_time"] = time.Now()
 		}
 	}
-	_, err = m.coll.UpdateOne(ctx, bson.M{"_id": oid}, rawUpdate)
+	return m.updateMatched(ctx, bson.M{"_id": oid}, rawUpdate)
+}
+
+func (m *AssetModel) updateMatched(ctx context.Context, filter, update bson.M) error {
+	result, err := m.coll.UpdateOne(ctx, filter, update)
+	if err == nil && result.MatchedCount == 0 {
+		return mongo.ErrNoDocuments
+	}
 	return err
 }
 
@@ -766,6 +857,30 @@ func (m *AssetModel) UpdateLabels(ctx context.Context, id string, labels []strin
 	}
 	_, err = m.coll.UpdateOne(ctx, bson.M{"_id": oid}, bson.M{"$set": update})
 	return err
+}
+
+// ReplaceLabelsIfCurrent 仅在旧标签仍与快照相符时更新。历史记录缺失、null 和空数组等价。
+func (m *AssetModel) ReplaceLabelsIfCurrent(ctx context.Context, current *Asset, labels []string, receipt *AssetHistory) (bool, error) {
+	if !validManualReceipt(current, receipt) {
+		return false, errInvalidManualReceipt
+	}
+	previous := current.Labels
+	if previous == nil {
+		previous = []string{}
+	}
+	filter := bson.M{"_id": current.Id, "$expr": bson.M{"$eq": bson.A{
+		bson.M{"$ifNull": bson.A{"$labels", bson.A{}}},
+		bson.M{"$literal": previous},
+	}}}
+	filter["$and"] = bson.A{ManualHistoryReady()}
+	if !current.UpdateTime.IsZero() {
+		filter["update_time"] = current.UpdateTime
+	}
+	result, err := m.coll.UpdateOne(ctx, filter, bson.M{"$set": bson.M{"labels": labels, "pending_manual": receipt}})
+	if err != nil {
+		return false, err
+	}
+	return result.MatchedCount == 1, nil
 }
 
 // UpdateManyByFilter 批量更新满足条件的资产
@@ -803,12 +918,24 @@ func (m *AssetModel) RemoveLabel(ctx context.Context, id string, label string) e
 	return err
 }
 
+// Exists 只检查是否至少有一条符合条件的资产。
+func (m *AssetModel) Exists(ctx context.Context, filter bson.M) (bool, error) {
+	err := m.coll.FindOne(ctx, filter, options.FindOne().SetProjection(bson.M{"_id": 1})).Err()
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 func (m *AssetModel) Delete(ctx context.Context, id string) error {
 	oid, err := primitive.ObjectIDFromHex(id)
 	if err != nil {
 		return err
 	}
-	_, err = m.coll.DeleteOne(ctx, bson.M{"_id": oid})
+	result, err := m.coll.DeleteOne(ctx, bson.M{"_id": oid})
+	if err == nil && result.DeletedCount == 0 {
+		return mongo.ErrNoDocuments
+	}
 	return err
 }
 
@@ -817,7 +944,7 @@ func (m *AssetModel) BatchDelete(ctx context.Context, ids []string) (int64, erro
 	for _, id := range ids {
 		oid, err := primitive.ObjectIDFromHex(id)
 		if err != nil {
-			continue
+			return 0, err
 		}
 		oids = append(oids, oid)
 	}
@@ -898,6 +1025,7 @@ func (m *AssetModel) Aggregate(ctx context.Context, field string, limit int) ([]
 type StatResult struct {
 	Field string `bson:"_id"`
 	Count int    `bson:"count"`
+	OrgID string `bson:"org_id,omitempty" json:"-"`
 }
 
 // AggregatePort 专门用于端口统计（端口是int类型）
@@ -1003,6 +1131,9 @@ func (m *AssetModel) DistinctPortCount(ctx context.Context) (int64, error) {
 		if err := cursor.Decode(&result); err != nil {
 			return 0, err
 		}
+	}
+	if err := cursor.Err(); err != nil {
+		return 0, err
 	}
 	return result.Total, nil
 }
@@ -1162,11 +1293,17 @@ func mergeFilters(a, b bson.M) bson.M {
 
 // AggregateApp 专门用于app字段统计（app是数组类型，需要先展开）
 func (m *AssetModel) AggregateApp(ctx context.Context, limit int) ([]StatResult, error) {
+	return m.AggregateAppFiltered(ctx, nil, limit)
+}
+
+// AggregateAppFiltered applies the inventory scope before grouping and ranking.
+func (m *AssetModel) AggregateAppFiltered(ctx context.Context, filter bson.M, limit int) ([]StatResult, error) {
+	match := bson.M{"app": bson.M{"$exists": true, "$nin": bson.A{nil, bson.A{}}}}
+	if len(filter) > 0 {
+		match = bson.M{"$and": bson.A{filter, match}}
+	}
 	pipeline := mongo.Pipeline{
-		// 先过滤掉app为空的资产
-		{{Key: "$match", Value: bson.D{
-			{Key: "app", Value: bson.D{{Key: "$exists", Value: true}, {Key: "$ne", Value: nil}, {Key: "$ne", Value: bson.A{}}}},
-		}}},
+		{{Key: "$match", Value: match}},
 		// 展开app数组
 		{{Key: "$unwind", Value: "$app"}},
 		// 归一化技术键：剥掉 [来源] 后缀与 :版本号、忽略大小写，
@@ -1196,14 +1333,17 @@ func (m *AssetModel) AggregateApp(ctx context.Context, limit int) ([]StatResult,
 				{Key: "key", Value: "$appKey"},
 			}},
 			{Key: "app", Value: bson.D{{Key: "$first", Value: "$app"}}},
+			{Key: "org", Value: bson.D{{Key: "$first", Value: assetOrgID()}}},
 		}}},
 		// 按归一化键分组计数；_id 回写为组内首个原始条目（调用方按 app 原串做 $in 精确匹配）
 		{{Key: "$group", Value: bson.D{
 			{Key: "_id", Value: "$_id.key"},
 			{Key: "count", Value: bson.D{{Key: "$sum", Value: 1}}},
 			{Key: "app", Value: bson.D{{Key: "$first", Value: "$app"}}},
+			{Key: "org_min", Value: bson.D{{Key: "$min", Value: "$org"}}},
+			{Key: "org_max", Value: bson.D{{Key: "$max", Value: "$org"}}},
 		}}},
-		{{Key: "$set", Value: bson.D{{Key: "_id", Value: "$app"}}}},
+		{{Key: "$set", Value: bson.D{{Key: "_id", Value: "$app"}, {Key: "org_id", Value: groupOrganizationID()}}}},
 		{{Key: "$sort", Value: bson.D{{Key: "count", Value: -1}}}},
 		{{Key: "$limit", Value: limit}},
 	}
@@ -1244,7 +1384,10 @@ func (m *AssetModel) AggregateIconHash(ctx context.Context, limit int) ([]IconHa
 		}}},
 		// 标记是否包含二进制图标数据，便于分组时优先保留有图标的记录
 		{{Key: "$addFields", Value: bson.D{
-			{Key: "has_icon_data", Value: bson.D{{Key: "$eq", Value: bson.A{bson.D{{Key: "$type", Value: "$icon_hash_bytes"}}, "binData"}}}},
+			{Key: "has_icon_data", Value: bson.M{"$cond": bson.A{
+				bson.M{"$eq": bson.A{bson.M{"$type": "$icon_hash_bytes"}, "binData"}},
+				bson.M{"$gt": bson.A{bson.M{"$binarySize": "$icon_hash_bytes"}, 0}}, false,
+			}}},
 		}}},
 		// 同一 icon_hash 下优先让有 icon_hash_bytes 的文档排在前面
 		{{Key: "$sort", Value: bson.D{{Key: "icon_hash", Value: 1}, {Key: "has_icon_data", Value: -1}}}},
@@ -1253,7 +1396,9 @@ func (m *AssetModel) AggregateIconHash(ctx context.Context, limit int) ([]IconHa
 			{Key: "_id", Value: "$icon_hash"},
 			{Key: "count", Value: bson.D{{Key: "$sum", Value: 1}}},
 			{Key: "iconData", Value: bson.D{{Key: "$first", Value: "$icon_hash_bytes"}}},
+			{Key: "available", Value: bson.D{{Key: "$first", Value: "$has_icon_data"}}},
 		}}},
+		{{Key: "$match", Value: bson.M{"available": true}}},
 		{{Key: "$sort", Value: bson.D{{Key: "count", Value: -1}}}},
 		{{Key: "$limit", Value: limit}},
 	}
@@ -1281,33 +1426,36 @@ func (m *AssetModel) AggregateIconHash(ctx context.Context, limit int) ([]IconHa
 
 // AssetHistory 资产历史记录
 type AssetHistory struct {
-	Id         primitive.ObjectID `bson:"_id,omitempty" json:"id"`
-	AssetId    string             `bson:"assetId" json:"assetId"`
-	Authority  string             `bson:"authority" json:"authority"`
-	Host       string             `bson:"host" json:"host"`
-	Port       int                `bson:"port" json:"port"`
-	Category   string             `bson:"category,omitempty" json:"category"`
-	Service    string             `bson:"service,omitempty" json:"service"`
-	Server     string             `bson:"server,omitempty" json:"server"`
-	Title      string             `bson:"title,omitempty" json:"title"`
-	App        []string           `bson:"app,omitempty" json:"app"`
-	HttpStatus string             `bson:"status,omitempty" json:"httpStatus"`
-	HttpHeader string             `bson:"header,omitempty" json:"httpHeader"`
-	HttpBody   string             `bson:"body,omitempty" json:"httpBody"`
-	Banner     string             `bson:"banner,omitempty" json:"banner"`
-	Cert       string             `bson:"cert,omitempty" json:"cert"`
-	IconHash   string             `bson:"icon_hash,omitempty" json:"iconHash"`
-	Screenshot string             `bson:"screenshot,omitempty" json:"screenshot"`
-	Domain     string             `bson:"domain,omitempty" json:"domain"`
-	CName      string             `bson:"cname,omitempty" json:"cname"`
-	Source     string             `bson:"source,omitempty" json:"source"`
-	OrgId      string             `bson:"org_id,omitempty" json:"orgId"`
-	Labels     []string           `bson:"labels,omitempty" json:"labels"`
-	Memo       string             `bson:"memo,omitempty" json:"memo"`
-	TaskId     string             `bson:"taskId" json:"taskId"`
-	CreateTime time.Time          `bson:"create_time" json:"createTime"`
+	Id             primitive.ObjectID `bson:"_id,omitempty" json:"id"`
+	AssetId        string             `bson:"assetId" json:"assetId"`
+	Authority      string             `bson:"authority" json:"authority"`
+	Host           string             `bson:"host" json:"host"`
+	Port           int                `bson:"port" json:"port"`
+	Category       string             `bson:"category,omitempty" json:"category"`
+	Service        string             `bson:"service,omitempty" json:"service"`
+	Server         string             `bson:"server,omitempty" json:"server"`
+	Title          string             `bson:"title,omitempty" json:"title"`
+	App            []string           `bson:"app,omitempty" json:"app"`
+	HttpStatus     string             `bson:"status,omitempty" json:"httpStatus"`
+	HttpHeader     string             `bson:"header,omitempty" json:"httpHeader"`
+	HttpBody       string             `bson:"body,omitempty" json:"httpBody"`
+	Banner         string             `bson:"banner,omitempty" json:"banner"`
+	Cert           string             `bson:"cert,omitempty" json:"cert"`
+	IconHash       string             `bson:"icon_hash,omitempty" json:"iconHash"`
+	Screenshot     string             `bson:"screenshot,omitempty" json:"screenshot"`
+	Domain         string             `bson:"domain,omitempty" json:"domain"`
+	CName          string             `bson:"cname,omitempty" json:"cname"`
+	Source         string             `bson:"source,omitempty" json:"source"`
+	OrgId          string             `bson:"org_id,omitempty" json:"orgId"`
+	BusinessTaskID *string            `bson:"business_task_id,omitempty" json:"-"`
+	Labels         []string           `bson:"labels,omitempty" json:"labels"`
+	Memo           string             `bson:"memo,omitempty" json:"memo"`
+	TaskId         string             `bson:"taskId" json:"taskId"`
+	CreateTime     time.Time          `bson:"create_time" json:"createTime"`
 	// 变更详情
 	Changes []FieldChange `bson:"changes,omitempty" json:"changes,omitempty"`
+	// Only present in pending_manual, never in the published timeline.
+	ManualTarget *ManualTargetUpdate `bson:"manual_target,omitempty" json:"-"`
 }
 
 // FieldChange 字段变更记录
@@ -1345,31 +1493,32 @@ func SnapshotFromAsset(a *Asset, taskId string, createTime time.Time, changes []
 		createTime = a.UpdateTime
 	}
 	return &AssetHistory{
-		AssetId:    a.Id.Hex(),
-		Authority:  a.Authority,
-		Host:       a.Host,
-		Port:       a.Port,
-		Category:   a.Category,
-		Service:    a.Service,
-		Server:     a.Server,
-		Title:      a.Title,
-		App:        a.App,
-		HttpStatus: a.HttpStatus,
-		HttpHeader: a.HttpHeader,
-		HttpBody:   a.HttpBody,
-		Banner:     a.Banner,
-		Cert:       a.Cert,
-		IconHash:   a.IconHash,
-		Screenshot: a.Screenshot,
-		Domain:     a.Domain,
-		CName:      a.CName,
-		Source:     a.Source,
-		OrgId:      a.OrgId,
-		Labels:     a.Labels,
-		Memo:       a.Memo,
-		TaskId:     taskId,
-		CreateTime: createTime,
-		Changes:    changes,
+		AssetId:        a.Id.Hex(),
+		Authority:      a.Authority,
+		Host:           a.Host,
+		Port:           a.Port,
+		Category:       a.Category,
+		Service:        a.Service,
+		Server:         a.Server,
+		Title:          a.Title,
+		App:            a.App,
+		HttpStatus:     a.HttpStatus,
+		HttpHeader:     a.HttpHeader,
+		HttpBody:       a.HttpBody,
+		Banner:         a.Banner,
+		Cert:           a.Cert,
+		IconHash:       a.IconHash,
+		Screenshot:     a.Screenshot,
+		Domain:         a.Domain,
+		CName:          a.CName,
+		Source:         a.Source,
+		OrgId:          a.OrgId,
+		BusinessTaskID: a.BusinessTaskID,
+		Labels:         a.Labels,
+		Memo:           a.Memo,
+		TaskId:         taskId,
+		CreateTime:     createTime,
+		Changes:        changes,
 	}
 }
 
@@ -1445,15 +1594,6 @@ func (m *AssetHistoryModel) DeleteByFilter(ctx context.Context, filter bson.M) (
 	return result.DeletedCount, nil
 }
 
-// ExistsByAssetIdAndTaskId 检查是否已存在同一资产同一任务的历史记录
-func (m *AssetHistoryModel) ExistsByAssetIdAndTaskId(ctx context.Context, assetId, taskId string) (bool, error) {
-	count, err := m.coll.CountDocuments(ctx, bson.M{"assetId": assetId, "taskId": taskId})
-	if err != nil {
-		return false, err
-	}
-	return count > 0, nil
-}
-
 // UpsertByAuthority performs an authority-keyed upsert using a pre-built update
 // document (typically produced by BuildAssetUpdateDoc).
 // Existing must be the same asset as the caller already pre-read (or nil for a
@@ -1467,37 +1607,6 @@ func (m *AssetModel) UpsertByAuthority(ctx context.Context, authority string, up
 	uopts := options.Update().SetUpsert(true)
 	_, err := m.coll.UpdateOne(ctx, filter, update, uopts)
 	return err
-}
-
-// UpsertResult Upsert操作结果
-type UpsertResult struct {
-	IsNew bool // 是否为新插入（true=新增，false=已存在/更新）
-}
-
-// UpsertWithResult 插入或更新资产，返回是否为新增
-func (m *AssetModel) UpsertWithResult(ctx context.Context, doc *Asset) (*UpsertResult, error) {
-	if doc.Authority == "" {
-		return nil, errors.New("asset authority cannot be empty")
-	}
-	if doc.Host == "" {
-		return nil, errors.New("asset host cannot be empty")
-	}
-
-	filter := bson.M{"authority": doc.Authority}
-	existing, _ := m.FindByAuthorityOnly(ctx, doc.Authority)
-	opts := AssetWriteOptions{
-		TaskId:               doc.TaskId,
-		IsDifferentTask:      existing != nil && existing.TaskId != doc.TaskId && doc.TaskId != "",
-		AllowClearUserFields: false,
-	}
-	update, _ := BuildAssetUpdateDoc(doc, existing, opts)
-
-	uopts := options.Update().SetUpsert(true)
-	result, err := m.coll.UpdateOne(ctx, filter, update, uopts)
-	if err != nil {
-		return nil, err
-	}
-	return &UpsertResult{IsNew: result.UpsertedCount > 0}, nil
 }
 
 // Upsert 插入或更新资产

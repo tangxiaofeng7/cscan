@@ -15,15 +15,15 @@ import (
 // 它是"变化基线"的持久实体，替代原先只能靠 new=true 反查的近似做法（G1）。
 // 集合: scan_diff
 type ScanDiff struct {
-	Id          primitive.ObjectID `bson:"_id,omitempty" json:"id"`
-	TaskId      string             `bson:"task_id" json:"taskId"`
-	DiffType    string             `bson:"diff_type" json:"diffType"`   // asset / vul
-	ChangeType  string             `bson:"change_type" json:"changeType"` // added / updated / resolved
-	Severity    string             `bson:"severity,omitempty" json:"severity,omitempty"` // 风险严重级别（漏洞变化记录携带，供 T1.4 排序/展示）
-	TargetKey   string             `bson:"target_key" json:"targetKey"` // 资产 authority / 漏洞 host:port:pocfile
-	Summary     string             `bson:"summary,omitempty" json:"summary,omitempty"`
-	Changes     []FieldChange      `bson:"changes,omitempty" json:"changes,omitempty"`
-	CreateTime  time.Time          `bson:"create_time" json:"createTime"`
+	Id         primitive.ObjectID `bson:"_id,omitempty" json:"id"`
+	TaskId     string             `bson:"task_id" json:"taskId"`
+	DiffType   string             `bson:"diff_type" json:"diffType"`                    // asset / vul
+	ChangeType string             `bson:"change_type" json:"changeType"`                // added / updated / resolved
+	Severity   string             `bson:"severity,omitempty" json:"severity,omitempty"` // 风险严重级别（漏洞变化记录携带，供 T1.4 排序/展示）
+	TargetKey  string             `bson:"target_key" json:"targetKey"`                  // 资产 authority / 漏洞 host:port:pocfile
+	Summary    string             `bson:"summary,omitempty" json:"summary,omitempty"`
+	Changes    []FieldChange      `bson:"changes,omitempty" json:"changes,omitempty"`
+	CreateTime time.Time          `bson:"create_time" json:"createTime"`
 }
 
 // 变化类型常量
@@ -60,7 +60,7 @@ func NewScanDiffModel(db *mongo.Database) *ScanDiffModel {
 		{Keys: bson.D{{Key: "change_type", Value: 1}, {Key: "create_time", Value: -1}}},
 	}
 	if err := ensureIndexes(coll, indexes); err != nil {
-		logx.Errorf("[ScanDiff] ensureIndexes failed: %v", err)
+		logx.Errorf("[ScanDiff] ensureIndexes failed: %T", err)
 	}
 	return &ScanDiffModel{coll: coll}
 }
@@ -99,8 +99,13 @@ func (m *ScanDiffModel) BatchInsert(ctx context.Context, docs []ScanDiff) error 
 
 // FindByTaskId 按任务查询变化明细，支持按 diff_type / change_type 过滤与分页
 func (m *ScanDiffModel) FindByTaskId(ctx context.Context, taskId, diffType, changeType string, page, pageSize int64) ([]ScanDiff, int64, error) {
+	return m.FindByTaskInRange(ctx, taskId, diffType, changeType, time.Time{}, time.Time{}, page, pageSize)
+}
+
+func (m *ScanDiffModel) FindByTaskInRange(ctx context.Context, taskId, diffType, changeType string, start, end time.Time, page, pageSize int64) ([]ScanDiff, int64, error) {
 	page, pageSize = NormalizePage(page, pageSize)
-	filter := bson.M{"task_id": taskId}
+	filter := diffTimeFilter(start, end)
+	filter["task_id"] = taskId
 	if diffType != "" {
 		filter["diff_type"] = diffType
 	}
@@ -111,9 +116,13 @@ func (m *ScanDiffModel) FindByTaskId(ctx context.Context, taskId, diffType, chan
 	if err != nil {
 		return nil, 0, err
 	}
-	opts := options.Find().SetSort(bson.D{{Key: "create_time", Value: -1}})
+	opts := options.Find().SetSort(bson.D{{Key: "create_time", Value: -1}, {Key: "_id", Value: -1}})
 	if page > 0 && pageSize > 0 {
-		opts.SetSkip(int64((page - 1) * pageSize)).SetLimit(int64(pageSize))
+		// Check the page before multiplication, including out-of-range int64 inputs.
+		if total == 0 || page-1 > (total-1)/pageSize {
+			return []ScanDiff{}, total, nil
+		}
+		opts.SetSkip((page - 1) * pageSize).SetLimit(pageSize)
 	}
 	cur, err := m.coll.Find(ctx, filter, opts)
 	if err != nil {
@@ -139,8 +148,7 @@ func (m *ScanDiffModel) CountByTaskIdAndType(ctx context.Context, taskId, diffTy
 	return m.coll.CountDocuments(ctx, filter)
 }
 
-// FindByTimeRange 按时间范围查询变化记录
-func (m *ScanDiffModel) FindByTimeRange(ctx context.Context, start, end time.Time, diffType, changeType string) ([]ScanDiff, error) {
+func diffTimeFilter(start, end time.Time) bson.M {
 	filter := bson.M{}
 	if !start.IsZero() || !end.IsZero() {
 		tr := bson.M{}
@@ -152,6 +160,12 @@ func (m *ScanDiffModel) FindByTimeRange(ctx context.Context, start, end time.Tim
 		}
 		filter["create_time"] = tr
 	}
+	return filter
+}
+
+// FindByTimeRange 按时间范围查询变化记录
+func (m *ScanDiffModel) FindByTimeRange(ctx context.Context, start, end time.Time, diffType, changeType string) ([]ScanDiff, error) {
+	filter := diffTimeFilter(start, end)
 	if diffType != "" {
 		filter["diff_type"] = diffType
 	}
@@ -173,19 +187,8 @@ func (m *ScanDiffModel) FindByTimeRange(ctx context.Context, start, end time.Tim
 
 // Stat 按 diff_type + change_type 聚合计数（用于工作台/通知统计）
 func (m *ScanDiffModel) Stat(ctx context.Context, start, end time.Time) ([]ScanDiffStatItem, error) {
-	match := bson.M{}
-	if !start.IsZero() || !end.IsZero() {
-		tr := bson.M{}
-		if !start.IsZero() {
-			tr["$gte"] = start
-		}
-		if !end.IsZero() {
-			tr["$lte"] = end
-		}
-		match["create_time"] = tr
-	}
 	pipeline := mongo.Pipeline{
-		{{Key: "$match", Value: match}},
+		{{Key: "$match", Value: diffTimeFilter(start, end)}},
 		{{Key: "$group", Value: bson.D{
 			{Key: "_id", Value: bson.D{
 				{Key: "diff_type", Value: "$diff_type"},
