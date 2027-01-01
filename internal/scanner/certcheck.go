@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"cscan/internal/egress"
 )
 
 // CertNameInfo 证书主体/颁发者的结构化字段（对齐 ARL cert 集合的可检索性）
@@ -174,16 +176,28 @@ func FetchCert(ctx context.Context, host string, port int, timeout time.Duration
 	go func() {
 		// 抓取场景必须取到过期/域名不匹配的证书——这正是要采集的情形；
 		// 因此关闭证书校验，仅建立 TLS 连接读取对端证书。
-		c, e := tls.DialWithDialer(
-			&net.Dialer{Timeout: timeout},
-			"tcp", addr,
-			&tls.Config{InsecureSkipVerify: true, ServerName: host},
-		)
-		ch <- dialResult{conn: c, err: e}
+		handshake, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+		defer cancel()
+		conn, e := egress.DialTimeout(handshake, "tcp", addr, timeout)
+		var secure *tls.Conn
+		if e == nil {
+			secure = tls.Client(conn, &tls.Config{InsecureSkipVerify: true, ServerName: host})
+			if e = secure.HandshakeContext(handshake); e != nil {
+				conn.Close()
+				secure = nil
+			}
+		}
+		ch <- dialResult{conn: secure, err: e}
 	}()
 
 	select {
 	case <-ctx.Done():
+		// 握手不随本 ctx 取消而中断；稍后建立的连接无人接收，必须由这里关闭。
+		go func() {
+			if res := <-ch; res.conn != nil {
+				res.conn.Close()
+			}
+		}()
 		return nil
 	case res := <-ch:
 		if res.err != nil {

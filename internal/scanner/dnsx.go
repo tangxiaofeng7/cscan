@@ -3,12 +3,15 @@ package scanner
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"cscan/internal/egress"
 	"cscan/pkg/geolocation"
 	"cscan/pkg/utils"
 
@@ -49,13 +52,13 @@ func (o *DnsxOptions) Validate() error {
 	return nil
 }
 
-// DnsxResult dnsx CLI JSON 输出
+// DnsxResult dnsx CLI JSON 输出（dnsx v1.3.1 序列化 retryabledns.DNSData：resolver 是数组）
 type DnsxResult struct {
 	Host     string   `json:"host"`
 	A        []string `json:"a,omitempty"`
 	AAAA     []string `json:"aaaa,omitempty"`
 	CNAME    []string `json:"cname,omitempty"`
-	Resolver string   `json:"resolver,omitempty"`
+	Resolver []string `json:"resolver,omitempty"`
 }
 
 // Scan 执行 DNS 查询
@@ -175,7 +178,8 @@ dispatch:
 	return result, nil
 }
 
-func (s *DnsxScanner) querySingleDomain(ctx context.Context, domain string, opts *DnsxOptions, logFn func(level, format string, args ...interface{})) ([]*Asset, error) {
+// dnsxSingleDomainArgs builds the dnsx arguments for one domain supplied through listPath.
+func dnsxSingleDomainArgs(listPath string, opts *DnsxOptions) []string {
 	args := []string{
 		"-json",
 		"-silent",
@@ -184,11 +188,31 @@ func (s *DnsxScanner) querySingleDomain(ctx context.Context, domain string, opts
 		"-timeout", fmt.Sprintf("%d", opts.Timeout),
 		"-retry", fmt.Sprintf("%d", opts.Retries),
 		"-disable-update-check",
-		domain,
+		"-l", listPath,
 	}
 	if len(opts.Resolvers) > 0 {
 		args = append(args, "-r", strings.Join(opts.Resolvers, ","))
 	}
+	return args
+}
+
+func (s *DnsxScanner) querySingleDomain(ctx context.Context, domain string, opts *DnsxOptions, logFn func(level, format string, args ...interface{})) ([]*Asset, error) {
+	// The domain goes through a list file: dnsx would parse a leading '-' in a
+	// positional argument as one of its own options.
+	tmpFile, err := os.CreateTemp("", "dnsx-*.txt")
+	if err != nil {
+		return nil, err
+	}
+	if _, err := tmpFile.WriteString(domain + "\n"); err != nil {
+		logFn("ERROR", "[Dnsx] write tmpfile failed: %v", err)
+		tmpFile.Close()
+		return nil, err
+	}
+	tmpPath := tmpFile.Name()
+	tmpFile.Close()
+	defer os.Remove(tmpPath)
+
+	args := dnsxSingleDomainArgs(tmpPath, opts)
 
 	logFn("INFO", "[Dnsx] CLI: domain=%s resolvers=%d", domain, len(opts.Resolvers))
 
@@ -248,8 +272,12 @@ func (s *DnsxScanner) querySingleDomain(ctx context.Context, domain string, opts
 	return assets, nil
 }
 
-// runDnsxLookup 将域名写入临时文件后调用 dnsx CLI，解析每行 JSON 为 DnsxResult
+// runDnsxLookup 将域名写入临时文件后调用 dnsx CLI，解析每行 JSON 为 DnsxResult；
+// 出口不支持 dnsx 时改为进程内经出口解析。
 func (s *DnsxScanner) runDnsxLookup(ctx context.Context, domains []string, timeoutSec int) ([]DnsxResult, error) {
+	if !egress.CanLaunch(ctx, "dnsx") {
+		return resolveThroughEgress(ctx, domains)
+	}
 	tmpFile, err := os.CreateTemp("", "dnsx-*.txt")
 	if err != nil {
 		return nil, err
@@ -295,6 +323,159 @@ func (s *DnsxScanner) runDnsxLookup(ctx context.Context, domains []string, timeo
 	}
 
 	return results, nil
+}
+
+// resolveThroughEgress 在进程内并发解析域名，查询经任务出口发出；dnsx 只支持 SOCKS5 代理，HTTP 出口下用它代替 dnsx。
+// 无法解析的域名不产生结果，与 dnsx 的输出语义一致。
+func resolveThroughEgress(ctx context.Context, domains []string) ([]DnsxResult, error) {
+	const concurrent = 50
+	results := make([]DnsxResult, len(domains))
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, concurrent)
+	for i, domain := range domains {
+		select {
+		case <-ctx.Done():
+			wg.Wait()
+			return nil, ctx.Err()
+		case sem <- struct{}{}:
+		}
+		wg.Add(1)
+		go func(i int, domain string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			ips, err := egress.LookupIP(ctx, domain)
+			if err != nil || len(ips) == 0 {
+				return
+			}
+			result := DnsxResult{Host: domain}
+			for _, ip := range ips {
+				if ip4 := ip.To4(); ip4 != nil {
+					result.A = append(result.A, ip4.String())
+				} else {
+					result.AAAA = append(result.AAAA, ip.String())
+				}
+			}
+			if cname, err := egress.LookupCNAME(ctx, domain); err == nil && cname != domain+"." {
+				result.CNAME = []string{cname}
+			}
+			results[i] = result
+		}(i, domain)
+	}
+	wg.Wait()
+	resolved := results[:0]
+	for _, result := range results {
+		if result.Host != "" {
+			resolved = append(resolved, result)
+		}
+	}
+	return resolved, nil
+}
+
+// resolvedHost 一个主机的解析结果：全部地址与首个 CNAME 目标
+type resolvedHost struct {
+	IPs   []string
+	CNAME string
+}
+
+// dnsxBatchResolve 批量解析域名并返回 host→IP：dnsx 可经出口工作时交给 dnsx，否则在进程内经出口解析。
+// timeout 是整批的总时限。
+func dnsxBatchResolve(ctx context.Context, hosts []string, resolvers string, timeoutPerHost, retries int, timeout time.Duration) (map[string][]string, error) {
+	answers, err := dnsxBatchAnswers(ctx, hosts, resolvers, timeoutPerHost, retries, timeout, false)
+	if err != nil {
+		return nil, err
+	}
+	resolved := make(map[string][]string, len(answers))
+	for host, answer := range answers {
+		if len(answer.IPs) > 0 {
+			resolved[host] = answer.IPs
+		}
+	}
+	return resolved, nil
+}
+
+// parseDnsxLine 解析 dnsx -json 的一行输出（a/aaaa/cname 数组）。
+func parseDnsxLine(line string) (string, resolvedHost, bool) {
+	var dr DnsxResult
+	if err := json.Unmarshal([]byte(line), &dr); err != nil || dr.Host == "" {
+		return "", resolvedHost{}, false
+	}
+	answer := resolvedHost{IPs: append(append([]string(nil), dr.A...), dr.AAAA...)}
+	if len(dr.CNAME) > 0 {
+		answer.CNAME = strings.TrimSuffix(dr.CNAME[0], ".")
+	}
+	if len(answer.IPs) == 0 && answer.CNAME == "" {
+		return dr.Host, answer, false
+	}
+	return dr.Host, answer, true
+}
+
+// dnsxBatchAnswers 批量解析域名并返回 host→{IP, CNAME}：dnsx 可经出口工作时交给 dnsx，否则在进程内经出口解析。
+// queryCNAME 时追加 CNAME 查询，只有 CNAME（如悬空记录）的主机也会出现在结果中。timeout 是整批的总时限；
+// 超时前已解析出的主机仍然返回，只有任务取消才丢弃整批结果。
+func dnsxBatchAnswers(ctx context.Context, hosts []string, resolvers string, timeoutPerHost, retries int, timeout time.Duration, queryCNAME bool) (map[string]resolvedHost, error) {
+	if !egress.CanLaunch(ctx, "dnsx") {
+		logx.Slowf("[Dnsx] egress cannot carry dnsx, resolving %d hosts in-process", len(hosts))
+		results, err := resolveThroughEgress(ctx, hosts)
+		if err != nil {
+			return nil, err
+		}
+		answers := make(map[string]resolvedHost, len(results))
+		for _, result := range results {
+			answer := resolvedHost{IPs: append(append([]string(nil), result.A...), result.AAAA...)}
+			if len(result.CNAME) > 0 {
+				answer.CNAME = strings.TrimSuffix(result.CNAME[0], ".")
+			}
+			answers[result.Host] = answer
+		}
+		return answers, nil
+	}
+	tmpFile, err := os.CreateTemp("", "dnsx-batch-*.txt")
+	if err != nil {
+		return nil, fmt.Errorf("create targets file: %w", err)
+	}
+	for _, host := range hosts {
+		tmpFile.WriteString(host + "\n")
+	}
+	tmpPath := tmpFile.Name()
+	tmpFile.Close()
+	defer os.Remove(tmpPath)
+
+	args := []string{
+		"-l", tmpPath,
+		"-json",
+		"-silent",
+		"-a", "-aaaa",
+		"-timeout", strconv.Itoa(timeoutPerHost),
+		"-retry", strconv.Itoa(retries),
+		"-disable-update-check",
+	}
+	if queryCNAME {
+		args = append(args, "-cname")
+	}
+	if resolvers != "" {
+		args = append(args, "-r", resolvers)
+	}
+	executor := NewCmdExecutor(ToolConfigs["dnsx"].BinaryName, ToolConfigs["dnsx"].MemoryLimitMB, ToolConfigs["dnsx"].DefaultTimeout)
+	res, err := executor.Execute(ctx, args, ExecuteOpts{Timeout: timeout})
+	if err != nil {
+		executor.LogResult("dnsx batch resolve", res, err)
+		if ctx.Err() != nil || !errors.Is(err, context.DeadlineExceeded) {
+			return nil, fmt.Errorf("dnsx execution: %w", err)
+		}
+		logx.Slowf("[Dnsx] batch resolve timed out after %v, keeping the hosts resolved so far", timeout)
+	}
+	answers := make(map[string]resolvedHost)
+	scanner := newLineScanner(res.Stdout)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		if host, answer, ok := parseDnsxLine(line); ok {
+			answers[host] = answer
+		}
+	}
+	return answers, nil
 }
 
 // DetectWildcard 检测泛解析（使用 dnsx CLI）

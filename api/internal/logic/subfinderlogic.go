@@ -2,12 +2,17 @@ package logic
 
 import (
 	"context"
+	"errors"
+	"net/http"
+	"regexp"
+	"strings"
+	"unicode"
 
 	"cscan/api/internal/svc"
 	"cscan/api/internal/types"
+	"cscan/internal/logprivacy"
 	"cscan/internal/model"
-
-	"go.mongodb.org/mongo-driver/bson"
+	"cscan/pkg/xerr"
 )
 
 type SubfinderLogic struct {
@@ -24,22 +29,27 @@ func (l *SubfinderLogic) ProviderList() (*types.SubfinderProviderListResp, error
 	providerModel := model.NewSubfinderProviderModel(l.svc.MongoDB)
 	docs, err := providerModel.FindAll(l.ctx)
 	if err != nil {
-		return &types.SubfinderProviderListResp{Code: 500, Msg: "查询失败"}, nil
+		return &types.SubfinderProviderListResp{Code: xerr.ServerError, Msg: "查询失败"}, nil
 	}
 
 	list := make([]types.SubfinderProvider, 0, len(docs))
 	for _, doc := range docs {
 		// 对密钥进行脱敏处理
 		maskedKeys := make([]string, len(doc.Keys))
-		for i, key := range doc.Keys {
-			maskedKeys[i] = maskKey(key)
+		for i := range maskedKeys {
+			maskedKeys[i] = "****"
+		}
+		description := logprivacy.Text(doc.Description)
+		if doc.DescriptionPrivate || doc.ContainsKey(doc.Description) {
+			description = logprivacy.Omitted
 		}
 		list = append(list, types.SubfinderProvider{
 			Id:          doc.Id.Hex(),
-			Provider:    doc.Provider,
+			Revision:    doc.EditRevision(),
+			Provider:    logprivacy.Text(doc.Provider),
 			Keys:        maskedKeys,
-			Status:      doc.Status,
-			Description: doc.Description,
+			Status:      logprivacy.Text(doc.Status),
+			Description: description,
 			CreateTime:  doc.CreateTime.Local().Format("2006-01-02 15:04:05"),
 			UpdateTime:  doc.UpdateTime.Local().Format("2006-01-02 15:04:05"),
 		})
@@ -48,41 +58,51 @@ func (l *SubfinderLogic) ProviderList() (*types.SubfinderProviderListResp, error
 	return &types.SubfinderProviderListResp{Code: 0, Msg: "success", List: list}, nil
 }
 
-// ProviderSave 保存Subfinder数据源配置
-func (l *SubfinderLogic) ProviderSave(req *types.SubfinderProviderSaveReq) (*types.BaseResp, error) {
-	providerModel := model.NewSubfinderProviderModel(l.svc.MongoDB)
+var providerName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 
-	// 如果keys为空，只更新状态，不更新密钥
-	if len(req.Keys) == 0 {
-		// 查找现有配置
-		existing, err := providerModel.FindByProvider(l.ctx, req.Provider)
-		if err == nil && existing != nil {
-			// 只更新状态
-			update := bson.M{
-				"status":      req.Status,
-				"description": req.Description,
-			}
-			if err := providerModel.Update(l.ctx, existing.Id.Hex(), update); err != nil {
-				return &types.BaseResp{Code: 500, Msg: "更新失败: " + err.Error()}, nil
-			}
-			return &types.BaseResp{Code: 0, Msg: "保存成功"}, nil
+func validProviderKeys(keys []string) bool {
+	for _, key := range keys {
+		if key == "" || strings.TrimSpace(key) != key || strings.Contains(key, "****") ||
+			strings.IndexFunc(key, unicode.IsControl) >= 0 || strings.ContainsRune(key, unicode.ReplacementChar) {
+			return false
 		}
-		// 如果不存在且没有密钥，返回错误
-		return &types.BaseResp{Code: 400, Msg: "请输入API密钥"}, nil
 	}
+	return len(keys) != 0
+}
 
-	doc := &model.SubfinderProvider{
-		Provider:    req.Provider,
-		Keys:        req.Keys,
-		Status:      req.Status,
-		Description: req.Description,
+func providerSaveError(err error) *types.APIConfigSaveResp {
+	if errors.Is(err, model.ErrProviderConflict) {
+		return &types.APIConfigSaveResp{Code: http.StatusConflict, Msg: "配置已变化，请刷新后重试"}
 	}
+	return &types.APIConfigSaveResp{Code: xerr.ServerError, Msg: "保存失败"}
+}
 
-	if err := providerModel.Upsert(l.ctx, doc); err != nil {
-		return &types.BaseResp{Code: 500, Msg: "保存失败: " + err.Error()}, nil
+func (l *SubfinderLogic) ProviderSave(req *types.SubfinderProviderSaveReq) (*types.APIConfigSaveResp, error) {
+	if !providerName.MatchString(req.Provider) || (req.Status != model.StatusEnable && req.Status != model.StatusDisable) ||
+		(len(req.Keys) > 0 && !validProviderKeys(req.Keys)) ||
+		(req.Description != nil && (*req.Description == logprivacy.Omitted || logprivacy.IsSensitive(*req.Description))) {
+		return &types.APIConfigSaveResp{Code: xerr.ParamError, Msg: "数据源配置无效"}, nil
 	}
-
-	return &types.BaseResp{Code: 0, Msg: "保存成功"}, nil
+	store := model.NewSubfinderProviderModel(l.svc.MongoDB)
+	current, err := store.FindByProvider(l.ctx, req.Provider)
+	if err != nil {
+		return providerSaveError(err), nil
+	}
+	if req.Revision != current.EditRevision() {
+		return providerSaveError(model.ErrProviderConflict), nil
+	}
+	if len(req.Keys) == 0 && (current == nil || (req.Status == model.StatusEnable && !validProviderKeys(current.Keys))) {
+		return &types.APIConfigSaveResp{Code: xerr.ParamError, Msg: "请输入有效密钥"}, nil
+	}
+	change := model.SubfinderProvider{Provider: req.Provider, Keys: req.Keys, Status: req.Status}
+	if req.Description != nil && (current.ContainsKey(*req.Description) || change.ContainsKey(*req.Description)) {
+		return &types.APIConfigSaveResp{Code: xerr.ParamError, Msg: "数据源配置无效"}, nil
+	}
+	saved, err := store.SaveIfCurrent(l.ctx, current, change, req.Description)
+	if err != nil {
+		return providerSaveError(err), nil
+	}
+	return &types.APIConfigSaveResp{Msg: "保存成功", Revision: saved.EditRevision()}, nil
 }
 
 // ProviderInfo 获取所有支持的数据源信息
@@ -100,12 +120,4 @@ func (l *SubfinderLogic) ProviderInfo() (*types.SubfinderProviderInfoResp, error
 	}
 
 	return &types.SubfinderProviderInfoResp{Code: 0, Msg: "success", List: list}, nil
-}
-
-// maskKey 对密钥进行脱敏处理
-func maskKey(key string) string {
-	if len(key) <= 8 {
-		return "****"
-	}
-	return key[:4] + "****" + key[len(key)-4:]
 }

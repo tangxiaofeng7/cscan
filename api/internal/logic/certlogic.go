@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/bson/primitive"
 	"go.mongodb.org/mongo-driver/mongo/options"
 
 	"cscan/api/internal/svc"
@@ -67,27 +68,21 @@ func (l *CertLogic) SaveCerts(req *types.SaveCertReq) error {
 	m := l.svcCtx.GetCertModel()
 	// 修复 M-15：EnsureIndexes 和 UpsertMany 的错误必须向上返回，不能吞掉
 	if err := m.EnsureIndexes(l.ctx); err != nil {
-		l.Logger.Errorf("SaveCerts EnsureIndexes Error: %v", err)
-		return xerr.NewServerError("ensure indexes failed: " + err.Error())
+		l.Logger.Errorf("SaveCerts EnsureIndexes Error: %T", err)
+		return xerr.NewServerError("证书索引检查失败")
 	}
 	if err := m.UpsertMany(l.ctx, docs); err != nil {
-		l.Logger.Errorf("SaveCerts UpsertMany Error: %v", err)
-		return xerr.NewServerError("upsert certs failed: " + err.Error())
+		l.Logger.Errorf("SaveCerts UpsertMany Error: %T", err)
+		return xerr.NewServerError("证书保存失败")
 	}
 	return nil
 }
 
-// GetCertList 证书列表（分页 + 多维过滤，默认按到期时间升序：最紧急在前）
+// GetCertList 证书列表。默认按到期时间降序，notAfter 指定升序。
 func (l *CertLogic) GetCertList(req *types.CertListReq) (*types.CertListResp, error) {
 	filter := l.buildCertFilter(req)
 
-	if req.Page < 1 {
-		req.Page = 1
-	}
-	req.Page, req.PageSize = model.NormalizePage(req.Page, req.PageSize)
-	if req.PageSize < 1 {
-		req.PageSize = 10
-	}
+	page, pageSize := normalizeListPage(req.Page, req.PageSize)
 
 	sortDir := -1
 	if req.Sort == "notAfter" {
@@ -97,15 +92,20 @@ func (l *CertLogic) GetCertList(req *types.CertListReq) (*types.CertListResp, er
 	m := l.svcCtx.GetCertModel()
 	total, err := m.Count(l.ctx, filter)
 	if err != nil {
-		return nil, xerr.NewServerError("Count cert Error: " + err.Error())
+		l.Errorf("[Cert] count failed: %T", err)
+		return nil, xerr.NewServerError("查询证书总数失败")
+	}
+	if total == 0 || int64(page-1) > (total-1)/int64(pageSize) {
+		return &types.CertListResp{Total: total, Msg: "success", List: []*types.Cert{}}, nil
 	}
 	opt := options.Find().
-		SetSkip(int64((req.Page - 1) * req.PageSize)).
-		SetLimit(int64(req.PageSize)).
-		SetSort(bson.D{{Key: "not_after", Value: sortDir}})
+		SetSkip(int64(page-1) * int64(pageSize)).
+		SetLimit(int64(pageSize)).
+		SetSort(bson.D{{Key: "not_after", Value: sortDir}, {Key: "_id", Value: sortDir}})
 	allResults, err := m.Find(l.ctx, filter, opt)
 	if err != nil {
-		return nil, xerr.NewServerError("Find cert Error: " + err.Error())
+		l.Errorf("[Cert] list failed: %T", err)
+		return nil, xerr.NewServerError("查询证书列表失败")
 	}
 
 	respList := make([]*types.Cert, 0, len(allResults))
@@ -126,6 +126,9 @@ func (l *CertLogic) GetCertDetail(req *types.CertDetailReq) (*types.CertDetailRe
 	id := strings.TrimSpace(req.Id)
 	if id == "" {
 		return &types.CertDetailResp{Code: 400, Msg: "id 不能为空"}, nil
+	}
+	if _, err := primitive.ObjectIDFromHex(id); err != nil {
+		return &types.CertDetailResp{Code: xerr.ParamError, Msg: "证书 id 无效"}, nil
 	}
 
 	doc, err := l.svcCtx.GetCertModel().FindByID(l.ctx, id)
@@ -164,35 +167,24 @@ func (l *CertLogic) buildCertFilter(req *types.CertListReq) bson.M {
 	if req.Issuer != "" {
 		filter["issuer_dn"] = bson.M{"$regex": regexp.QuoteMeta(req.Issuer), "$options": "i"}
 	}
-	if req.ExpiredBefore != "" {
-		if ts, err := strconv.ParseInt(req.ExpiredBefore, 10, 64); err == nil {
-			filter["not_after"] = bson.M{"$lte": time.Unix(ts, 0)}
-		}
+	expiry := bson.M{}
+	if ts, err := strconv.ParseInt(req.ExpiredBefore, 10, 64); err == nil {
+		expiry["$lte"] = time.Unix(ts, 0)
 	}
-	if req.ExpiredAfter != "" {
-		if ts, err := strconv.ParseInt(req.ExpiredAfter, 10, 64); err == nil {
-			if existing, ok := filter["not_after"].(bson.M); ok {
-				existing["$gte"] = time.Unix(ts, 0)
-			} else {
-				filter["not_after"] = bson.M{"$gte": time.Unix(ts, 0)}
-			}
-		}
+	if ts, err := strconv.ParseInt(req.ExpiredAfter, 10, 64); err == nil {
+		expiry["$gte"] = time.Unix(ts, 0)
 	}
-	// 有效期筛选：valid=有效（未过期） / invalid=无效（已过期）
 	now := time.Now()
 	switch req.Validity {
 	case "valid":
-		if existing, ok := filter["not_after"].(bson.M); ok {
-			existing["$gte"] = now
-		} else {
-			filter["not_after"] = bson.M{"$gte": now}
+		if lower, ok := expiry["$gte"].(time.Time); !ok || lower.Before(now) {
+			expiry["$gte"] = now
 		}
 	case "invalid":
-		if existing, ok := filter["not_after"].(bson.M); ok {
-			existing["$lt"] = now
-		} else {
-			filter["not_after"] = bson.M{"$lt": now}
-		}
+		expiry["$lt"] = now
+	}
+	if len(expiry) != 0 {
+		filter["not_after"] = expiry
 	}
 	return filter
 }

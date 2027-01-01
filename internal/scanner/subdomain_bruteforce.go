@@ -1,10 +1,9 @@
 package scanner
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -17,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"cscan/internal/egress"
 	"cscan/pkg/geolocation"
 	"cscan/pkg/utils"
 
@@ -33,6 +33,15 @@ func NewSubdomainBruteforceScanner() *SubdomainBruteforceScanner {
 	return &SubdomainBruteforceScanner{
 		BaseScanner: BaseScanner{name: "subdomain_bruteforce"},
 	}
+}
+
+var bruteforceDomainRe = regexp.MustCompile(`^[A-Za-z0-9.-]+$`)
+
+// bruteForceUsesKsubdomain reports whether ksubdomain may run for this task. It sends raw
+// DNS from the worker's own interface and cannot proxy, so a proxied DNS phase uses the
+// in-process resolver instead of launching it.
+func bruteForceUsesKsubdomain(ctx context.Context, engine string) bool {
+	return (engine == "" || engine == "ksubdomain") && egress.FromContext(ctx) == nil
 }
 
 // SubdomainBruteforceOptions 子域名暴力破解选项
@@ -198,7 +207,11 @@ func (s *SubdomainBruteforceScanner) Scan(ctx context.Context, config *ScanConfi
 	}
 	taskLog("INFO", "Bruteforce: loaded %d words from wordlist", len(wordlist))
 
-	useKsubdomain := (opts.Engine == "" || opts.Engine == "ksubdomain")
+	ksubdomainRequested := opts.Engine == "" || opts.Engine == "ksubdomain"
+	useKsubdomain := bruteForceUsesKsubdomain(ctx, opts.Engine)
+	if ksubdomainRequested && !useKsubdomain {
+		taskLog("INFO", "Bruteforce: scan egress active, ksubdomain cannot proxy, using in-process DNS brute force")
+	}
 
 	// 并发 Worker Pool：每个域名一个进程，完成一个补一个
 	concurrency := opts.Concurrent
@@ -297,9 +310,15 @@ dispatch:
 	var allAssets []*Asset
 	var allSubdomains []string
 	var resultMu sync.Mutex
+	failedDomains := 0
+	firstFailure := ""
 
 	for res := range resultChan {
 		if res.errorMessage != "" {
+			failedDomains++
+			if firstFailure == "" {
+				firstFailure = res.errorMessage
+			}
 			continue
 		}
 		resultMu.Lock()
@@ -370,6 +389,15 @@ dispatch:
 
 	// 子域接管检测不在此处执行：由 Worker 在合并 subfinder + bruteforce 全部子域后
 	// 统一调用 CheckTakeover，避免仅覆盖爆破结果
+
+	// Per-domain failures must reach the caller: a missing binary or a dead resolver
+	// otherwise looks like "0 subdomains found".
+	if failedDomains == len(domains) {
+		return nil, fmt.Errorf("brute force failed for all %d domains: %s", failedDomains, firstFailure)
+	}
+	if failedDomains > 0 {
+		taskLog("WARN", "Bruteforce: %d/%d domains failed, results are partial", failedDomains, len(domains))
+	}
 
 	return result, nil
 }
@@ -466,63 +494,13 @@ func (s *SubdomainBruteforceScanner) bruteforceWithDnsxSDKAndWildcard(ctx contex
 		subdomainCandidates = append(subdomainCandidates, fmt.Sprintf("%s.%s", word, domain))
 	}
 
-	// 写入临时目标文件
-	tmpFile, err := os.CreateTemp("", "dnsx-brute-*.txt")
-	if err != nil {
-		return nil, fmt.Errorf("create targets file: %w", err)
-	}
-	for _, sub := range subdomainCandidates {
-		tmpFile.WriteString(sub + "\n")
-	}
-	tmpPath := tmpFile.Name()
-	tmpFile.Close()
-	defer os.Remove(tmpPath)
-
-	// 构建 dnsx CLI 参数
-	args := []string{
-		"-l", tmpPath,
-		"-json",
-		"-silent",
-		"-a", "-aaaa",
-		"-timeout", fmt.Sprintf("%d", opts.Timeout),
-		"-retry", "3",
-		"-disable-update-check",
-	}
-	if len(opts.Resolvers) > 0 {
-		args = append(args, "-r", strings.Join(opts.Resolvers, ","))
-	}
-
-	// 通过 DnsxScanner 的 executor 执行 CLI
-	executor := NewCmdExecutor(ToolConfigs["dnsx"].BinaryName, ToolConfigs["dnsx"].MemoryLimitMB, ToolConfigs["dnsx"].DefaultTimeout)
-	// 超时按目标数量估算，最少 60s
+	// 批量解析；超时按目标数量估算，最少 60s。dnsx 无法经出口工作时在进程内经出口解析。
 	timeout := time.Duration(len(subdomainCandidates)*opts.Timeout+60) * time.Second
 	taskLog("INFO", "[Bruteforce] Dnsx CLI: candidates=%d timeout=%s", len(subdomainCandidates), timeout)
-	res, err := executor.Execute(ctx, args, ExecuteOpts{Timeout: timeout})
+	resolvedMap, err := dnsxBatchResolve(ctx, subdomainCandidates, strings.Join(opts.Resolvers, ","), opts.Timeout, 3, timeout)
 	if err != nil {
 		taskLog("WARN", "[Bruteforce] dnsx execution error: %v", err)
-		executor.LogResult("Bruteforce dnsx", res, err)
 		return nil, fmt.Errorf("dnsx execution: %w", err)
-	}
-
-	// 批量解析结果
-	resolvedMap := make(map[string][]string)
-	scanner := newLineScanner(res.Stdout)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
-		}
-		var dr struct {
-			Host string   `json:"host"`
-			IP   []string `json:"ip"`
-		}
-		if err := json.Unmarshal([]byte(line), &dr); err != nil {
-			continue
-		}
-		if dr.Host == "" || len(dr.IP) == 0 {
-			continue
-		}
-		resolvedMap[dr.Host] = dr.IP
 	}
 
 	// 泛解析过滤并收集子域名
@@ -667,7 +645,7 @@ func (s *SubdomainBruteforceScanner) crawlSubdomains(ctx context.Context, subdom
 	}
 
 	// HTTP客户端
-	client := &http.Client{
+	client := egress.FromContext(ctx).Client(&http.Client{
 		Timeout: time.Duration(opts.Timeout) * time.Second,
 		Transport: &http.Transport{
 			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
@@ -678,7 +656,7 @@ func (s *SubdomainBruteforceScanner) crawlSubdomains(ctx context.Context, subdom
 			}
 			return nil
 		},
-	}
+	})
 
 	concurrent := opts.Concurrent
 	if concurrent <= 0 {
@@ -844,12 +822,12 @@ func (s *SubdomainBruteforceScanner) CheckTakeover(ctx context.Context, assets [
 		timeout = 5
 	}
 	// HTTP客户端
-	client := &http.Client{
+	client := egress.FromContext(ctx).Client(&http.Client{
 		Timeout: time.Duration(timeout) * time.Second,
 		Transport: &http.Transport{
 			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
 		},
-	}
+	})
 
 	var vuls []*Vulnerability
 	var mu sync.Mutex
@@ -943,17 +921,20 @@ func (s *SubdomainBruteforceScanner) checkTakeover(ctx context.Context, client *
 		Subdomain: subdomain,
 	}
 
-	// 获取CNAME记录
-	cname, err := net.LookupCNAME(subdomain)
+	// 获取CNAME记录。解析器对没有 CNAME 的名字返回名字本身：没有真实 CNAME 就没有接管面
+	cname, err := egress.LookupCNAME(ctx, subdomain)
 	if err != nil {
 		return nil
 	}
-	cname = strings.TrimSuffix(cname, ".")
+	cname = strings.TrimSuffix(strings.ToLower(cname), ".")
+	if cname == "" || cname == strings.ToLower(subdomain) {
+		return nil
+	}
 	result.CName = cname
 
 	// 检查CNAME是否指向已知的可接管服务
 	for service, fingerprints := range takeoverFingerprints {
-		if strings.Contains(strings.ToLower(cname), service) {
+		if strings.Contains(cname, service) {
 			// 尝试访问并检查响应
 			for _, scheme := range []string{"https", "http"} {
 				url := fmt.Sprintf("%s://%s", scheme, subdomain)
@@ -987,19 +968,28 @@ func (s *SubdomainBruteforceScanner) checkTakeover(ctx context.Context, client *
 		}
 	}
 
-	// 检查NXDOMAIN（DNS记录存在但无法解析）
-	_, err = net.LookupIP(subdomain)
-	if err != nil {
-		// DNS解析失败，检查是否有CNAME指向外部服务
-		if cname != subdomain && cname != "" {
-			result.Vulnerable = true
-			result.Service = "unknown"
-			result.Fingerprint = "CNAME exists but target is unresolvable"
-			return result
-		}
+	// 悬空 CNAME：目标名不存在（NXDOMAIN）且指向本域之外的第三方主机。
+	// 解析超时等临时故障、以及指向本域内部主机的 CNAME 都不是接管风险
+	if _, err := egress.LookupIP(ctx, subdomain); err != nil && danglingCNAME(cname, subdomain, err) {
+		result.Vulnerable = true
+		result.Service = "unknown"
+		result.Fingerprint = "CNAME exists but target is unresolvable"
+		return result
 	}
 
 	return result
+}
+
+// danglingCNAME 判定悬空 CNAME：目标名确实不存在（NXDOMAIN），且 CNAME 指向本域之外的第三方主机
+func danglingCNAME(cname, subdomain string, lookupErr error) bool {
+	var dnsErr *net.DNSError
+	if !errors.As(lookupErr, &dnsErr) || !dnsErr.IsNotFound {
+		return false
+	}
+	root := func(host string) string {
+		return strings.ToLower(utils.GetRootDomain(strings.TrimSuffix(strings.ToLower(host), ".")))
+	}
+	return root(cname) != root(subdomain)
 }
 
 // resolveDomains 使用 dnsx CLI 批量解析子域名
@@ -1012,59 +1002,16 @@ func (s *SubdomainBruteforceScanner) resolveDomains(ctx context.Context, domains
 		concurrent = 50
 	}
 
-	// 写入临时目标文件
-	tmpFile, err := os.CreateTemp("", "dnsx-resolve-*.txt")
-	if err != nil {
-		taskLog("ERROR", "Failed to create resolve targets file: %v", err)
-		return nil
-	}
-	for _, d := range domains {
-		tmpFile.WriteString(d + "\n")
-	}
-	tmpPath := tmpFile.Name()
-	tmpFile.Close()
-	defer os.Remove(tmpPath)
-
-	args := []string{
-		"-l", tmpPath,
-		"-json",
-		"-silent",
-		"-a", "-aaaa",
-		"-timeout", "5",
-		"-retry", "3",
-		"-disable-update-check",
-	}
-
-	executor := NewCmdExecutor(ToolConfigs["dnsx"].BinaryName, ToolConfigs["dnsx"].MemoryLimitMB, ToolConfigs["dnsx"].DefaultTimeout)
-	// 超时按目标数量估算，最少 60s
+	// 超时按目标数量估算，最少 60s。dnsx 无法经出口工作时在进程内经出口解析。
 	timeout := time.Duration(len(domains)*5+60) * time.Second
 	taskLog("INFO", "[Bruteforce] Dnsx CLI: domains=%d timeout=%s", len(domains), timeout)
-	res, err := executor.Execute(ctx, args, ExecuteOpts{Timeout: timeout})
+	resolvedMap, err := dnsxBatchResolve(ctx, domains, "", 5, 3, timeout)
 	if err != nil {
 		taskLog("WARN", "[Bruteforce] dnsx resolve error: %v", err)
-		executor.LogResult("Bruteforce dnsx resolve", res, err)
 		return nil
 	}
 
 	ipLocator := geolocation.NewIPLocator()
-	resolvedMap := make(map[string][]string)
-	scanner := newLineScanner(res.Stdout)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
-		}
-		var dr struct {
-			Host string   `json:"host"`
-			IP   []string `json:"ip"`
-		}
-		if err := json.Unmarshal([]byte(line), &dr); err != nil {
-			continue
-		}
-		if dr.Host != "" && len(dr.IP) > 0 {
-			resolvedMap[dr.Host] = dr.IP
-		}
-	}
 
 	var assets []*Asset
 	skippedLoopback := 0
@@ -1117,8 +1064,8 @@ func (s *SubdomainBruteforceScanner) resolveDomains(ctx context.Context, domains
 			}
 		}
 
-		// CNAME 查询（使用标准库）
-		if cname, err := net.LookupCNAME(domain); err == nil && cname != domain+"." {
+		// CNAME 查询（经任务出口）
+		if cname, err := egress.LookupCNAME(ctx, domain); err == nil && cname != domain+"." {
 			asset.CName = strings.TrimSuffix(cname, ".")
 		}
 
@@ -1135,6 +1082,29 @@ func (s *SubdomainBruteforceScanner) resolveDomains(ctx context.Context, domains
 	}
 
 	return assets
+}
+
+// runKsubdomain 执行 ksubdomain，timeout 不含排队等待。结果从输出文件读取，标准输出直接丢弃。
+func runKsubdomain(ctx context.Context, timeout time.Duration, args []string) (stderrBytes int, err error) {
+	release, err := toolSlots.acquire(ctx, systemToolMemoryMB)
+	if err != nil {
+		return 0, err
+	}
+	defer release()
+	cmdCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(cmdCtx, "ksubdomain", args...)
+	stderr := &cappedBuffer{maxBytes: 64 << 10}
+	cmd.Stderr = stderr
+	if err := startTool(cmd); err != nil {
+		return 0, err
+	}
+	err = explainExit("ksubdomain", cmd.Wait())
+	if cmdCtx.Err() != nil {
+		err = cmdCtx.Err()
+	}
+	return stderr.buf.Len(), err
 }
 
 // bruteforceWithKSubdomain 使用ksubdomain进行暴力破解
@@ -1214,31 +1184,14 @@ func (s *SubdomainBruteforceScanner) bruteforceWithKSubdomain(ctx context.Contex
 		timeout = time.Duration(opts.Timeout) * time.Second
 	}
 
-	// 创建带超时的context
-	cmdCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	// 全局信号量：与 CmdExecutor 共用，限制所有扫描模块并发外部进程数
-	if !acquireProcessSlot(cmdCtx) {
-		taskLog("WARN", "Bruteforce: ksubdomain canceled while waiting for process slot")
-		return subdomains, cmdCtx.Err()
+	stderrBytes, err := runKsubdomain(ctx, timeout, args)
+	if ctx.Err() != nil {
+		taskLog("WARN", "Bruteforce: ksubdomain canceled")
+		return subdomains, ctx.Err()
 	}
-	defer releaseProcessSlot()
-
-	// 执行ksubdomain命令
-	cmd := exec.CommandContext(cmdCtx, "ksubdomain", args...)
-	setSysProcAttr(cmd)
-
-	// 捕获输出
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-
-	// 执行命令
-	err := cmd.Run()
 
 	// 检查是否超时
-	if cmdCtx.Err() == context.DeadlineExceeded {
+	if errors.Is(err, context.DeadlineExceeded) {
 		taskLog("WARN", "Bruteforce: ksubdomain execution timeout after %v", timeout)
 		return subdomains, fmt.Errorf("ksubdomain execution timeout after %v", timeout)
 	}
@@ -1249,13 +1202,9 @@ func (s *SubdomainBruteforceScanner) bruteforceWithKSubdomain(ctx context.Contex
 			taskLog("WARN", "Bruteforce: ksubdomain not found, falling back to dnsx")
 			return s.bruteforceWithDnsxSDK(ctx, domain, wordlist, opts, taskLog)
 		}
-		taskLog("WARN", "Bruteforce: ksubdomain execution error: %v, stderr_bytes=%d, falling back to dnsx", err, stderr.Len())
+		taskLog("WARN", "Bruteforce: ksubdomain execution error: %v, stderr_bytes=%d, falling back to dnsx", err, stderrBytes)
 		// 如果ksubdomain执行失败，回退到dnsx
 		return s.bruteforceWithDnsxSDK(ctx, domain, wordlist, opts, taskLog)
-	}
-
-	if stdout.Len() > 0 {
-		taskLog("DEBUG", "[Bruteforce] ksubdomain stdout (%d bytes): %s", stdout.Len(), stdout.String())
 	}
 	taskLog("INFO", "Bruteforce: ksubdomain execution completed, reading results from: %s", outputFile)
 
@@ -1297,6 +1246,11 @@ func (s *SubdomainBruteforceScanner) bruteforceWithKSubdomain(ctx context.Contex
 func (s *SubdomainBruteforceScanner) bruteforceWithKSubdomainAndParseIP(ctx context.Context, domain string, wordlist []string, opts *SubdomainBruteforceOptions, taskLog func(level, format string, args ...interface{})) ([]*Asset, error) {
 	var assets []*Asset
 
+	// The domain reaches the command line and file names; only hostname characters are valid.
+	if !bruteforceDomainRe.MatchString(domain) {
+		return nil, fmt.Errorf("invalid brute force domain %q", domain)
+	}
+
 	// 创建 output 目录
 	outputDir := "output"
 	if err := os.MkdirAll(outputDir, 0755); err != nil {
@@ -1305,24 +1259,34 @@ func (s *SubdomainBruteforceScanner) bruteforceWithKSubdomainAndParseIP(ctx cont
 	}
 
 	// 创建字典文件（保存到 output 目录）
-	timestamp := time.Now().Format("20060102_150405")
-	dictFile := filepath.Join(outputDir, fmt.Sprintf("ksubdomain_dict_%s_%s.txt", domain, timestamp))
-
-	// 写入字典内容（从数据库获取的字典）
-	if err := os.WriteFile(dictFile, []byte(strings.Join(wordlist, "\n")), 0644); err != nil {
-		return nil, fmt.Errorf("failed to write wordlist file: %v", err)
+	dictTmp, err := os.CreateTemp(outputDir, "ksubdomain-dict-*.txt")
+	if err != nil {
+		return nil, fmt.Errorf("create wordlist file: %w", err)
 	}
-
-	taskLog("INFO", "Bruteforce: created dictionary file with %d words: %s", len(wordlist), dictFile)
+	dictFile := dictTmp.Name()
+	if _, err := dictTmp.WriteString(strings.Join(wordlist, "\n")); err != nil {
+		dictTmp.Close()
+		os.Remove(dictFile)
+		return nil, fmt.Errorf("write wordlist file: %w", err)
+	}
+	dictTmp.Close()
 
 	// 创建输出文件（保存到 output 目录）
-	outputFile := filepath.Join(outputDir, fmt.Sprintf("ksubdomain_output_%s_%s.txt", domain, timestamp))
+	outTmp, err := os.CreateTemp(outputDir, "ksubdomain-output-*.txt")
+	if err != nil {
+		os.Remove(dictFile)
+		return nil, fmt.Errorf("create output file: %w", err)
+	}
+	outputFile := outTmp.Name()
+	outTmp.Close()
 
 	// 修复 C-31：函数返回时清理临时字典文件和输出文件，避免长期运行后磁盘累积
 	defer func() {
 		os.Remove(dictFile)
 		os.Remove(outputFile)
 	}()
+
+	taskLog("INFO", "Bruteforce: created dictionary file with %d words", len(wordlist))
 
 	// 构建ksubdomain命令
 	args := []string{
@@ -1366,25 +1330,13 @@ func (s *SubdomainBruteforceScanner) bruteforceWithKSubdomainAndParseIP(ctx cont
 		timeout = time.Duration(opts.Timeout) * time.Second
 	}
 
-	cmdCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	// 全局信号量：与 CmdExecutor 共用，限制所有扫描模块并发外部进程数
-	if !acquireProcessSlot(cmdCtx) {
-		taskLog("WARN", "Bruteforce: ksubdomain canceled while waiting for process slot")
-		return assets, cmdCtx.Err()
+	stderrBytes, err := runKsubdomain(ctx, timeout, args)
+	if ctx.Err() != nil {
+		taskLog("WARN", "Bruteforce: ksubdomain canceled")
+		return assets, ctx.Err()
 	}
-	defer releaseProcessSlot()
 
-	cmd := exec.CommandContext(cmdCtx, "ksubdomain", args...)
-	setSysProcAttr(cmd)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-
-	err := cmd.Run()
-
-	if cmdCtx.Err() == context.DeadlineExceeded {
+	if errors.Is(err, context.DeadlineExceeded) {
 		taskLog("WARN", "Bruteforce: ksubdomain execution timeout after %v", timeout)
 		return assets, fmt.Errorf("ksubdomain execution timeout after %v", timeout)
 	}
@@ -1394,12 +1346,8 @@ func (s *SubdomainBruteforceScanner) bruteforceWithKSubdomainAndParseIP(ctx cont
 			taskLog("WARN", "Bruteforce: ksubdomain not found")
 			return assets, fmt.Errorf("ksubdomain not found")
 		}
-		taskLog("WARN", "Bruteforce: ksubdomain execution error: %v, stderr_bytes=%d", err, stderr.Len())
+		taskLog("WARN", "Bruteforce: ksubdomain execution error: %v, stderr_bytes=%d", err, stderrBytes)
 		return assets, fmt.Errorf("ksubdomain execution error: %v", err)
-	}
-
-	if stdout.Len() > 0 {
-		taskLog("DEBUG", "[Bruteforce] ksubdomain stdout (%d bytes): %s", stdout.Len(), stdout.String())
 	}
 	taskLog("INFO", "Bruteforce: ksubdomain execution completed, parsing results with IP from: %s", outputFile)
 

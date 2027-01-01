@@ -2,6 +2,7 @@ package cert
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 
 	"cscan/api/internal/logic"
@@ -10,12 +11,21 @@ import (
 	"cscan/pkg/response"
 )
 
+// go-zero 已在这里解压请求体，Content-Length 仍可能只是压缩后的大小。
+func readCertQuery(w http.ResponseWriter, r *http.Request, req any) bool {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
+	if err != nil || json.Unmarshal(body, req) != nil {
+		response.ParamError(w, "请求参数格式错误")
+		return false
+	}
+	return true
+}
+
 // CertListHandler 证书列表
 func CertListHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.CertListReq
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			response.ParamError(w, err.Error())
+		if !readCertQuery(w, r, &req) {
 			return
 		}
 		l := logic.NewCertLogic(r.Context(), svcCtx)
@@ -32,8 +42,7 @@ func CertListHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 func CertDetailHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.CertDetailReq
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			response.ParamError(w, err.Error())
+		if !readCertQuery(w, r, &req) {
 			return
 		}
 		l := logic.NewCertLogic(r.Context(), svcCtx)

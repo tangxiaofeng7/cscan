@@ -4,6 +4,7 @@ import (
 	"net/http"
 
 	"cscan/api/internal/logic"
+	"cscan/api/internal/middleware"
 	"cscan/api/internal/svc"
 	"cscan/api/internal/types"
 	"cscan/pkg/response"
@@ -28,8 +29,8 @@ func SubfinderProviderListHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 func SubfinderProviderSaveHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.SubfinderProviderSaveReq
-		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+		if !middleware.ReadProviderWrite(w, r, &req) {
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 

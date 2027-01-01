@@ -12,8 +12,6 @@ import (
 	"sync"
 	"time"
 
-	"cscan/pkg/geolocation"
-
 	"github.com/zeromicro/go-zero/core/logx"
 )
 
@@ -79,7 +77,7 @@ type SubfinderResult struct {
 func (s *SubfinderScanner) Scan(ctx context.Context, config *ScanConfig) (*ScanResult, error) {
 	result := &ScanResult{
 		MainTaskId: config.MainTaskId,
-		Assets:      make([]*Asset, 0),
+		Assets:     make([]*Asset, 0),
 	}
 
 	opts := &SubfinderOptions{
@@ -89,7 +87,7 @@ func (s *SubfinderScanner) Scan(ctx context.Context, config *ScanConfig) (*ScanR
 		RateLimit:          0,
 		RemoveWildcard:     true,
 		ResolveDNS:         true,
-		Concurrent: 1,
+		Concurrent:         1,
 	}
 	if config.Options != nil {
 		if o, ok := config.Options.(*SubfinderOptions); ok {
@@ -153,7 +151,7 @@ func (s *SubfinderScanner) Scan(ctx context.Context, config *ScanConfig) (*ScanR
 				default:
 				}
 				assets, err := s.scanDomain(ctx, domain, opts, config.TaskLogger)
-			resultChan <- domainResult{assets: assets, domain: domain, err: err}
+				resultChan <- domainResult{assets: assets, domain: domain, err: err}
 			}
 		}()
 	}
@@ -174,9 +172,15 @@ dispatch:
 	}()
 
 	var allAssets []*Asset
+	failed := 0
+	var firstErr error
 	for res := range resultChan {
 		if res.err != nil {
-			logx.Errorf("Subfinder: error for domain: %v", res.err)
+			// 失败原因已由 scanDomain 写入任务日志；这里只计数，让阶段状态反映失败
+			failed++
+			if firstErr == nil {
+				firstErr = res.err
+			}
 			continue
 		}
 		allAssets = append(allAssets, res.assets...)
@@ -203,7 +207,13 @@ dispatch:
 		result.Assets = append(result.Assets, asset)
 	}
 
-	logx.Infof("Subfinder(CLI): completed, found %d subdomains", len(result.Assets))
+	if err := ctx.Err(); err != nil {
+		return result, err
+	}
+	logx.Infof("Subfinder(CLI): completed, found %d subdomains (domains=%d failed=%d)", len(result.Assets), len(domains), failed)
+	if firstErr != nil {
+		return result, fmt.Errorf("subfinder failed for %d/%d domains: %w", failed, len(domains), firstErr)
+	}
 	return result, nil
 }
 
@@ -258,7 +268,7 @@ func (s *SubfinderScanner) scanDomain(
 	} else {
 		taskLogger("INFO", "Subfinder CLI: no providers configured, using default passive sources")
 	}
-	taskLogger("INFO", "Subfinder CLI: %s %s", ToolConfigs["subfinder"].BinaryName, strings.Join(args, " "))
+	taskLogger("INFO", "Subfinder CLI: %s", s.executor.CommandLine(args))
 
 	res, err := s.executor.Execute(ctx, args, ExecuteOpts{
 		Timeout: time.Duration(opts.Timeout+10) * time.Second,
@@ -266,10 +276,12 @@ func (s *SubfinderScanner) scanDomain(
 	if err != nil {
 		logx.Debugf("[Subfinder] execution error domain=%s err=%v", domain, err)
 		s.executor.LogResult("Subfinder: "+domain, res, err)
+		taskLogger("WARN", "[Subfinder] enumeration failed for %s: %v", domain, err)
 		return nil, fmt.Errorf("subfinder execution: %w", err)
 	}
 	if res.ExitCode != 0 {
 		logx.Debugf("[Subfinder] non-zero exit domain=%s exit=%d stderr=%s", domain, res.ExitCode, strings.TrimSpace(res.Stderr))
+		taskLogger("WARN", "[Subfinder] enumeration of %s exited with code %d", domain, res.ExitCode)
 		return nil, fmt.Errorf("subfinder exit code %d: %s", res.ExitCode, res.Stderr)
 	}
 
@@ -291,7 +303,7 @@ func (s *SubfinderScanner) scanDomain(
 		return []*Asset{}, nil
 	}
 
-	var assets []*Asset
+	var results []SubfinderResult
 	scanner := bufio.NewScanner(parseSource)
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	lineCount := 0
@@ -308,42 +320,61 @@ func (s *SubfinderScanner) scanDomain(
 			logx.Debugf("[Subfinder] JSON parse failed line=%d: %v, line=%s", lineCount, err, line)
 			continue
 		}
-		if sr.Host == "" {
-			continue
+		if sr.Host != "" {
+			results = append(results, sr)
 		}
+	}
 
+	// DNS 解析（如果启用）：整个域名的结果一次批量解析
+	var answers map[string]resolvedHost
+	if opts.ResolveDNS && len(results) > 0 {
+		hosts := make([]string, 0, len(results))
+		for _, sr := range results {
+			hosts = append(hosts, sr.Host)
+		}
+		answers = resolveSubfinderHosts(ctx, domain, hosts, taskLogger)
+	}
+
+	assets := applyResolvedAnswers(answers, results)
+	logx.Debugf("[Subfinder] domain=%s: lines=%d parseFail=%d assets=%d", domain, lineCount, parseFailCount, len(assets))
+	return assets, nil
+}
+
+// applyResolvedAnswers 把批量解析结果填到资产上；未解析到的主机仍以域名形式保留
+func applyResolvedAnswers(answers map[string]resolvedHost, results []SubfinderResult) []*Asset {
+	var assets []*Asset
+	for _, sr := range results {
 		asset := &Asset{
 			Authority: sr.Host,
 			Host:      sr.Host,
 			Category:  "domain",
 		}
-
-		// DNS 解析（如果启用）
-		if opts.ResolveDNS {
-			resolvedIPs, cname := s.resolveDNS(ctx, []string{sr.Host})
-			for _, ip := range resolvedIPs {
-				parsedIP := parseIP(ip)
-				if parsedIP == nil {
-					continue
-				}
-				if ip4 := parsedIP.To4(); ip4 != nil {
-					locStr, _ := ipLocator.Locate(ip4.String())
-					asset.IPV4 = append(asset.IPV4, IPInfo{IP: ip4.String(), Location: geolocation.NormalizeLocation(locStr)})
-				} else {
-					locStr, _ := ipLocator.Locate(parsedIP.String())
-					asset.IPV6 = append(asset.IPV6, IPInfo{IP: parsedIP.String(), Location: geolocation.NormalizeLocation(locStr)})
-				}
+		if answer, ok := answers[sr.Host]; ok {
+			for _, ip := range answer.IPs {
+				appendIPInfo(asset, ip, ipLocator)
 			}
-			if cname != "" {
-				asset.CName = cname
-			}
+			asset.CName = answer.CNAME
 		}
-
 		assets = append(assets, asset)
 	}
+	return assets
+}
 
-	logx.Debugf("[Subfinder] domain=%s: lines=%d parseFail=%d assets=%d", domain, lineCount, parseFailCount, len(assets))
-	return assets, nil
+// resolveSubfinderHosts 一次性解析一个域名下枚举出的全部主机，不再为每个主机启动一个 dnsx 进程。
+// 解析失败只影响 IP 归属：主机仍以域名形式保留，由后续阶段重新解析。
+func resolveSubfinderHosts(ctx context.Context, domain string, hosts []string, taskLogger func(level, format string, args ...interface{})) map[string]resolvedHost {
+	// dnsx 并发查询，时限按每 10 个主机 1 秒估算并保底 60s
+	timeout := time.Duration(len(hosts)/10+60) * time.Second
+	taskLogger("INFO", "[Subfinder] resolving %d hosts for %s", len(hosts), domain)
+	answers, err := dnsxBatchAnswers(ctx, hosts, "", 5, 1, timeout, true)
+	if err != nil {
+		if ctx.Err() == nil {
+			taskLogger("WARN", "[Subfinder] DNS resolution of %d hosts for %s failed, keeping them without IP: %v", len(hosts), domain, err)
+		}
+		return nil
+	}
+	taskLogger("DEBUG", "[Subfinder] resolved %d/%d hosts for %s", len(answers), len(hosts), domain)
+	return answers
 }
 
 func (s *SubfinderScanner) parseDomains(target string) []string {
@@ -370,82 +401,4 @@ func (s *SubfinderScanner) parseDomains(target string) []string {
 		}
 	}
 	return domains
-}
-
-func (s *SubfinderScanner) resolveDNS(ctx context.Context, domains []string) ([]string, string) {
-	// 使用 dnsx CLI 进行批量 DNS 解析（含 CNAME）
-	tmpFile, err := os.CreateTemp("", "dnsx-targets-*.txt")
-	if err != nil {
-		return nil, ""
-	}
-	for _, d := range domains {
-		tmpFile.WriteString(d + "\n")
-	}
-	tmpPath := tmpFile.Name()
-	tmpFile.Close()
-	defer os.Remove(tmpPath)
-
-	executor := NewCmdExecutor("dnsx", 128, 3*time.Minute)
-	args := []string{
-		"-l", tmpPath,
-		"-json",
-		"-silent",
-		"-a", "-aaaa", "-cname",
-		"-timeout", "5",
-		"-retry", "1",
-		"-disable-update-check",
-	}
-
-	res, err := executor.Execute(ctx, args, ExecuteOpts{
-		Timeout: 5 * time.Minute,
-	})
-	if err != nil {
-		return nil, ""
-	}
-
-	var ips []string
-	var cname string
-	scanner := newLineScanner(res.Stdout)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
-		}
-		var dnsResult map[string]interface{}
-		if err := json.Unmarshal([]byte(line), &dnsResult); err != nil {
-			continue
-		}
-		// A 记录
-		if a, ok := dnsResult["a"].([]interface{}); ok {
-			for _, ip := range a {
-				if ipStr, ok := ip.(string); ok && ipStr != "" {
-					ips = append(ips, ipStr)
-				}
-			}
-		}
-		// AAAA 记录
-		if aaaa, ok := dnsResult["aaaa"].([]interface{}); ok {
-			for _, ip := range aaaa {
-				if ipStr, ok := ip.(string); ok && ipStr != "" {
-					ips = append(ips, ipStr)
-				}
-			}
-		}
-		// CNAME 记录（取第一个）
-		if cnames, ok := dnsResult["cname"].([]interface{}); ok && len(cnames) > 0 && cname == "" {
-			if cnameStr, ok := cnames[0].(string); ok {
-				cname = strings.TrimSuffix(cnameStr, ".")
-			}
-		}
-	}
-
-	return ips, cname
-}
-
-func parseIP(s string) net.IP {
-	ip := net.ParseIP(s)
-	if ip == nil {
-		return nil
-	}
-	return ip
 }
