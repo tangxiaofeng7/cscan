@@ -2,7 +2,7 @@ package logic
 
 import (
 	"context"
-	"fmt"
+	"errors"
 
 	"cscan/api/internal/svc"
 	"cscan/api/internal/types"
@@ -36,8 +36,11 @@ func (l *CompareVersionsLogic) CompareVersions(req *types.CompareVersionsReq) (*
 	}
 
 	compareResp, err := historyService.CompareVersions(l.ctx, compareReq)
+	if errors.Is(err, svc.ErrHistoryVersionNotFound) {
+		return nil, xerr.NewNotFoundError("历史版本不存在")
+	}
 	if err != nil {
-		return nil, fmt.Errorf("failed to compare versions: %w", err)
+		return nil, xerr.NewServerError("比较历史版本失败")
 	}
 
 	// Convert to response format

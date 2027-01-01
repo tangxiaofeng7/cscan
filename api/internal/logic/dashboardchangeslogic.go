@@ -41,7 +41,7 @@ func (l *DashboardChangesLogic) DashboardChanges(req *types.DashboardChangesReq)
 	assetModel := l.svcCtx.GetAssetModel()
 	aStats, err := assetModel.AggregateChangesStats(l.ctx, cutoff)
 	if err != nil {
-		l.Logger.Errorf("[DASHBOARD] asset changes stat failed: %v", err)
+		return &types.DashboardChangesResp{Code: 500, Msg: "查询资产变化失败"}, nil
 	} else {
 		asset.Total = aStats.Total
 		asset.NewInWindow = aStats.NewInWindow
@@ -53,7 +53,7 @@ func (l *DashboardChangesLogic) DashboardChanges(req *types.DashboardChangesReq)
 	vulModel := l.svcCtx.GetVulModel()
 	vStats, err := vulModel.AggregateChangesStats(l.ctx, cutoff)
 	if err != nil {
-		l.Logger.Errorf("[DASHBOARD] vul changes stat failed: %v", err)
+		return &types.DashboardChangesResp{Code: 500, Msg: "查询风险变化失败"}, nil
 	} else {
 		risk.Open = vStats.Open
 		risk.NewInWindow = vStats.NewInWindow
