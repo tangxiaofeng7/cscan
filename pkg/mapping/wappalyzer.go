@@ -160,14 +160,14 @@ var WappalyzerNucleiMapping = map[string][]string{
 	"openshift":  {"openshift"},
 
 	// 监控
-	"grafana":    {"grafana"},
-	"prometheus": {"prometheus"},
-	"zabbix":     {"zabbix"},
-	"nagios":     {"nagios"},
+	"grafana":              {"grafana"},
+	"prometheus":           {"prometheus"},
+	"zabbix":               {"zabbix"},
+	"nagios":               {"nagios"},
 	"kibana":               {"kibana", "elastic"},
 	"elasticsearch kibana": {"kibana", "elastic"},
-	"splunk":     {"splunk"},
-	"datadog":    {"datadog"},
+	"splunk":               {"splunk"},
+	"datadog":              {"datadog"},
 
 	// 消息队列
 	"rabbitmq": {"rabbitmq"},

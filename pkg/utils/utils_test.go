@@ -130,6 +130,8 @@ func TestIsSubdomain(t *testing.T) {
 		{"子域名", "api.example.com", true},
 		{"根域名", "example.com", false},
 		{"多级子域名", "test.api.example.com", true},
+		{"多级公共后缀的根域名", "Example.co.uk", false},
+		{"多级公共后缀的子域名", "api.example.com.cn", true},
 		{"IP地址", "192.168.1.1", false},
 		{"带协议", "https://api.example.com", true},
 		{"带端口", "api.example.com:8080", true},

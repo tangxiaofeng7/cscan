@@ -15,6 +15,8 @@ type LocalCache struct {
 	stopCh   chan struct{}
 	stopOnce sync.Once
 	group    singleflight.Group
+	fillMu   sync.Mutex
+	filling  map[string]*cacheItem // 仅跟踪正在加载的键，失效后旧请求不得写回。
 }
 
 type cacheItem struct {
@@ -28,6 +30,7 @@ func NewLocalCache(ttl time.Duration) *LocalCache {
 		ttl:     ttl,
 		cleaner: time.NewTicker(time.Minute),
 		stopCh:  make(chan struct{}),
+		filling: make(map[string]*cacheItem),
 	}
 
 	go lc.cleanExpired()
@@ -41,7 +44,7 @@ func (c *LocalCache) Get(key string) (interface{}, bool) {
 		if time.Now().Before(ci.expireTime) {
 			return ci.value, true
 		}
-		c.data.Delete(key)
+		c.data.CompareAndDelete(key, item)
 	}
 	return nil, false
 }
@@ -73,6 +76,10 @@ func (c *LocalCache) Set(key string, value interface{}) {
 
 // SetWithTTL 设置缓存（自定义TTL）
 func (c *LocalCache) SetWithTTL(key string, value interface{}, ttl time.Duration) {
+	c.fillMu.Lock()
+	defer c.fillMu.Unlock()
+	c.group.Forget(key)
+	delete(c.filling, key)
 	c.data.Store(key, &cacheItem{
 		value:      value,
 		expireTime: time.Now().Add(ttl),
@@ -81,6 +88,10 @@ func (c *LocalCache) SetWithTTL(key string, value interface{}, ttl time.Duration
 
 // Delete 删除缓存
 func (c *LocalCache) Delete(key string) {
+	c.fillMu.Lock()
+	defer c.fillMu.Unlock()
+	c.group.Forget(key)
+	delete(c.filling, key)
 	c.data.Delete(key)
 }
 
@@ -92,41 +103,54 @@ func (c *LocalCache) Exists(key string) bool {
 
 // GetOrSet 获取或设置缓存
 func (c *LocalCache) GetOrSet(key string, setter func() (interface{}, error)) (interface{}, error) {
-	if v, ok := c.Get(key); ok {
-		return v, nil
-	}
-
-	v, err, _ := c.group.Do(key, func() (interface{}, error) {
-		// 双重检查：在获取到 singleflight 锁后再次检查缓存
-		if v, ok := c.Get(key); ok {
-			return v, nil
-		}
-		value, err := setter()
-		if err != nil {
-			return nil, err
-		}
-		c.Set(key, value)
-		return value, nil
-	})
-	return v, err
+	return c.GetOrSetWithTTL(key, c.ttl, setter)
 }
 
 // GetOrSetWithTTL 获取或设置缓存（自定义TTL）
 func (c *LocalCache) GetOrSetWithTTL(key string, ttl time.Duration, setter func() (interface{}, error)) (interface{}, error) {
+	return c.GetOrSetIf(key, ttl, func() (interface{}, bool, error) {
+		value, err := setter()
+		return value, true, err
+	})
+}
+
+// GetOrSetIf 合并并发请求，setter 返回的第二个值决定结果是否写入缓存。
+func (c *LocalCache) GetOrSetIf(key string, ttl time.Duration, setter func() (interface{}, bool, error)) (interface{}, error) {
 	if v, ok := c.Get(key); ok {
 		return v, nil
 	}
 
 	v, err, _ := c.group.Do(key, func() (interface{}, error) {
 		// 双重检查：在获取到 singleflight 锁后再次检查缓存
+		c.fillMu.Lock()
 		if v, ok := c.Get(key); ok {
+			c.fillMu.Unlock()
 			return v, nil
 		}
-		value, err := setter()
+		pending := new(cacheItem)
+		c.filling[key] = pending
+		c.fillMu.Unlock()
+
+		// 查询期间不持锁。Delete 或 Clear 后的新请求可以立即重新查询。
+		defer func() {
+			c.fillMu.Lock()
+			defer c.fillMu.Unlock()
+			if c.filling[key] != pending {
+				return
+			}
+			delete(c.filling, key)
+			if !pending.expireTime.IsZero() {
+				c.data.Store(key, pending)
+			}
+		}()
+		value, cacheable, err := setter()
 		if err != nil {
 			return nil, err
 		}
-		c.SetWithTTL(key, value, ttl)
+		if cacheable {
+			pending.value = value
+			pending.expireTime = time.Now().Add(ttl)
+		}
 		return value, nil
 	})
 	return v, err
@@ -134,10 +158,13 @@ func (c *LocalCache) GetOrSetWithTTL(key string, ttl time.Duration, setter func(
 
 // Clear 清空所有缓存
 func (c *LocalCache) Clear() {
-	c.data.Range(func(key, value interface{}) bool {
-		c.data.Delete(key)
-		return true
-	})
+	c.fillMu.Lock()
+	defer c.fillMu.Unlock()
+	for key := range c.filling {
+		c.group.Forget(key)
+	}
+	clear(c.filling)
+	c.data.Clear()
 }
 
 // Size 获取缓存大小
@@ -171,7 +198,7 @@ func (c *LocalCache) cleanExpired() {
 			c.data.Range(func(key, value interface{}) bool {
 				if item, ok := value.(*cacheItem); ok {
 					if now.After(item.expireTime) {
-						c.data.Delete(key)
+						c.data.CompareAndDelete(key, value)
 					}
 				}
 				return true

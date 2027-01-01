@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"sync"
 
+	"github.com/lionsoul2014/ip2region/binding/golang/xdb"
 	"github.com/zeromicro/go-zero/core/conf"
 	"github.com/zeromicro/go-zero/core/logx"
 )
@@ -30,6 +31,7 @@ type ProviderManager struct {
 	config   Config
 	mu       sync.RWMutex
 	once     sync.Once
+	initErr  error // Published by once.Do to all callers, including later calls.
 }
 
 var (
@@ -58,7 +60,6 @@ func (m *ProviderManager) InitWithConfig(config Config) error {
 }
 
 func (m *ProviderManager) initWithConfig(configPath string, config Config) error {
-	var err error
 	m.once.Do(func() {
 		// 加载配置文件
 		if configPath != "" {
@@ -89,18 +90,21 @@ func (m *ProviderManager) initWithConfig(configPath string, config Config) error
 		v4Path := filepath.Join(dataDir, IPv4FileName)
 		v6Path := filepath.Join(dataDir, IPv6FileName)
 
-		// 检查数据库是否存在（数据库应在编译时准备好）
-		if !fileExists(v4Path) {
-			logx.Errorf("ip2region v4 database not found: %s, please download from https://github.com/lionsoul2014/ip2region/tree/master/data", v4Path)
-			err = fmt.Errorf("%w: %s (请从 https://github.com/lionsoul2014/ip2region/tree/master/data 下载并放置到 data 目录)", ErrDatabaseNotFound, v4Path)
+		// Validate both inputs before the library opens either file.
+		if err := validateLocalDatabase(v4Path, xdb.IPv4); err != nil {
+			m.initErr = fmt.Errorf("IPv4: %w", err)
+			return
+		}
+		if err := validateLocalDatabase(v6Path, xdb.IPv6); err != nil {
+			m.initErr = fmt.Errorf("IPv6: %w", err)
 			return
 		}
 
 		// 创建服务
 		provider, err := NewIp2RegionProvider(v4Path, v6Path)
 		if err != nil {
-			logx.Errorf("create ip2region provider failed: %v", err)
-			err = fmt.Errorf("create ip2region provider failed: %w", err)
+			logx.Errorf("create ip2region provider failed: %T", err)
+			m.initErr = fmt.Errorf("create ip2region provider failed: %w", err)
 			return
 		}
 
@@ -111,7 +115,37 @@ func (m *ProviderManager) initWithConfig(configPath string, config Config) error
 		logx.Info("geolocation service initialized successfully")
 	})
 
-	return err
+	return m.initErr
+}
+
+// The loader reads the header and vector table without checking whether the
+// declared segment range survived a truncated copy. EndIndexPtr is inclusive.
+func validateLocalDatabase(path string, want *xdb.Version) error {
+	info, err := os.Stat(path)
+	if os.IsNotExist(err) {
+		return ErrDatabaseNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("check local database: %w", err)
+	}
+	const firstOffset = xdb.HeaderInfoLength + xdb.VectorIndexRows*xdb.VectorIndexCols*xdb.VectorIndexSize
+	width := int64(want.SegmentIndexSize)
+	if !info.Mode().IsRegular() || info.Size() < firstOffset+width {
+		return ErrDatabaseInvalid
+	}
+	header, err := xdb.LoadHeaderFromFile(path)
+	if err != nil {
+		return fmt.Errorf("read local database header: %w", err)
+	}
+	version, err := xdb.VersionFromHeader(header)
+	if err != nil || version.Id != want.Id {
+		return ErrDatabaseInvalid
+	}
+	start, end := int64(header.StartIndexPtr), int64(header.EndIndexPtr)
+	if start < firstOffset || end < start || (end-start)%width != 0 || end+width > info.Size() {
+		return ErrDatabaseInvalid
+	}
+	return nil
 }
 
 // GetProvider 获取服务提供者

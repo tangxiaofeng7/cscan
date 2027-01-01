@@ -112,6 +112,9 @@ func NewPooledClient(cfg PoolConfig) *http.Client {
 		ExpectContinueTimeout: 1 * time.Second,
 		ResponseHeaderTimeout: cfg.Timeout,
 		DisableKeepAlives:     false,
+		// Go 1.27.0 至 1.27.5 的默认帧上限误为 1 MiB，对端为 Envoy 时较大的压缩响应会被中途断开
+		// （golang/go#83655），升级到已修复的版本后可删除。
+		HTTP2: &http.HTTP2Config{MaxReadFrameSize: 16 << 10},
 	}
 
 	return &http.Client{

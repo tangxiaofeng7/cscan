@@ -1,6 +1,7 @@
 package response
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 
@@ -45,7 +46,7 @@ func Error(w http.ResponseWriter, err error) {
 		})
 		return
 	}
-	logx.Errorf("internal error: %v", err)
+	logx.Errorf("internal error: %T", err)
 	httpx.OkJson(w, &Response{
 		Code: xerr.ServerError,
 		Msg:  "系统内部错误，请稍后重试",
@@ -72,4 +73,25 @@ func ParamError(w http.ResponseWriter, msg string) {
 		Code: xerr.ParamError,
 		Msg:  msg,
 	})
+}
+
+// WriteJSON encodes before committing a status. Once writing starts a second
+// response would corrupt a partial body. Never log payloads or transport errors.
+func WriteJSON(w http.ResponseWriter, status int, value any) {
+	body, err := json.Marshal(value)
+	if err != nil {
+		logx.Error("JSON response encoding failed")
+		status = http.StatusInternalServerError
+		body = []byte(`{"code":500,"msg":"系统内部错误，请稍后重试"}`)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	if n, err := w.Write(body); err != nil || n != len(body) {
+		logx.Error("JSON response write failed")
+	}
+}
+
+// StatusError uses the same code for the HTTP status and the JSON error.
+func StatusError(w http.ResponseWriter, status int, msg string) {
+	WriteJSON(w, status, Response{Code: status, Msg: msg})
 }

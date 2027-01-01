@@ -91,6 +91,23 @@ func ParseProtocol(content string) string {
 	return ""
 }
 
+// unsafeTags 模板带有这些标签即默认不启用：拒绝服务与模糊测试可能破坏目标服务的可用性
+var unsafeTags = map[string]bool{"dos": true, "fuzz": true}
+
+// UnsafeClass 返回模板默认不应启用的类别：code 协议在执行节点运行任意代码，
+// dos/fuzz 标签的模板可能影响目标可用性。安全模板返回空串；管理员仍可显式启用
+func UnsafeClass(protocol string, tags []string) string {
+	if protocol == "code" {
+		return "code"
+	}
+	for _, tag := range tags {
+		if unsafeTags[strings.ToLower(strings.TrimSpace(tag))] {
+			return strings.ToLower(strings.TrimSpace(tag))
+		}
+	}
+	return ""
+}
+
 // GetVendor 从 metadata 提取厂商名
 func (t *TemplateInfo) GetVendor() string {
 	return metadataString(t, "vendor")

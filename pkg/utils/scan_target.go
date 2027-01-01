@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"net"
 	"net/url"
 	"strings"
 )
@@ -32,6 +33,12 @@ func ParseScanTarget(raw string) (targetType, value string, ok bool) {
 	// CIDR / IP 段：当前 meta 只支持 ip/domain 两类，先跳过
 	if strings.Contains(raw, "/") || strings.Contains(raw, "-") {
 		return "", "", false
+	}
+
+	// host:port / [ipv6]:port → 去除端口。顶层目标按 host/域名归并，端口不参与；
+	// 否则 GetRootDomain("127.0.0.1:8081") 会把末两段 "0.1:8081" 当作域名登记。
+	if host, _, err := net.SplitHostPort(raw); err == nil && host != "" {
+		raw = host
 	}
 
 	if IsIPAddress(raw) {

@@ -135,7 +135,6 @@ func (p *SimpleProvider) Close() error {
 // BatchSearch 批量查询
 type BatchSearch struct {
 	provider Provider
-	mu       sync.Mutex
 }
 
 // NewBatchSearch 创建批量查询器

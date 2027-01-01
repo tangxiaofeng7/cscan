@@ -3,12 +3,23 @@ package response
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"cscan/pkg/xerr"
 )
+
+func readResponse(t *testing.T, w *httptest.ResponseRecorder) Response {
+	t.Helper()
+	var result Response
+	if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil {
+		t.Fatal("invalid JSON response")
+	}
+	return result
+}
 
 func TestSuccess(t *testing.T) {
 	w := httptest.NewRecorder()
@@ -20,10 +31,7 @@ func TestSuccess(t *testing.T) {
 		t.Errorf("期望状态码 200，实际 %d", w.Code)
 	}
 
-	var resp Response
-	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
-		t.Fatalf("解析响应失败: %v", err)
-	}
+	resp := readResponse(t, w)
 
 	if resp.Code != xerr.OK {
 		t.Errorf("期望 code=0，实际 %d", resp.Code)
@@ -42,8 +50,7 @@ func TestSuccessWithMsg(t *testing.T) {
 
 	SuccessWithMsg(w, customMsg)
 
-	var resp Response
-	json.Unmarshal(w.Body.Bytes(), &resp)
+	resp := readResponse(t, w)
 
 	if resp.Code != xerr.OK {
 		t.Errorf("期望 code=0，实际 %d", resp.Code)
@@ -59,8 +66,7 @@ func TestError_WithCodeError(t *testing.T) {
 
 	Error(w, err)
 
-	var resp Response
-	json.Unmarshal(w.Body.Bytes(), &resp)
+	resp := readResponse(t, w)
 
 	if resp.Code != xerr.UserNotFound {
 		t.Errorf("期望 code=%d，实际 %d", xerr.UserNotFound, resp.Code)
@@ -76,8 +82,7 @@ func TestError_WithGenericError(t *testing.T) {
 
 	Error(w, err)
 
-	var resp Response
-	json.Unmarshal(w.Body.Bytes(), &resp)
+	resp := readResponse(t, w)
 
 	if resp.Code != xerr.ServerError {
 		t.Errorf("期望 code=%d，实际 %d", xerr.ServerError, resp.Code)
@@ -87,13 +92,25 @@ func TestError_WithGenericError(t *testing.T) {
 	}
 }
 
+func TestErrorWrappedCodeDoesNotExposeContext(t *testing.T) {
+	w := httptest.NewRecorder()
+	cause := xerr.NewCodeError(xerr.UserNotFound)
+	Error(w, fmt.Errorf("private diagnostic: %w", cause))
+	var resp Response
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Code != cause.Code || resp.Msg != cause.Msg || resp.Data != nil {
+		t.Fatalf("wrapped error changed the public response: %+v", resp)
+	}
+}
+
 func TestErrorWithCode(t *testing.T) {
 	w := httptest.NewRecorder()
 
 	ErrorWithCode(w, xerr.ParamError, "自定义参数错误")
 
-	var resp Response
-	json.Unmarshal(w.Body.Bytes(), &resp)
+	resp := readResponse(t, w)
 
 	if resp.Code != xerr.ParamError {
 		t.Errorf("期望 code=%d，实际 %d", xerr.ParamError, resp.Code)
@@ -108,8 +125,7 @@ func TestErrorWithCode_EmptyMsg(t *testing.T) {
 
 	ErrorWithCode(w, xerr.Unauthorized, "")
 
-	var resp Response
-	json.Unmarshal(w.Body.Bytes(), &resp)
+	resp := readResponse(t, w)
 
 	if resp.Code != xerr.Unauthorized {
 		t.Errorf("期望 code=%d，实际 %d", xerr.Unauthorized, resp.Code)
@@ -124,8 +140,7 @@ func TestParamError(t *testing.T) {
 
 	ParamError(w, "缺少必填字段")
 
-	var resp Response
-	json.Unmarshal(w.Body.Bytes(), &resp)
+	resp := readResponse(t, w)
 
 	if resp.Code != xerr.ParamError {
 		t.Errorf("期望 code=%d，实际 %d", xerr.ParamError, resp.Code)
@@ -140,8 +155,7 @@ func TestParamError_EmptyMsg(t *testing.T) {
 
 	ParamError(w, "")
 
-	var resp Response
-	json.Unmarshal(w.Body.Bytes(), &resp)
+	resp := readResponse(t, w)
 
 	if resp.Code != xerr.ParamError {
 		t.Errorf("期望 code=%d，实际 %d", xerr.ParamError, resp.Code)
@@ -183,23 +197,52 @@ func TestResponse_OmitEmptyData(t *testing.T) {
 		Data: nil,
 	}
 
-	b, _ := json.Marshal(resp)
-	str := string(b)
-
-	if contains(str, "data") {
+	b, err := json.Marshal(resp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), "data") {
 		t.Error("期望 data 字段被 omitempty 省略")
 	}
 }
 
-func contains(s, substr string) bool {
-	return len(s) >= len(substr) && (s == substr || len(s) > len(substr) && (s[:len(substr)] == substr || s[len(s)-len(substr):] == substr || containsHelper(s, substr)))
+type failedResponse struct {
+	*httptest.ResponseRecorder
+	headers, writes int
+	short           bool
 }
 
-func containsHelper(s, substr string) bool {
-	for i := 0; i+len(substr) <= len(s); i++ {
-		if s[i:i+len(substr)] == substr {
-			return true
-		}
+func (w *failedResponse) WriteHeader(status int) {
+	w.headers++
+	w.ResponseRecorder.WriteHeader(status)
+}
+func (w *failedResponse) Write(body []byte) (int, error) {
+	w.writes++
+	if w.short {
+		return len(body) - 1, nil
 	}
-	return false
+	return 0, errors.New("fixture-private-transport")
+}
+
+func TestWriteJSONFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		short bool
+	}{{"short", true}, {"write error", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := &failedResponse{ResponseRecorder: httptest.NewRecorder(), short: tc.short}
+			StatusError(w, http.StatusForbidden, "拒绝访问")
+			if w.Code != http.StatusForbidden || w.headers != 1 || w.writes != 1 {
+				t.Errorf("unexpected response %d, headers %d, writes %d", w.Code, w.headers, w.writes)
+			}
+		})
+	}
+	t.Run("encoding error", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		WriteJSON(w, http.StatusOK, map[string]any{"private": "fixture-private", "invalid": make(chan int)})
+		result := readResponse(t, w)
+		if w.Code != http.StatusInternalServerError || result.Code != w.Code || result.Msg != "系统内部错误，请稍后重试" || result.Data != nil || strings.Contains(w.Body.String(), "fixture-private") {
+			t.Error("invalid JSON error fallback")
+		}
+	})
 }
