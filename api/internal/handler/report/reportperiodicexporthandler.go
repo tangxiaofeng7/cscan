@@ -1,34 +1,23 @@
 package report
 
 import (
-	"encoding/json"
 	"net/http"
-	"net/url"
 
 	"cscan/api/internal/logic"
 	"cscan/api/internal/svc"
 	"cscan/api/internal/types"
 )
 
-func ReportPeriodicExportHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
+func ReportPeriodicExportHandler(s *svc.ServiceContext) http.HandlerFunc {
+	return withReportAccess(s, func(w http.ResponseWriter, r *http.Request) {
 		var req types.ReportPeriodicExportReq
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(&types.BaseResp{Code: 400, Msg: "参数错误"})
+		if !readReportForm(w, r, map[string]any{
+			"versionId": &req.VersionId, "period": &req.Period, "end": &req.End, "format": &req.Format,
+		}) {
+			reportFailure(w, 400, "参数错误")
 			return
 		}
-
-		l := logic.NewReportPeriodicExportLogic(r.Context(), svcCtx)
-		data, filename, err := l.PeriodicExport(&req)
-		if err != nil {
-			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(&types.BaseResp{Code: 500, Msg: err.Error()})
-			return
-		}
-
-		w.Header().Set("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-		w.Header().Set("Content-Disposition", "attachment; filename*=UTF-8''"+url.PathEscape(filename))
-		w.Write(data)
-	}
+		data, filename, err := logic.NewReportPeriodicExportLogic(r.Context(), s).PeriodicExport(&req)
+		writeExport(w, data, filename, err)
+	})
 }

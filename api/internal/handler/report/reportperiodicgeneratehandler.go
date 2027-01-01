@@ -1,7 +1,6 @@
 package report
 
 import (
-	"encoding/json"
 	"net/http"
 
 	"cscan/api/internal/logic"
@@ -9,18 +8,20 @@ import (
 	"cscan/api/internal/types"
 )
 
-func ReportPeriodicGenerateHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
+func ReportPeriodicGenerateHandler(s *svc.ServiceContext) http.HandlerFunc {
+	return withReportAccess(s, func(w http.ResponseWriter, r *http.Request) {
 		var req types.ReportPeriodicGenerateReq
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(&types.ReportPeriodicGenerateResp{Code: 400, Msg: "参数错误"})
+		if !readReportForm(w, r, map[string]any{
+			"versionId": &req.VersionId, "period": &req.Period, "end": &req.End,
+		}) {
+			httpResult(w, &types.BaseResp{Code: 400, Msg: "参数错误"})
 			return
 		}
-
-		l := logic.NewReportPeriodicGenerateLogic(r.Context(), svcCtx)
-		resp, _ := l.PeriodicGenerate(&req)
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(resp)
-	}
+		resp, err := logic.NewReportPeriodicGenerateLogic(r.Context(), s).PeriodicGenerate(&req)
+		if err != nil {
+			reportFailure(w, 500, "周期报告生成失败")
+			return
+		}
+		httpResult(w, resp)
+	})
 }

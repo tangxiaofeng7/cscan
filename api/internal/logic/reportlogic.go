@@ -3,18 +3,25 @@ package logic
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
+	"unicode/utf16"
 
 	"cscan/api/internal/svc"
 	"cscan/api/internal/types"
-	"cscan/pkg/xerr"
+	"cscan/internal/model"
 
 	"github.com/xuri/excelize/v2"
 	"github.com/zeromicro/go-zero/core/logx"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/bson/primitive"
+	"go.mongodb.org/mongo-driver/mongo"
 )
 
 // ReportDetailLogic 报告详情
@@ -33,197 +40,318 @@ func NewReportDetailLogic(ctx context.Context, svcCtx *svc.ServiceContext) *Repo
 }
 
 func (l *ReportDetailLogic) ReportDetail(req *types.ReportDetailReq) (*types.ReportDetailResp, error) {
-	l.Logger.Infof("ReportDetail: taskId=%s", req.TaskId)
-
-	// 获取任务信息
-	// M-1 修复：非法 taskId 直接返回 400，避免下游 ObjectIDFromHex 失败导致 500
-	if _, perr := primitive.ObjectIDFromHex(req.TaskId); perr != nil {
-		return &types.ReportDetailResp{Code: 400, Msg: "无效的任务ID"}, nil
-	}
-
-	// 所有任务保存在全局集合中
-	taskModel := l.svcCtx.GetMainTaskModel()
-	task, err := taskModel.FindById(l.ctx, req.TaskId)
+	data, err := l.preview(req)
 	if err != nil {
-		l.Logger.Errorf("FindById failed: %v", err)
-		return &types.ReportDetailResp{Code: 500, Msg: "查询任务失败"}, nil
+		code, msg := ReportErrorStatus(err)
+		return &types.ReportDetailResp{Code: code, Msg: msg}, nil
+	}
+	return &types.ReportDetailResp{Msg: "success", Data: data}, nil
+}
+
+func (l *ReportDetailLogic) preview(req *types.ReportDetailReq) (*types.ReportData, error) {
+	var taskID string
+	if req.TaskId != "" {
+		oid, err := reportObjectID(req.TaskId)
+		if err != nil {
+			return nil, err
+		}
+		taskID = oid.Hex()
+	}
+	if req.VersionId != "" {
+		if req.Refresh || req.Current {
+			return nil, reportError{400, "不能刷新历史版本"}
+		}
+		id, err := reportObjectID(req.VersionId)
+		if err != nil {
+			return nil, err
+		}
+		return readTaskVersion(l.ctx, l.svcCtx, taskID, id)
+	}
+	if taskID == "" {
+		return nil, reportError{400, "缺少任务 ID"}
+	}
+	task, err := l.svcCtx.GetMainTaskModel().FindById(l.ctx, taskID)
+	if err != nil {
+		return nil, err
 	}
 	if task == nil {
-		return &types.ReportDetailResp{Code: 400, Msg: "任务不存在"}, nil
+		return nil, reportError{404, "任务不存在"}
 	}
 
-	// 资产保存时使用的是 task.Id.Hex() (ObjectID) 作为 taskId
-	// 所以查询时也需要使用 ObjectID
-	queryTaskId := task.Id.Hex()
-	l.Logger.Infof("Found task: name=%s, taskId(UUID)=%s, objectId=%s", task.Name, task.TaskId, queryTaskId)
-
-	// 获取资产列表
-	assetModel := l.svcCtx.GetAssetModel()
-
-	// 构建查询条件：匹配主任务ID或子任务ID（子任务格式: {mainTaskId}-{index}）
-	// 注意：子任务ID格式是 {UUID}-{index}，但资产保存时使用的是 ObjectID
-	assetFilter := bson.M{
-		"$or": []bson.M{
-			{"taskId": queryTaskId}, // 主任务ID (ObjectID)
-			{"taskId": bson.M{"$regex": "^" + queryTaskId + "-\\d+$"}}, // 子任务ID (ObjectID-index)
-			{"taskId": task.TaskId}, // 兼容：UUID格式
-			{"taskId": bson.M{"$regex": "^" + task.TaskId + "-\\d+$"}}, // 兼容：UUID-index格式
-		},
+	if req.Current && req.Refresh {
+		return nil, reportError{400, "当前台账不能生成报告版本"}
 	}
-	l.Logger.Infof("Asset query filter: %+v", assetFilter)
-	assets, err := assetModel.Find(l.ctx, assetFilter, 0, 0)
+	var data *types.ReportData
+	if !req.Current {
+		evidence, err := model.ReadTaskReportEvidence(l.ctx, l.svcCtx.MongoDB, task)
+		if err != nil {
+			// A broken snapshot must never be silently replaced by live data.
+			return nil, err
+		}
+		if evidence != nil {
+			data = reportFromEvidence(taskID, evidence)
+			if !evidence.Reconciled {
+				return data, nil
+			}
+		}
+	}
+	if data == nil {
+		data = l.ledger(task, req.Current)
+		if req.Current || !publishableTask(task.Status) || len(data.Unavailable) > 0 || task.EndTime != nil {
+			return data, nil
+		}
+		// Older tasks without an end timestamp support a labelled reference
+		// copy only. They must never be described as a completion snapshot.
+	}
+	current, err := l.svcCtx.GetMainTaskModel().FindById(l.ctx, taskID)
 	if err != nil {
-		l.Logger.Errorf("查询资产失败: %v", err)
+		return nil, err
 	}
-	l.Logger.Infof("Found %d assets for task (objectId=%s, UUID=%s)", len(assets), queryTaskId, task.TaskId)
+	if current == nil || current.Status != task.Status || current.DispatchGeneration != task.DispatchGeneration ||
+		!current.UpdateTime.Equal(task.UpdateTime) || (current.EndTime == nil) != (task.EndTime == nil) ||
+		(current.EndTime != nil && !current.EndTime.Equal(*task.EndTime)) {
+		return nil, reportError{409, "任务状态已变化，请重新加载"}
+	}
+	// Derived rankings may contain ties. Hash the complete source rows instead.
+	h := sha256.New()
+	enc := json.NewEncoder(h)
+	for _, part := range []any{task.DispatchGeneration, task.EndTime, data.Source, data.EvidenceState, data.EvidenceAt,
+		data.VulnerabilityConclusion, data.TaskName, data.Status, data.Target, data.CreateTime, data.Assets, data.Vuls, data.DirScans} {
+		if err := enc.Encode(part); err != nil {
+			return nil, err
+		}
+	}
+	data.Revision = hex.EncodeToString(h.Sum(nil))
+	return l.publishTaskReport(data, req.Refresh)
+}
 
-	// 获取漏洞列表
-	vulModel := l.svcCtx.GetVulModel()
-	// 同样匹配主任务ID或子任务ID
-	vulFilter := bson.M{
-		"$or": []bson.M{
-			{"task_id": queryTaskId},                                    // 主任务ID (ObjectID)
-			{"task_id": bson.M{"$regex": "^" + queryTaskId + "-\\d+$"}}, // 子任务ID (ObjectID-index)
-			{"task_id": task.TaskId},                                    // 兼容：UUID格式
-			{"task_id": bson.M{"$regex": "^" + task.TaskId + "-\\d+$"}}, // 兼容：UUID-index格式
-		},
+func (l *ReportDetailLogic) publishTaskReport(data *types.ReportData, refresh bool) (*types.ReportData, error) {
+	taskID := data.TaskId
+	meta := model.ReportVersion{
+		Kind: taskReportKind, TaskID: taskID, TaskName: data.TaskName, Status: data.Status,
+		AssetCount: data.AssetCount, VulCount: data.VulCount, DirScanCount: data.DirScanCount,
 	}
-	l.Logger.Infof("Vul query filter: %+v", vulFilter)
-	vuls, err := vulModel.Find(l.ctx, vulFilter, 0, 0)
+	if !refresh {
+		previous, err := readTaskVersion(l.ctx, l.svcCtx, taskID, primitive.NilObjectID)
+		if err == nil && previous.Revision == data.Revision {
+			return previous, nil
+		}
+		if err != nil && !errors.Is(err, mongo.ErrNoDocuments) {
+			return nil, err
+		}
+		meta.AutoRevision = data.Revision
+	}
+	var existing model.ExistingReportRevision
+	if err := saveReport(l.ctx, l.svcCtx, &data.ReportVersionInfo, meta, data); errors.As(err, &existing) {
+		previous, err := readTaskVersion(l.ctx, l.svcCtx, taskID, existing.ID)
+		if err != nil {
+			return nil, err
+		}
+		if previous.Revision != data.Revision {
+			return nil, model.ErrReportVersionMismatch
+		}
+		return previous, nil
+	}
+	return data, nil
+}
+
+func reportFromEvidence(taskID string, e *model.TaskReportEvidence) *types.ReportData {
+	data := &types.ReportData{
+		TaskId: taskID, TaskName: e.Name, Status: e.Status, Target: e.Target, CreateTime: reportTime(e.CreatedAt),
+		EvidenceAt: reportTime(e.EndedAt), EvidenceState: "captured", VulnerabilityConclusion: e.Conclusion,
+	}
+	data.Source = "execution"
+	if !e.Reconciled {
+		data.EvidenceState = "incomplete"
+		data.VulnerabilityConclusion = model.VulnerabilityConclusionNotEvaluated
+	}
+	setReportAssets(data, e.Assets)
+	setReportVuls(data, e.Vuls)
+	setReportDirs(data, e.Dirs)
+	return data
+}
+
+// A manual edit is not evidence of a business link. Only legacy imports
+// used taskId for that link before business_task_id was introduced.
+func manualAssetLedgerLink(a *model.Asset, task *model.MainTask) bool {
+	if a.BusinessTaskID == nil {
+		return a.Source == "import"
+	}
+	link := *a.BusinessTaskID
+	for _, id := range []string{task.Id.Hex(), task.TaskId} {
+		if id == "" {
+			continue
+		}
+		if link == id {
+			return true
+		}
+		// Match the same numbered child suffixes as ReportTaskFilter.
+		if suffix, ok := strings.CutPrefix(link, id+"-"); ok && suffix != "" && strings.Trim(suffix, "0123456789") == "" {
+			return true
+		}
+	}
+	return false
+}
+
+func (l *ReportDetailLogic) ledger(task *model.MainTask, current bool) *types.ReportData {
+	now := time.Now()
+	data := &types.ReportData{
+		TaskId: task.Id.Hex(), TaskName: task.Name, Status: task.Status, Target: task.Target,
+		CreateTime: reportTime(task.CreateTime), VulnerabilityConclusion: model.VulnerabilityConclusionNotEvaluated,
+		EvidenceState: "preview",
+	}
+	data.Source, data.GeneratedAt = "current", reportTime(now)
+	filter := model.ReportTaskFilter("taskId", task)
+	if current {
+		data.EvidenceState = "ledger"
+		filter = bson.M{"$or": bson.A{filter, model.ReportTaskFilter("business_task_id", task)}}
+	} else {
+		if publishableTask(task.Status) || task.Status == model.TaskStatusLegacyCompleted {
+			data.EvidenceState = "unverified"
+		}
+		filter = bson.M{"$and": bson.A{filter, model.AssetAssessmentEvidenceFilter()}}
+	}
+	assets, err := l.svcCtx.GetAssetModel().FindForReport(l.ctx, filter)
 	if err != nil {
-		l.Logger.Errorf("查询漏洞失败: %v", err)
+		l.Errorf("report assets failed: %T", err)
+		data.Unavailable = append(data.Unavailable, "assets")
+	} else {
+		setReportAssets(data, assets)
+		if current {
+			for i := range assets {
+				data.Assets[i].Manual = manualAssetLedgerLink(&assets[i], task)
+			}
+		}
 	}
-	l.Logger.Infof("Found %d vuls for task (objectId=%s, UUID=%s)", len(vuls), queryTaskId, task.TaskId)
-
-	// 获取目录扫描结果
-	dirScanModel := l.svcCtx.GetDirScanResultModel()
-	// 构建查询条件：只按 main_task_id 查询，不限制 workspace_id
-	// 因为目录扫描结果已经通过 main_task_id 关联到任务
-	dirScanFilter := bson.M{
-		"$or": []bson.M{
-			{"main_task_id": queryTaskId},
-			{"main_task_id": bson.M{"$regex": "^" + queryTaskId + "-\\d+$"}},
-			{"main_task_id": task.TaskId},
-			{"main_task_id": bson.M{"$regex": "^" + task.TaskId + "-\\d+$"}},
-		},
-	}
-	l.Logger.Infof("DirScan query filter: %+v", dirScanFilter)
-	dirScans, err := dirScanModel.FindByFilter(l.ctx, dirScanFilter, 0, 0)
+	vuls, err := l.svcCtx.GetVulModel().Find(l.ctx, model.ReportTaskFilter("task_id", task), 0, 0)
 	if err != nil {
-		l.Logger.Errorf("查询目录扫描结果失败: %v", err)
-	}
-	l.Logger.Infof("Found %d dirscan results for task (objectId=%s, UUID=%s)", len(dirScans), queryTaskId, task.TaskId)
-
-	// 统计信息
-	portStats := make(map[int]int)
-	serviceStats := make(map[string]int)
-	appStats := make(map[string]int)
-	severityStats := map[string]int{"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0, "unknown": 0}
-
-	for _, asset := range assets {
-		portStats[asset.Port]++
-		if asset.Service != "" {
-			serviceStats[asset.Service]++
-		}
-		for _, app := range asset.App {
-			appStats[app]++
+		l.Errorf("report vulnerabilities failed: %T", err)
+		data.Unavailable = append(data.Unavailable, "vuls")
+	} else {
+		setReportVuls(data, vuls)
+		if current {
+			for i := range vuls {
+				data.Vuls[i].Status = model.EffectiveVulStatus(&vuls[i], now)
+			}
 		}
 	}
+	dirs, err := l.svcCtx.GetDirScanResultModel().FindByFilterWithSortAndProjection(l.ctx,
+		model.ReportTaskFilter("main_task_id", task), 0, 0, "", "", bson.M{"request": 0, "response": 0})
+	if err != nil {
+		l.Errorf("report directories failed: %T", err)
+		data.Unavailable = append(data.Unavailable, "dirScans")
+	} else {
+		setReportDirs(data, dirs)
+	}
+	return data
+}
 
-	for _, vul := range vuls {
-		severity := strings.ToLower(vul.Severity)
-		if _, ok := severityStats[severity]; ok {
-			severityStats[severity]++
+// 报告正文与汇总必须能互相印证。只核对存档里的明细，不能拿当前台账补历史数据。
+func validReportFindings(data *types.ReportData) bool {
+	if data.VulCount != len(data.Vuls) {
+		return false
+	}
+	if data.VulStats != nil {
+		counts := map[string]int{"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0, "unknown": 0}
+		for _, row := range data.Vuls {
+			counts[model.NormalizeVulSeverity(row.Severity)]++
+		}
+		for key, count := range data.VulStats {
+			expected, known := counts[key]
+			if !known || count != expected {
+				return false
+			}
+		}
+		for key, count := range counts {
+			if count != data.VulStats[key] {
+				return false
+			}
 		}
 	}
-
-	// 目录扫描统计
-	dirScanStat := types.ReportDirScanStat{Total: len(dirScans)}
-	for _, ds := range dirScans {
-		if ds.StatusCode >= 200 && ds.StatusCode < 300 {
-			dirScanStat.Status2xx++
-		} else if ds.StatusCode >= 300 && ds.StatusCode < 400 {
-			dirScanStat.Status3xx++
-		} else if ds.StatusCode >= 400 && ds.StatusCode < 500 {
-			dirScanStat.Status4xx++
-		} else if ds.StatusCode >= 500 {
-			dirScanStat.Status5xx++
-		}
+	if data.Source != "execution" {
+		return true
 	}
+	if !publishableTask(data.Status) {
+		return false
+	}
+	switch data.VulnerabilityConclusion {
+	case model.VulnerabilityConclusionFindings:
+		return data.VulCount > 0
+	case model.VulnerabilityConclusionNoFindings:
+		return data.Status == model.TaskStatusSuccess && data.VulCount == 0
+	case model.VulnerabilityConclusionPartiallyEvaluated, model.VulnerabilityConclusionNotEvaluated:
+		return data.VulCount == 0
+	default:
+		return false
+	}
+}
 
-	// 转换资产列表
-	assetList := make([]types.ReportAsset, 0, len(assets))
+func validReportSource(data *types.ReportData) bool {
+	// Empty EvidenceState is the original, already saved ledger format.
+	if data.Source == "current" {
+		return data.EvidenceState == "" || data.EvidenceState == "unverified"
+	}
+	return data.Source == "execution" && data.EvidenceState == "captured" && strings.TrimSpace(data.EvidenceAt) != ""
+}
+
+func setReportAssets(data *types.ReportData, assets []model.Asset) {
+	ports := map[int]int{}
+	services, apps := map[string]int{}, map[string]int{}
+	data.AssetCount = len(assets)
+	data.Assets = make([]types.ReportAsset, 0, len(assets))
 	for _, a := range assets {
-		assetList = append(assetList, types.ReportAsset{
-			Authority:  a.Authority,
-			Host:       a.Host,
-			Port:       a.Port,
-			Service:    a.Service,
-			Title:      a.Title,
-			App:        a.App,
-			HttpStatus: a.HttpStatus,
-			Server:     a.Server,
-			IconHash:   a.IconHash,
-			Screenshot: a.Screenshot,
-			CreateTime: a.CreateTime.Local().Format("2006-01-02 15:04:05"),
+		if a.Port > 0 {
+			ports[a.Port]++
+		}
+		if a.Service != "" {
+			services[a.Service]++
+		}
+		for _, app := range a.App {
+			apps[app]++
+		}
+		data.Assets = append(data.Assets, types.ReportAsset{
+			Authority: a.Authority, Host: a.Host, Port: a.Port, Service: a.Service, Title: a.Title, App: a.App,
+			HttpStatus: a.HttpStatus, Server: a.Server, IconHash: a.IconHash, Screenshot: a.Screenshot, CreateTime: reportTime(a.CreateTime),
 		})
 	}
+	data.TopPorts = sortMapToStatItemsInt(ports, 10)
+	data.TopServices = sortMapToStatItems(services, 10)
+	data.TopApps = sortMapToStatItems(apps, 10)
+}
 
-	// 转换漏洞列表
-	vulList := make([]types.ReportVul, 0, len(vuls))
+func setReportVuls(data *types.ReportData, vuls []model.Vul) {
+	data.VulStats = map[string]int{"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0, "unknown": 0}
+	data.VulCount = len(vuls)
+	data.Vuls = make([]types.ReportVul, 0, len(vuls))
 	for _, v := range vuls {
-		vulList = append(vulList, types.ReportVul{
-			Authority:  v.Authority,
-			Url:        v.Url,
-			PocFile:    v.PocFile,
-			Severity:   v.Severity,
-			Result:     v.Result,
-			CreateTime: v.CreateTime.Local().Format("2006-01-02 15:04:05"),
+		sev := model.NormalizeVulSeverity(v.Severity)
+		data.VulStats[sev]++
+		data.Vuls = append(data.Vuls, types.ReportVul{
+			Authority: v.Authority, Url: v.Url, PocFile: v.PocFile, Severity: sev, Result: v.Result, CreateTime: reportTime(v.CreateTime),
 		})
 	}
+}
 
-	// 转换统计 - 排序并限制数量
-	topPorts := sortMapToStatItemsInt(portStats, 10)
-	topServices := sortMapToStatItems(serviceStats, 10)
-	topApps := sortMapToStatItems(appStats, 10)
-
-	// 转换目录扫描结果列表
-	dirScanList := make([]types.ReportDirScan, 0, len(dirScans))
-	for _, ds := range dirScans {
-		dirScanList = append(dirScanList, types.ReportDirScan{
-			Authority:     ds.Authority,
-			URL:           ds.URL,
-			Path:          ds.Path,
-			StatusCode:    ds.StatusCode,
-			ContentLength: ds.ContentLength,
-			ContentType:   ds.ContentType,
-			Title:         ds.Title,
-			CreateTime:    ds.CreateTime.Local().Format("2006-01-02 15:04:05"),
+func setReportDirs(data *types.ReportData, dirs []model.DirScanResult) {
+	data.DirScanCount = len(dirs)
+	data.DirScanStat = types.ReportDirScanStat{Total: len(dirs)}
+	data.DirScans = make([]types.ReportDirScan, 0, len(dirs))
+	for _, d := range dirs {
+		switch d.StatusCode / 100 {
+		case 2:
+			data.DirScanStat.Status2xx++
+		case 3:
+			data.DirScanStat.Status3xx++
+		case 4:
+			data.DirScanStat.Status4xx++
+		case 5:
+			data.DirScanStat.Status5xx++
+		}
+		data.DirScans = append(data.DirScans, types.ReportDirScan{
+			Authority: d.Authority, URL: d.URL, Path: d.Path, StatusCode: d.StatusCode,
+			ContentLength: d.ContentLength, ContentType: d.ContentType, Title: d.Title, CreateTime: reportTime(d.CreateTime),
 		})
 	}
-
-	return &types.ReportDetailResp{
-		Code: 0,
-		Msg:  "success",
-		Data: &types.ReportData{
-			TaskId:       req.TaskId,
-			TaskName:     task.Name,
-			Target:       task.Target,
-			Status:       task.Status,
-			CreateTime:   task.CreateTime.Local().Format("2006-01-02 15:04:05"),
-			AssetCount:   len(assets),
-			VulCount:     len(vuls),
-			DirScanCount: len(dirScans),
-			Assets:       assetList,
-			Vuls:         vulList,
-			DirScans:     dirScanList,
-			DirScanStat:  dirScanStat,
-			TopPorts:     topPorts,
-			TopServices:  topServices,
-			TopApps:      topApps,
-			VulStats:     severityStats,
-		},
-	}, nil
 }
 
 // ReportExportLogic 报告导出
@@ -241,164 +369,305 @@ func NewReportExportLogic(ctx context.Context, svcCtx *svc.ServiceContext) *Repo
 	}
 }
 
+func writeReportTaskStatus(f *excelize.File, status string) error {
+	// 保留 B5 的原始状态码，便于已有报表工具继续读取。
+	if err := f.SetCellValue("概览", "B5", status); err != nil {
+		return err
+	}
+	if status != model.TaskStatusPartial {
+		return nil
+	}
+	if err := f.SetCellValue("概览", "C5", "部分完成，任务结果不完整，仅展示已获取的数据。"); err != nil {
+		return err
+	}
+	return f.SetColWidth("概览", "C", "C", 54)
+}
+
 func (l *ReportExportLogic) ReportExport(req *types.ReportExportReq) ([]byte, string, error) {
-	// 获取任务信息
-	taskModel := l.svcCtx.GetMainTaskModel()
-	task, err := taskModel.FindById(l.ctx, req.TaskId)
+	id, err := reportObjectID(req.VersionId)
 	if err != nil {
-		return nil, "", fmt.Errorf("查询任务失败: %v", err)
+		return nil, "", err
 	}
-	if task == nil {
-		return nil, "", xerr.NewNotFoundError("任务不存在")
+	taskID := req.TaskId
+	if taskID != "" {
+		task, err := reportObjectID(taskID)
+		if err != nil {
+			return nil, "", err
+		}
+		taskID = task.Hex()
 	}
-
-	// 资产保存时使用的是 task.Id.Hex() (ObjectID) 作为 taskId
-	queryTaskId := task.Id.Hex()
-
-	// 获取资产列表（匹配主任务ID或子任务ID，同时兼容UUID和ObjectID格式）
-	assetModel := l.svcCtx.GetAssetModel()
-	assetFilter := bson.M{
-		"$or": []bson.M{
-			{"taskId": queryTaskId},
-			{"taskId": bson.M{"$regex": "^" + queryTaskId + "-\\d+$"}},
-			{"taskId": task.TaskId},
-			{"taskId": bson.M{"$regex": "^" + task.TaskId + "-\\d+$"}},
-		},
+	data, err := readTaskVersion(l.ctx, l.svcCtx, taskID, id)
+	if err != nil {
+		return nil, "", err
 	}
-	assets, _ := assetModel.Find(l.ctx, assetFilter, 0, 0)
-
-	// 获取漏洞列表（匹配主任务ID或子任务ID，同时兼容UUID和ObjectID格式）
-	vulModel := l.svcCtx.GetVulModel()
-	vulFilter := bson.M{
-		"$or": []bson.M{
-			{"task_id": queryTaskId},
-			{"task_id": bson.M{"$regex": "^" + queryTaskId + "-\\d+$"}},
-			{"task_id": task.TaskId},
-			{"task_id": bson.M{"$regex": "^" + task.TaskId + "-\\d+$"}},
-		},
+	xlsx, err := buildTaskXLSX(data)
+	if data.Source == "current" {
+		return xlsx, "ledger_reference_" + data.VersionId + ".xlsx", err
 	}
-	vuls, _ := vulModel.Find(l.ctx, vulFilter, 0, 0)
+	return xlsx, "report_" + data.VersionId + ".xlsx", err
+}
 
-	// 获取目录扫描结果
-	dirScanModel := l.svcCtx.GetDirScanResultModel()
-	// 构建查询条件：只按 main_task_id 查询，不限制 workspace_id
-	dirScanFilter := bson.M{
-		"$or": []bson.M{
-			{"main_task_id": queryTaskId},
-			{"main_task_id": bson.M{"$regex": "^" + queryTaskId + "-\\d+$"}},
-			{"main_task_id": task.TaskId},
-			{"main_task_id": bson.M{"$regex": "^" + task.TaskId + "-\\d+$"}},
-		},
+func publishableTask(status string) bool {
+	return status == model.TaskStatusSuccess || status == model.TaskStatusPartial
+}
+
+func serializeWorkbook(book *excelize.File, cell, version string) ([]byte, error) {
+	expected := make(map[string]string)
+	for _, sheet := range book.GetSheetList() {
+		dim, err := book.GetSheetDimension(sheet)
+		if err != nil || !strings.HasPrefix(dim, "A1:") {
+			return nil, reportError{500, "导出工作表范围无效"}
+		}
+		expected[sheet] = dim
 	}
-	dirScans, _ := dirScanModel.FindByFilter(l.ctx, dirScanFilter, 0, 0)
+	buf, err := book.WriteToBuffer()
+	if err != nil {
+		return nil, err
+	}
+	return validateWorkbook(buf.Bytes(), cell, version, expected)
+}
 
-	// 创建Excel文件
+func validateWorkbook(raw []byte, cell, version string, expected map[string]string) ([]byte, error) {
+	f, err := excelize.OpenReader(bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	if len(f.GetSheetList()) != len(expected) {
+		return nil, reportError{500, "导出工作表数量不一致"}
+	}
+	for sheet, want := range expected {
+		if got, err := f.GetSheetDimension(sheet); err != nil || got != want {
+			return nil, reportError{500, "导出工作表范围不一致"}
+		}
+	}
+	actual, err := f.GetCellValue("概览", cell)
+	if err != nil || actual != version || version == "" {
+		return nil, reportError{500, "导出文件版本校验失败"}
+	}
+	return raw, nil
+}
+
+func buildTaskXLSX(data *types.ReportData) ([]byte, error) {
+	if !publishableTask(data.Status) || data.VersionId == "" || len(data.Unavailable) > 0 || !validReportSource(data) || !validReportFindings(data) {
+		return nil, reportError{409, "报告缺少完整版本，无法导出"}
+	}
+	title, source := "台账参考版", "按生成时保留的记录整理，历史明细不全，无法还原任务结束时的结果"
+	conclusionLabel, limit := "风险评估结论", ""
+	conclusion := "缺少可核实的评估证据，记录数为零不能证明未发现风险"
+	if data.Source == "execution" {
+		title, source = "任务报告", "结束快照，按时间范围及资产、风险数量核对"
+		conclusionLabel, limit = "原任务评估结论", "未逐条核对记录，无法排除等量替换"
+		switch data.VulnerabilityConclusion {
+		case model.VulnerabilityConclusionFindings:
+			conclusion = "有风险发现，详见留存记录"
+		case model.VulnerabilityConclusionNoFindings:
+			if data.Status == model.TaskStatusSuccess && data.VulCount == 0 && len(data.Vuls) == 0 {
+				conclusion = "在已评估范围内未发现风险"
+			}
+		case model.VulnerabilityConclusionPartiallyEvaluated:
+			conclusion = "仅部分评估，不能得出整体结论"
+		}
+	}
 	f := excelize.NewFile()
 	defer f.Close()
+	target := data.Target
+	var targets []string
+	if _, fits := reportCellText(target); !fits {
+		// Preserve each non-empty line, including duplicate entries, in source order.
+		for line := range strings.SplitSeq(target, "\n") {
+			line = strings.TrimSuffix(line, "\r")
+			if strings.TrimSpace(line) != "" {
+				targets = append(targets, line)
+			}
+		}
+		if len(targets) > 0 {
+			target = fmt.Sprintf("共 %d 条，详见「扫描目标」工作表", len(targets))
+		}
+	}
+	rows := [][]any{
+		{title}, nil,
+		{"任务名称", data.TaskName},
+		{"扫描目标", target},
+		{"任务状态"},
+		{"创建时间", data.CreateTime},
+		{"资产数量", data.AssetCount},
+		{"漏洞数量", data.VulCount},
+		{"目录扫描数量", data.DirScanCount},
+		{"报告版本", data.VersionId},
+		{"生成时间（上海）", data.GeneratedAt},
+		{"数据来源", source},
+		{"任务 ID", data.TaskId},
+		{"未知等级（需核实）", data.VulStats["unknown"]},
+		{conclusionLabel, conclusion, limit},
+		{"执行结束时间（上海）", data.EvidenceAt},
+	}
+	if data.Source == "execution" && data.VulCount == 0 && len(data.Vuls) == 0 {
+		rows = append(rows, []any{"留存记录说明", "快照中风险记录为零，无法据此证明当时没有风险"})
+	}
+	rows = appendReportContentCheck(rows, data.ContentCheck)
+	if err := writeReportOverview(f, rows); err != nil {
+		return nil, err
+	}
+	if limit != "" {
+		if err := f.SetColWidth("概览", "C", "C", 54); err != nil {
+			return nil, err
+		}
+	}
+	if err := writeReportTaskStatus(f, data.Status); err != nil {
+		return nil, err
+	}
+	if err := f.MergeCell("概览", "A1", "B1"); err != nil {
+		return nil, err
+	}
+	if err := writeReportTable(f, "资产列表", []any{"地址", "主机", "端口", "服务", "标题", "应用", "状态码", "Server", "IconHash", "发现时间（上海）"},
+		data.Assets, func(a types.ReportAsset) []any {
+			return []any{a.Authority, a.Host, a.Port, a.Service, a.Title, strings.Join(a.App, ", "), a.HttpStatus, a.Server, a.IconHash, a.CreateTime}
+		}); err != nil {
+		return nil, err
+	}
+	if err := writeReportTable(f, "漏洞列表", []any{"地址", "URL", "POC", "严重级别", "结果", "发现时间（上海）"},
+		data.Vuls, func(v types.ReportVul) []any {
+			return []any{v.Authority, v.Url, v.PocFile, v.Severity, v.Result, v.CreateTime}
+		}); err != nil {
+		return nil, err
+	}
+	if err := writeReportTable(f, "目录扫描", []any{"目标", "URL", "路径", "状态码", "大小", "类型", "标题", "发现时间（上海）"},
+		data.DirScans, func(d types.ReportDirScan) []any {
+			return []any{d.Authority, d.URL, d.Path, d.StatusCode, d.ContentLength, d.ContentType, d.Title, d.CreateTime}
+		}); err != nil {
+		return nil, err
+	}
+	if len(targets) > 0 {
+		if err := writeReportTable(f, "扫描目标", []any{"扫描目标"}, targets, func(target string) []any {
+			return []any{target}
+		}); err != nil {
+			return nil, err
+		}
+	}
+	return serializeWorkbook(f, "B10", data.VersionId)
+}
 
-	// 概览Sheet
-	f.SetSheetName("Sheet1", "概览")
-	f.SetCellValue("概览", "A1", "扫描报告")
-	f.SetCellValue("概览", "A3", "任务名称")
-	f.SetCellValue("概览", "B3", task.Name)
-	f.SetCellValue("概览", "A4", "扫描目标")
-	f.SetCellValue("概览", "B4", task.Target)
-	f.SetCellValue("概览", "A5", "任务状态")
-	f.SetCellValue("概览", "B5", task.Status)
-	f.SetCellValue("概览", "A6", "创建时间")
-	f.SetCellValue("概览", "B6", task.CreateTime.Local().Format("2006-01-02 15:04:05"))
-	f.SetCellValue("概览", "A7", "资产数量")
-	f.SetCellValue("概览", "B7", len(assets))
-	f.SetCellValue("概览", "A8", "漏洞数量")
-	f.SetCellValue("概览", "B8", len(vuls))
-	f.SetCellValue("概览", "A9", "目录扫描数量")
-	f.SetCellValue("概览", "B9", len(dirScans))
+var excelEscape = regexp.MustCompile(`^_x[0-9A-Fa-f]{4}_`)
 
-	// 设置概览样式
-	titleStyle, _ := f.NewStyle(&excelize.Style{
+// Excel decodes _xHHHH_ in shared strings. Escape the leading underscore
+// even when two sequences share one, and apply Excelize's UTF-16 limit to
+// the encoded value so that SetCellValue cannot silently truncate a row.
+func reportCellText(s string) (string, bool) {
+	var b strings.Builder
+	start, units := 0, 0
+	for i, r := range s {
+		units += utf16.RuneLen(r)
+		if r == '_' && excelEscape.MatchString(s[i:]) {
+			b.WriteString(s[start:i])
+			b.WriteString("_x005F_")
+			start = i + 1
+			units += 6
+		}
+		if units > excelize.TotalCellChars {
+			return "", false
+		}
+	}
+	if start == 0 {
+		return s, true
+	}
+	b.WriteString(s[start:])
+	return b.String(), true
+}
+
+func writeReportRow(f *excelize.File, sheet string, n int, values []any) error {
+	if n > excelize.TotalRows {
+		return reportError{422, "明细行数超出 Excel 限制，未生成文件"}
+	}
+	for col, v := range values {
+		if s, ok := v.(string); ok {
+			if v, ok = reportCellText(s); !ok {
+				return reportError{422, "报告中有文本超出 Excel 单元格长度限制，未生成文件"}
+			}
+		}
+		cell, err := excelize.CoordinatesToCellName(col+1, n)
+		if err != nil {
+			return err
+		}
+		if err := f.SetCellValue(sheet, cell, v); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Streaming readers stop at the declared boundary even if more cells follow.
+func setReportRange(f *excelize.File, sheet string, columns, rows int) error {
+	last, err := excelize.CoordinatesToCellName(columns, rows)
+	if err != nil {
+		return err
+	}
+	return f.SetSheetDimension(sheet, "A1:"+last)
+}
+
+func writeReportOverview(f *excelize.File, rows [][]any) error {
+	if err := f.SetSheetName("Sheet1", "概览"); err != nil {
+		return err
+	}
+	if err := f.SetColWidth("概览", "A", "A", 26); err != nil {
+		return err
+	}
+	if err := f.SetColWidth("概览", "B", "B", 60); err != nil {
+		return err
+	}
+	width := 0
+	for i, row := range rows {
+		width = max(width, len(row))
+		if err := writeReportRow(f, "概览", i+1, row); err != nil {
+			return err
+		}
+	}
+	title, err := f.NewStyle(&excelize.Style{
 		Font:      &excelize.Font{Bold: true, Size: 16},
 		Alignment: &excelize.Alignment{Horizontal: "center"},
 	})
-	f.SetCellStyle("概览", "A1", "A1", titleStyle)
-	f.MergeCell("概览", "A1", "B1")
+	if err != nil {
+		return err
+	}
+	if err := f.SetCellStyle("概览", "A1", "B1", title); err != nil {
+		return err
+	}
+	return setReportRange(f, "概览", width, len(rows))
+}
 
-	// 资产Sheet
-	f.NewSheet("资产列表")
-	assetHeaders := []string{"地址", "主机", "端口", "服务", "标题", "应用", "状态码", "Server", "IconHash", "发现时间"}
-	for i, h := range assetHeaders {
-		cell := fmt.Sprintf("%c1", 'A'+i)
-		f.SetCellValue("资产列表", cell, h)
+func writeReportTable[T any](f *excelize.File, sheet string, headers []any, rows []T, values func(T) []any) error {
+	if _, err := f.NewSheet(sheet); err != nil {
+		return err
 	}
-	for i, a := range assets {
-		row := i + 2
-		f.SetCellValue("资产列表", fmt.Sprintf("A%d", row), a.Authority)
-		f.SetCellValue("资产列表", fmt.Sprintf("B%d", row), a.Host)
-		f.SetCellValue("资产列表", fmt.Sprintf("C%d", row), a.Port)
-		f.SetCellValue("资产列表", fmt.Sprintf("D%d", row), a.Service)
-		f.SetCellValue("资产列表", fmt.Sprintf("E%d", row), a.Title)
-		f.SetCellValue("资产列表", fmt.Sprintf("F%d", row), strings.Join(a.App, ", "))
-		f.SetCellValue("资产列表", fmt.Sprintf("G%d", row), a.HttpStatus)
-		f.SetCellValue("资产列表", fmt.Sprintf("H%d", row), a.Server)
-		f.SetCellValue("资产列表", fmt.Sprintf("I%d", row), a.IconHash)
-		f.SetCellValue("资产列表", fmt.Sprintf("J%d", row), a.CreateTime.Local().Format("2006-01-02 15:04:05"))
+	for i, header := range headers {
+		width := 30.0
+		switch header {
+		case "URL", "结果", "摘要":
+			width = 50
+		case "标题", "POC":
+			width = 40
+		case "状态码", "端口", "大小", "严重级别", "类型", "服务":
+			width = 15
+		}
+		col, err := excelize.ColumnNumberToName(i + 1)
+		if err != nil {
+			return err
+		}
+		if err := f.SetColWidth(sheet, col, col, width); err != nil {
+			return err
+		}
 	}
-
-	// 漏洞Sheet
-	f.NewSheet("漏洞列表")
-	vulHeaders := []string{"地址", "URL", "POC", "严重级别", "结果", "发现时间"}
-	for i, h := range vulHeaders {
-		cell := fmt.Sprintf("%c1", 'A'+i)
-		f.SetCellValue("漏洞列表", cell, h)
+	if err := writeReportRow(f, sheet, 1, headers); err != nil {
+		return err
 	}
-	for i, v := range vuls {
-		row := i + 2
-		f.SetCellValue("漏洞列表", fmt.Sprintf("A%d", row), v.Authority)
-		f.SetCellValue("漏洞列表", fmt.Sprintf("B%d", row), v.Url)
-		f.SetCellValue("漏洞列表", fmt.Sprintf("C%d", row), v.PocFile)
-		f.SetCellValue("漏洞列表", fmt.Sprintf("D%d", row), v.Severity)
-		f.SetCellValue("漏洞列表", fmt.Sprintf("E%d", row), v.Result)
-		f.SetCellValue("漏洞列表", fmt.Sprintf("F%d", row), v.CreateTime.Local().Format("2006-01-02 15:04:05"))
+	for i, row := range rows {
+		cells := values(row)
+		if len(cells) != len(headers) {
+			return reportError{500, "导出明细列数不一致"}
+		}
+		if err := writeReportRow(f, sheet, i+2, cells); err != nil {
+			return err
+		}
 	}
-
-	// 目录扫描Sheet
-	f.NewSheet("目录扫描")
-	dirScanHeaders := []string{"目标", "URL", "路径", "状态码", "大小", "类型", "标题", "发现时间"}
-	for i, h := range dirScanHeaders {
-		cell := fmt.Sprintf("%c1", 'A'+i)
-		f.SetCellValue("目录扫描", cell, h)
-	}
-	for i, ds := range dirScans {
-		row := i + 2
-		f.SetCellValue("目录扫描", fmt.Sprintf("A%d", row), ds.Authority)
-		f.SetCellValue("目录扫描", fmt.Sprintf("B%d", row), ds.URL)
-		f.SetCellValue("目录扫描", fmt.Sprintf("C%d", row), ds.Path)
-		f.SetCellValue("目录扫描", fmt.Sprintf("D%d", row), ds.StatusCode)
-		f.SetCellValue("目录扫描", fmt.Sprintf("E%d", row), ds.ContentLength)
-		f.SetCellValue("目录扫描", fmt.Sprintf("F%d", row), ds.ContentType)
-		f.SetCellValue("目录扫描", fmt.Sprintf("G%d", row), ds.Title)
-		f.SetCellValue("目录扫描", fmt.Sprintf("H%d", row), ds.CreateTime.Local().Format("2006-01-02 15:04:05"))
-	}
-
-	// 设置列宽
-	f.SetColWidth("资产列表", "A", "A", 30)
-	f.SetColWidth("资产列表", "B", "B", 15)
-	f.SetColWidth("资产列表", "E", "E", 40)
-	f.SetColWidth("资产列表", "F", "F", 30)
-	f.SetColWidth("漏洞列表", "A", "A", 30)
-	f.SetColWidth("漏洞列表", "B", "B", 50)
-	f.SetColWidth("漏洞列表", "C", "C", 40)
-	f.SetColWidth("漏洞列表", "E", "E", 50)
-	f.SetColWidth("目录扫描", "A", "A", 25)
-	f.SetColWidth("目录扫描", "B", "B", 50)
-	f.SetColWidth("目录扫描", "C", "C", 30)
-	f.SetColWidth("目录扫描", "G", "G", 30)
-
-	// 写入buffer
-	var buf bytes.Buffer
-	if err := f.Write(&buf); err != nil {
-		return nil, "", err
-	}
-
-	filename := fmt.Sprintf("report_%s_%s.xlsx", task.Name, time.Now().Format("20060102150405"))
-	return buf.Bytes(), filename, nil
+	return setReportRange(f, sheet, len(headers), len(rows)+1)
 }

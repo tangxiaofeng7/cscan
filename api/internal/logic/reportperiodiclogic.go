@@ -1,10 +1,7 @@
 package logic
 
 import (
-	"bytes"
 	"context"
-	"fmt"
-	"sort"
 	"strings"
 	"time"
 
@@ -14,7 +11,6 @@ import (
 
 	"github.com/xuri/excelize/v2"
 	"github.com/zeromicro/go-zero/core/logx"
-	"go.mongodb.org/mongo-driver/bson"
 )
 
 // ReportPeriodicGenerateLogic 周期报告生成（日报/周报/月报）T5.1
@@ -33,47 +29,188 @@ func NewReportPeriodicGenerateLogic(ctx context.Context, svcCtx *svc.ServiceCont
 }
 
 func (l *ReportPeriodicGenerateLogic) PeriodicGenerate(req *types.ReportPeriodicGenerateReq) (*types.ReportPeriodicGenerateResp, error) {
+	data, err := l.preview(req)
+	if err != nil {
+		code, msg := ReportErrorStatus(err)
+		response := &types.ReportPeriodicGenerateResp{Code: code, Msg: msg}
+		if err == errPeriodChanged {
+			response.Reason = "period_changed"
+		}
+		return response, nil
+	}
+	return &types.ReportPeriodicGenerateResp{Msg: "success", Data: data}, nil
+}
+
+func (l *ReportPeriodicGenerateLogic) preview(req *types.ReportPeriodicGenerateReq) (*types.ReportPeriodicData, error) {
 	period := strings.ToLower(strings.TrimSpace(req.Period))
+	if req.VersionId != "" {
+		return readPeriodicVersion(l.ctx, l.svcCtx, req.VersionId, period, req.End)
+	}
 	if period == "" {
 		period = "weekly"
 	}
-	start, end, prevStart, prevEnd := derivePeriodRange(period, req.End)
-
-	cur, err := l.aggregate(start, end)
+	now := time.Now()
+	window, err := reportPeriodRange(period, req.End, now)
 	if err != nil {
-		return &types.ReportPeriodicGenerateResp{Code: 500, Msg: "聚合失败: " + err.Error()}, nil
+		return nil, err
 	}
-	prev, err := l.aggregate(prevStart, prevEnd)
-	if err != nil {
-		logx.Errorf("[ReportPeriodic] prev aggregate failed: %v", err)
-		prev = &aggResult{}
-	}
-
 	data := &types.ReportPeriodicData{
-		Period:    period,
-		Start:     start.Format("2006-01-02"),
-		End:       end.Format("2006-01-02"),
-		PrevStart: prevStart.Format("2006-01-02"),
-		PrevEnd:   prevEnd.Format("2006-01-02"),
-		NewAssets: cur.newAssets,
-		NewVulns:  cur.newVulns,
-		NewVulnsBySeverity: types.ReportPeriodicSeverityStat{
-			Critical: cur.sev["critical"],
-			High:     cur.sev["high"],
-			Medium:   cur.sev["medium"],
-			Low:      cur.sev["low"],
-			Info:     cur.sev["info"],
-			Unknown:  cur.sev["unknown"],
-		},
-		Fixed:    cur.fixed,
-		TopItems: cur.topItems,
-		Trend: types.ReportPeriodicTrend{
-			NewAssetsDelta: cur.newAssets - prev.newAssets,
-			NewVulnsDelta:  cur.newVulns - prev.newVulns,
-			FixedDelta:     cur.fixed - prev.fixed,
-		},
+		Period: period, Start: window.start.Format(time.DateOnly), End: window.end.AddDate(0, 0, -1).Format(time.DateOnly),
+		PrevStart: window.prevStart.Format(time.DateOnly), PrevEnd: window.prevEnd.AddDate(0, 0, -1).Format(time.DateOnly),
+		TopItems: []types.ReportPeriodicItem{}, AssetBasis: "first_recorded",
 	}
-	return &types.ReportPeriodicGenerateResp{Code: 0, Msg: "success", Data: data}, nil
+	data.GeneratedAt = reportTime(now)
+	read, method, err := l.readPeriod(window)
+	if err != nil {
+		return nil, err
+	}
+	data.ReadConsistency = method
+	cur, prev := read.current, read.previous
+	data.NewAssets, data.NewVulns, data.Fixed = cur.assets, cur.vulns, cur.fixed
+	data.NewVulnsBySeverity = types.ReportPeriodicSeverityStat{
+		Critical: cur.severity["critical"], High: cur.severity["high"], Medium: cur.severity["medium"],
+		Low: cur.severity["low"], Info: cur.severity["info"], Unknown: cur.severity["unknown"],
+	}
+	data.Unavailable = append(data.Unavailable, cur.missing...)
+	if read.complete() {
+		data.Trend = types.ReportPeriodicTrend{
+			NewAssetsDelta: cur.assets - prev.assets, NewVulnsDelta: cur.vulns - prev.vulns, FixedDelta: cur.fixed - prev.fixed,
+		}
+	} else {
+		data.Unavailable = append(data.Unavailable, "trend")
+	}
+	for _, v := range cur.top {
+		data.TopItems = append(data.TopItems, types.ReportPeriodicItem{
+			Key: v.Authority, Summary: v.VulName, Severity: v.Severity, RefType: "vul", CreateTime: reportTime(v.CreateTime),
+			Status: model.EffectiveVulStatus(&v, now),
+		})
+	}
+	saveReport(l.ctx, l.svcCtx, &data.ReportVersionInfo, model.ReportVersion{
+		Kind: periodicReportKind, Period: period, Start: data.Start, End: data.End,
+	}, data)
+	if len(data.Unavailable) == 1 && data.Unavailable[0] == "consistency" {
+		return nil, reportError{409, "周期统计与明细不一致，请重新生成"}
+	}
+	return data, nil
+}
+
+type periodCounters struct {
+	top                  []model.Vul
+	assets, vulns, fixed int64
+	severity             map[string]int64
+	missing              []string
+}
+
+func (l *ReportPeriodicGenerateLogic) periodCounters(start, end time.Time) periodCounters {
+	return l.compareCounters(start, end, true)
+}
+
+func (l *ReportPeriodicGenerateLogic) compareCounters(start, end time.Time, withHighlights bool) periodCounters {
+	var totals periodCounters
+	record := func(section string, err error) {
+		if err != nil {
+			l.Errorf("report %s failed: %T", section, err)
+			totals.missing = append(totals.missing, section)
+		}
+	}
+	var err error
+	totals.assets, err = l.svcCtx.GetAssetModel().CountFirstRecorded(l.ctx, start, end)
+	record("newAssets", err)
+	totals.fixed, err = l.svcCtx.GetVulModel().CountFixEvents(l.ctx, start, end)
+	record("fixed", err)
+	if withHighlights {
+		totals.severity, totals.top, err = l.svcCtx.GetVulModel().PeriodRiskSummary(l.ctx, start, end)
+		if err != nil {
+			totals.missing = append(totals.missing, "topItems")
+		}
+	} else {
+		totals.severity, err = l.svcCtx.GetVulModel().StatBySeverityInRange(l.ctx, start, end)
+	}
+	record("newVulns", err)
+	for _, count := range totals.severity {
+		totals.vulns += count
+	}
+	return totals
+}
+
+// Database intervals are [start,end) in Shanghai. The request and response
+// use inclusive calendar dates. An empty date selects the last full period.
+type periodRange struct{ prevStart, prevEnd, start, end time.Time }
+
+func reportPeriodRange(period, endStr string, now time.Time) (periodRange, error) {
+	local := now.In(reportLocation)
+	today := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, reportLocation)
+	day := today.AddDate(0, 0, -1)
+	if endStr != "" {
+		var err error
+		day, err = time.ParseInLocation(time.DateOnly, endStr, reportLocation)
+		if err != nil || day.Year() <= 1 {
+			return periodRange{}, reportError{400, "无效的截止日期"}
+		}
+		if day.After(today) {
+			return periodRange{}, reportError{400, "截止日期不能晚于上海时间当天"}
+		}
+	} else if period == "monthly" {
+		day = time.Date(today.Year(), today.Month(), 1, 0, 0, 0, 0, reportLocation).AddDate(0, 0, -1)
+	}
+	if period == "monthly" {
+		start := time.Date(day.Year(), day.Month(), 1, 0, 0, 0, 0, reportLocation)
+		result := periodRange{prevStart: start.AddDate(0, -1, 0), prevEnd: start, start: start, end: start.AddDate(0, 1, 0)}
+		// For a month still in progress, compare month-to-date with the
+		// corresponding dates in the previous month, capped at its last day.
+		if tomorrow := today.AddDate(0, 0, 1); result.end.After(tomorrow) {
+			result.end = tomorrow
+			if until := result.prevStart.AddDate(0, 0, today.Day()); until.Before(start) {
+				result.prevEnd = until
+			}
+		}
+		return result, nil
+	}
+	days := 1
+	if period == "weekly" {
+		days = 7
+	} else if period != "daily" {
+		return periodRange{}, reportError{400, "无效的统计周期"}
+	}
+	end := day.AddDate(0, 0, 1)
+	start := end.AddDate(0, 0, -days)
+	return periodRange{prevStart: start.AddDate(0, 0, -days), prevEnd: start, start: start, end: end}, nil
+}
+
+type ReportCertAlertsResp struct {
+	Code        int                        `json:"code"`
+	Msg         string                     `json:"msg"`
+	GeneratedAt string                     `json:"generatedAt"`
+	List        []types.ReportPeriodicItem `json:"list"`
+}
+
+// These are live reminders. They are never included in historical data or XLSX.
+func ReportCertAlerts(ctx context.Context, svcCtx *svc.ServiceContext) *ReportCertAlertsResp {
+	now := time.Now().In(reportLocation)
+	certs, err := svcCtx.GetCertModel().ReportAlerts(ctx, now)
+	if err != nil {
+		logx.WithContext(ctx).Errorf("certificate reminders failed: %T", err)
+		return &ReportCertAlertsResp{Code: 500, Msg: "证书提醒读取失败"}
+	}
+	return &ReportCertAlertsResp{Msg: "success", GeneratedAt: reportTime(now), List: certAlertItems(certs, now)}
+}
+
+func certAlertItems(certs []*model.Cert, now time.Time) []types.ReportPeriodicItem {
+	items := []types.ReportPeriodicItem{}
+	for _, c := range certs {
+		if c == nil || c.NotAfter.IsZero() || c.NotAfter.After(now.AddDate(0, 0, 7)) || c.UpdateTime.After(now) {
+			continue
+		}
+		summary, sev, status := "证书即将过期", "high", "expiring"
+		if !c.NotAfter.After(now) {
+			summary, sev, status = "证书已过期", "critical", "expired"
+		}
+		items = append(items, types.ReportPeriodicItem{
+			RefType: "cert", Key: c.Authority, Summary: summary, Severity: sev, Status: status,
+			CreateTime: reportTime(c.UpdateTime), ExpiresAt: reportTime(c.NotAfter),
+		})
+	}
+	return items
 }
 
 // ReportPeriodicExportLogic 周期报告导出
@@ -92,213 +229,88 @@ func NewReportPeriodicExportLogic(ctx context.Context, svcCtx *svc.ServiceContex
 }
 
 func (l *ReportPeriodicExportLogic) PeriodicExport(req *types.ReportPeriodicExportReq) ([]byte, string, error) {
-	gen := NewReportPeriodicGenerateLogic(l.ctx, l.svcCtx)
-	resp, err := gen.PeriodicGenerate(&types.ReportPeriodicGenerateReq{Period: req.Period, End: req.End})
+	data, err := readPeriodicVersion(l.ctx, l.svcCtx, req.VersionId, req.Period, req.End)
 	if err != nil {
 		return nil, "", err
 	}
-	if resp.Code != 0 {
-		return nil, "", fmt.Errorf("%s", resp.Msg)
-	}
-	data, err := buildPeriodicXLSX(resp.Data)
-	if err != nil {
-		return nil, "", err
-	}
-	filename := fmt.Sprintf("report_periodic_%s_%s.xlsx", resp.Data.Period, time.Now().Format("20060102150405"))
-	return data, filename, nil
+	xlsx, err := buildPeriodicXLSX(data)
+	return xlsx, "report_" + data.Period + "_" + data.Start + "_" + data.End + "_" + data.VersionId + ".xlsx", err
 }
 
-// ============== 内部聚合 ==============
-
-type aggResult struct {
-	newAssets int64
-	newVulns  int64
-	sev       map[string]int64
-	fixed     int64
-	topItems  []types.ReportPeriodicItem
-}
-
-func (l *ReportPeriodicGenerateLogic) aggregate(start, end time.Time) (*aggResult, error) {
-	res := &aggResult{sev: map[string]int64{}}
-
-	diffModel := model.NewScanDiffModel(l.svcCtx.MongoDB)
-	added, err := diffModel.FindByTimeRange(l.ctx, start, end, model.ScanDiffTypeAsset, model.ScanDiffChangeAdded)
-	if err != nil {
-		return nil, err
-	}
-	res.newAssets = int64(len(added))
-
-	resolved, err := diffModel.FindByTimeRange(l.ctx, start, end, model.ScanDiffTypeVul, model.ScanDiffChangeResolved)
-	if err != nil {
-		return nil, err
-	}
-	res.fixed = int64(len(resolved))
-
-	vulModel := model.NewVulModel(l.svcCtx.MongoDB)
-	sev, err := vulModel.StatBySeverityInRange(l.ctx, start, end)
-	if err != nil {
-		return nil, err
-	}
-	res.sev = sev
-	for _, c := range sev {
-		res.newVulns += c
-	}
-
-	certModel := model.NewCertModel(l.svcCtx.MongoDB)
-	certs, err := certModel.Find(l.ctx, bson.M{}, nil)
-	if err != nil {
-		return nil, err
-	}
-	now := time.Now()
-
-	// Top N 最紧急事项：本周期 critical/high 漏洞 + 过期/即将过期证书
-	top := []types.ReportPeriodicItem{}
-	vulFilter := bson.M{
-		"create_time": bson.M{"$gte": start, "$lt": end},
-		"severity":    bson.M{"$in": []string{"critical", "high"}},
-	}
-	vuls, verr := vulModel.Find(l.ctx, vulFilter, 0, 0)
-	if verr == nil {
-		sort.Slice(vuls, func(i, j int) bool {
-			return periodicSeverityRank[vuls[i].Severity] > periodicSeverityRank[vuls[j].Severity]
-		})
-		limit := 10
-		if len(vuls) < limit {
-			limit = len(vuls)
-		}
-		for _, v := range vuls[:limit] {
-			top = append(top, types.ReportPeriodicItem{
-				Key:        v.Authority,
-				Summary:    v.VulName,
-				Severity:   v.Severity,
-				RefType:    "vul",
-				CreateTime: v.CreateTime.Local().Format("2006-01-02 15:04:05"),
-			})
-		}
-	}
-	for _, c := range certs {
-		daysLeft := int(c.NotAfter.Sub(now).Hours() / 24)
-		if daysLeft <= 7 {
-			summary := "证书即将过期"
-			sev := "high"
-			if daysLeft < 0 {
-				summary = "证书已过期"
-				sev = "critical"
-			}
-			top = append(top, types.ReportPeriodicItem{
-				Key:        c.Authority,
-				Summary:    summary,
-				Severity:   sev,
-				RefType:    "cert",
-				CreateTime: c.UpdateTime.Local().Format("2006-01-02 15:04:05"),
-			})
-		}
-		if len(top) >= 15 {
-			break
-		}
-	}
-	res.topItems = top
-	return res, nil
-}
-
-var periodicSeverityRank = map[string]int{
-	"critical": 5, "high": 4, "medium": 3, "low": 2, "info": 1, "unknown": 0,
-}
-
-// derivePeriodRange 根据周期类型与截止日期推导当前周期与上一周期区间
-// 修复 M-17：使用上海时区本地午夜、半开区间 [start, end) 等长不重叠。
-//   - weekly 当前区间为 7 天（原实现覆盖 8 天，上一周期覆盖 14 天）
-//   - monthly 当前区间为 1 个月，上一周期为前 1 个月（原实现覆盖约两个月）
-//   - 修复 time.Now().Truncate(24h) 在 UTC 上截断导致上海时区 08:00 才是"今天午夜"的问题
-func derivePeriodRange(period, endStr string) (start, end, prevStart, prevEnd time.Time) {
-	loc, _ := time.LoadLocation("Asia/Shanghai")
-	dayEnd := parseEndDate(endStr).In(loc)
-	// dayEnd 为 [当前周期] 的右端点（不含），即当天 00:00；
-	// 所有区间均为半开区间 [start, end)，长度与 period 等长、互不重叠
-	switch period {
-	case "daily":
-		// 当前：[昨日 00:00, 今日 00:00)，上一：[前日 00:00, 昨日 00:00)
-		end = dayEnd
-		start = end.AddDate(0, 0, -1)
-		prevEnd = start
-		prevStart = prevEnd.AddDate(0, 0, -1)
-	case "monthly":
-		// 当前：[上月同日 00:00, 今日 00:00)，上一：[上上月同日 00:00, 上月同日 00:00)
-		end = dayEnd
-		start = end.AddDate(0, -1, 0)
-		prevEnd = start
-		prevStart = prevEnd.AddDate(0, -1, 0)
-	default: // weekly
-		// 当前：[7 天前 00:00, 今日 00:00)，上一：[14 天前 00:00, 7 天前 00:00)
-		end = dayEnd
-		start = end.AddDate(0, 0, -7)
-		prevEnd = start
-		prevStart = prevEnd.AddDate(0, 0, -7)
-	}
-	return
-}
-
-func parseEndDate(endStr string) time.Time {
-	loc, _ := time.LoadLocation("Asia/Shanghai")
-	if endStr != "" {
-		if t, err := time.ParseInLocation("2006-01-02", endStr, loc); err == nil {
-			return t
-		}
-	}
-	// 修复 M-17：使用上海时区本地午夜，而非 UTC Truncate(24h) 造成的 08:00 偏移
-	now := time.Now().In(loc)
-	return time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc)
-}
-
-// buildPeriodicXLSX 生成周期报告 Excel（含趋势对比），沿用现有导出通道（excelize）
 func buildPeriodicXLSX(data *types.ReportPeriodicData) ([]byte, error) {
+	if !validPeriodicData(data) || data.VersionId == "" || len(data.Unavailable) != 0 {
+		return nil, reportError{409, "报告缺少完整版本，无法导出"}
+	}
 	f := excelize.NewFile()
 	defer f.Close()
-
-	f.SetSheetName("Sheet1", "概览")
-	rows := [][]interface{}{
+	assetLabel := "资产新增事件次数（旧版）"
+	if data.AssetBasis == "first_recorded" {
+		assetLabel = "首次入库资产数"
+	}
+	previous := "未记录"
+	if data.PrevStart != "" {
+		previous = data.PrevStart + " ~ " + data.PrevEnd
+	}
+	delta := func(value int64) any {
+		if data.PrevStart == "" {
+			return "未记录"
+		}
+		return value
+	}
+	rows := [][]any{
 		{"周期报告", strings.ToUpper(data.Period)},
-		{"统计区间", fmt.Sprintf("%s ~ %s", data.Start, data.End)},
-		{"对比区间", fmt.Sprintf("%s ~ %s", data.PrevStart, data.PrevEnd)},
-		{"新增资产", data.NewAssets},
+		{"统计区间（上海，含首尾）", data.Start + " ~ " + data.End},
+		{"对比区间（上海，含首尾）", previous},
+		{assetLabel, data.NewAssets},
 		{"新增漏洞", data.NewVulns},
 		{"  严重(critical)", data.NewVulnsBySeverity.Critical},
 		{"  高危(high)", data.NewVulnsBySeverity.High},
 		{"  中危(medium)", data.NewVulnsBySeverity.Medium},
 		{"  低危(low)", data.NewVulnsBySeverity.Low},
 		{"  提示(info)", data.NewVulnsBySeverity.Info},
-		{"  未知(unknown)", data.NewVulnsBySeverity.Unknown},
-		{"已修复", data.Fixed},
-		{"趋势-新增资产环比", data.Trend.NewAssetsDelta},
-		{"趋势-新增漏洞环比", data.Trend.NewVulnsDelta},
-		{"趋势-已修复环比", data.Trend.FixedDelta},
+		{"  未知(unknown)，需核实", data.NewVulnsBySeverity.Unknown},
+		{"本期修复次数", data.Fixed},
+		{"趋势-" + assetLabel + "环比", delta(data.Trend.NewAssetsDelta)},
+		{"趋势-新增漏洞环比", delta(data.Trend.NewVulnsDelta)},
+		{"趋势-已修复环比", delta(data.Trend.FixedDelta)},
+		{"报告版本", data.VersionId},
+		{"生成时间（上海）", data.GeneratedAt},
+		{"数据来源", "按生成时保留的记录汇总"},
 	}
-	for i, r := range rows {
-		for j, v := range r {
-			cell, _ := excelize.CoordinatesToCellName(j+1, i+1)
-			f.SetCellValue("概览", cell, v)
-		}
+	// Row 19 is reserved for the optional content check on every version.
+	rows = appendReportContentCheck(rows, data.ContentCheck)
+	if len(rows) == 18 {
+		rows = append(rows, nil)
 	}
-
-	// 最紧急事项 Sheet
-	f.NewSheet("最紧急事项")
-	headers := []string{"类型", "目标", "摘要", "严重级别", "时间"}
-	for i, h := range headers {
-		cell, _ := excelize.CoordinatesToCellName(i+1, 1)
-		f.SetCellValue("最紧急事项", cell, h)
-	}
-	for i, it := range data.TopItems {
-		row := i + 2
-		vals := []interface{}{it.RefType, it.Key, it.Summary, it.Severity, it.CreateTime}
-		for j, v := range vals {
-			cell, _ := excelize.CoordinatesToCellName(j+1, row)
-			f.SetCellValue("最紧急事项", cell, v)
-		}
-	}
-
-	var buf bytes.Buffer
-	if err := f.Write(&buf); err != nil {
+	rows = append(rows, []any{"统计读取方式", periodReadLabel(data.ReadConsistency)})
+	if err := writeReportOverview(f, rows); err != nil {
 		return nil, err
 	}
-	return buf.Bytes(), nil
+	if err := writeReportTable(f, "本期新增严重及高危前 10", []any{"类型", "目标", "摘要", "严重级别", "时间（上海）", "生成时处置状态"},
+		data.TopItems, func(item types.ReportPeriodicItem) []any {
+			at, _ := periodicItemTime(item.CreateTime) // checked by validPeriodicData
+			return []any{item.RefType, item.Key, item.Summary, item.Severity, reportTime(at), reportDispositionLabel(item.Status)}
+		}); err != nil {
+		return nil, err
+	}
+	return serializeWorkbook(f, "B16", data.VersionId)
+}
+
+func reportDispositionLabel(status string) string {
+	switch status {
+	case model.VulStatusOpen:
+		return "待处理"
+	case model.VulStatusFixed:
+		return "已修复"
+	case model.VulStatusIgnored:
+		return "已忽略，原因待确认"
+	case model.VulStatusFalsePositive:
+		return "误报"
+	case model.VulStatusDeferred:
+		return "暂缓"
+	case model.VulStatusAccepted:
+		return "已接受风险"
+	default:
+		return "未记录"
+	}
 }

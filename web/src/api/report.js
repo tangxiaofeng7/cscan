@@ -1,5 +1,13 @@
 import request from './request'
 
+export function getReportHistory(data) {
+  return request.post('/report/history', data)
+}
+
+export function getCurrentCertAlerts() {
+  return request.post('/report/cert-alerts', {})
+}
+
 // 获取报告详情
 export function getReportDetail(data) {
   return request({
@@ -15,6 +23,7 @@ export function exportReport(data) {
     url: '/report/export',
     method: 'post',
     data,
+    silentError: true,
     responseType: 'blob'
   })
 }
@@ -33,6 +42,7 @@ export function exportPeriodicReport(data) {
     url: '/report/periodic/export',
     method: 'post',
     data,
+    silentError: true,
     responseType: 'blob'
   })
 }
