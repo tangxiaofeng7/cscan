@@ -67,6 +67,11 @@ type queuedDirScanResult struct {
 	Request     *SaveDirScanResultReq `json:"request"`
 }
 
+// Both production Compose files mount log/ on persistent storage.
+func newWorkerResultQueue(replay func(context.Context, *TaskResultReq) error) *ResultQueue {
+	return NewResultQueue(filepath.Join("log", "result_queue"), 2000, replay)
+}
+
 // NewResultQueue 创建结果队列
 func NewResultQueue(dir string, maxSize int, replayFn func(ctx context.Context, req *TaskResultReq) error) *ResultQueue {
 	if maxSize <= 0 {

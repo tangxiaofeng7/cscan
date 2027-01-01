@@ -12,6 +12,7 @@ import (
 	"cscan/internal/model"
 	"cscan/internal/scanner"
 	"cscan/internal/scheduler"
+	"cscan/internal/sysresources"
 
 	"github.com/google/uuid"
 	"github.com/zeromicro/go-zero/core/logx"
@@ -184,11 +185,13 @@ type VulResultReq struct {
 
 // VulReverifyReq 漏洞复验结果上报请求
 type VulReverifyReq struct {
-	VulnId     string `json:"vulnId"`
-	Conclusion string `json:"conclusion"`
-	Reviewer   string `json:"reviewer"`
-	Message    string `json:"message"`
-	ReverifyAt string `json:"reverifyAt"`
+	TaskID     string                  `json:"taskId,omitempty"`
+	VulnId     string                  `json:"vulnId"`
+	Conclusion string                  `json:"conclusion"`
+	Evidence   *model.TaskPhaseSummary `json:"evidence,omitempty"`
+	Reviewer   string                  `json:"reviewer"`
+	Message    string                  `json:"message"`
+	ReverifyAt string                  `json:"reverifyAt"`
 }
 
 // VulReverifyResp 漏洞复验结果上报响应
@@ -200,16 +203,17 @@ type VulReverifyResp struct {
 
 // HeartbeatReq 心跳请求
 type HeartbeatReq struct {
-	WorkerName         string  `json:"workerName"`
-	InstanceID         string  `json:"instanceId"`
-	TaskProtocol       int     `json:"taskProtocol"`
-	IP                 string  `json:"ip"`
-	CpuLoad            float64 `json:"cpuLoad"`
-	MemUsed            float64 `json:"memUsed"`
-	TaskStartedNumber  int32   `json:"taskStartedNumber"`
-	TaskExecutedNumber int32   `json:"taskExecutedNumber"`
-	IsDaemon           bool    `json:"isDaemon"`
-	Concurrency        int     `json:"concurrency"`
+	WorkerName         string                 `json:"workerName"`
+	InstanceID         string                 `json:"instanceId"`
+	TaskProtocol       int                    `json:"taskProtocol"`
+	IP                 string                 `json:"ip"`
+	CpuLoad            float64                `json:"cpuLoad"`
+	MemUsed            float64                `json:"memUsed"`
+	TaskStartedNumber  int32                  `json:"taskStartedNumber"`
+	TaskExecutedNumber int32                  `json:"taskExecutedNumber"`
+	IsDaemon           bool                   `json:"isDaemon"`
+	Concurrency        int                    `json:"concurrency"`
+	Resources          *sysresources.Snapshot `json:"resources,omitempty"`
 }
 
 // HeartbeatResp 心跳响应

@@ -16,6 +16,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"cscan/internal/egress"
+	"cscan/internal/logprivacy"
 	"cscan/internal/model"
 	"cscan/internal/notification"
 	"cscan/internal/scanner"
@@ -27,6 +29,7 @@ import (
 	"github.com/redis/go-redis/v9"
 	"github.com/zeromicro/go-zero/core/logx"
 	"go.mongodb.org/mongo-driver/mongo"
+	"golang.org/x/sync/semaphore"
 )
 
 // WorkerConfig Worker配置
@@ -34,9 +37,13 @@ type WorkerConfig struct {
 	Name        string `json:"name"`
 	InstanceID  string `json:"instanceId"`
 	IP          string `json:"ip"`
-	ServerAddr  string `json:"serverAddr"` // API 服务地址 (e.g., http://server:8888)
-	InstallKey  string `json:"installKey"` // 安装密钥
+	ServerAddr  string `json:"serverAddr"` // API 服务地址 (e.g., https://server:8888)
+	InstallKey  string `json:"-"`          // 安装密钥；不参与序列化，避免随配置转储泄漏
 	Concurrency int    `json:"concurrency"`
+	// MaxConcurrency 是本节点内存可承受的并发上限，0 表示内存未知，仅受 maxWorkerConcurrency 限制
+	MaxConcurrency int `json:"maxConcurrency"`
+	// RunDir 是本进程独占的日志暂存与崩溃现场目录，由 main 在启动早期打开；为 nil 时日志只输出控制台
+	RunDir *RunDir `json:"-"`
 
 	// Phase 2 客户端优先级队列管理器（默认关闭，保持向后兼容）
 	// 开启后 taskChan 退化为预留槽位计数器，任务实际进入 TaskQueueManager
@@ -84,16 +91,18 @@ type Worker struct {
 	taskProtocol int
 	httpClient   *WorkerHTTPClient // HTTP 客户端（配置/模板/字典等仍走 HTTP）
 	schedClient  *SchedulerClient  // Redis 直连调度客户端（任务拉取/心跳/进度上报）
-	wsClient     *WorkerWSClient   // WebSocket 客户端（用于日志推送和控制信号）
-	scanners     map[string]scanner.Scanner
-	taskChan     chan *scheduler.TaskInfo
-	stopChan     chan struct{}
-	stopOnce     sync.Once
-	shutdownOnce sync.Once
-	shutdownDone chan struct{}
-	wg           sync.WaitGroup
-	taskAsyncWG  sync.WaitGroup
-	mu           sync.RWMutex
+	// 归还租约的测试缝：为 nil 时使用 schedClient.RequeueTask
+	requeueLeasedTask func(ctx context.Context, task *scheduler.TaskInfo) error
+	wsClient          *WorkerWSClient // WebSocket 客户端（用于日志推送和控制信号）
+	scanners          map[string]scanner.Scanner
+	taskChan          chan *scheduler.TaskInfo
+	stopChan          chan struct{}
+	stopOnce          sync.Once
+	shutdownOnce      sync.Once
+	shutdownDone      chan struct{}
+	wg                sync.WaitGroup
+	taskAsyncWG       sync.WaitGroup
+	mu                sync.RWMutex
 
 	// Exact execution-generation state lets every callback stop immediately
 	// after a lease conflict without confusing a later lease for the same ID.
@@ -109,6 +118,14 @@ type Worker struct {
 	taskExecuted  int
 	isRunning     bool
 	executorCount int // 已启动的任务处理协程数
+
+	cappedConcurrency int // 最近一次因超出内存上限被下调的期望并发
+
+	attempts       *attemptLog         // 未直连 Redis 时为 nil
+	activeAttempts sync.Map            // 已登记、尚未核销的 *scheduler.TaskInfo
+	taskGate       *semaphore.Weighted // 普通任务各占 1，需要单独执行的任务占满 exclusiveWeight
+	isolating      atomic.Int32        // 等待或正在单独执行的任务数
+	shuttingDown   atomic.Bool         // 开始停机后不再登记新执行，随进程中断的任务不计为崩溃
 
 	// Exact acquired dispatches, registered immediately after backend acquisition
 	// and removed only after confirmed closure, exact requeue, or replacement.
@@ -126,8 +143,9 @@ type Worker struct {
 	resultQueue *ResultQueue
 
 	// MongoDB 直连（用于扫描结果直接写入，绕过 HTTP API）
-	mongoClient *mongo.Client
-	mongoDB     *mongo.Database
+	mongoClient  *mongo.Client
+	mongoDB      *mongo.Database
+	proxyTraffic *proxyTrafficLogger
 
 	// 本地模板库（内容寻址文件 + 内存索引）：POC 扫描优先按 id/标签解析库文件
 	// 硬链接进扫描目录，避免每次扫描从 Mongo 拉内容重写临时文件
@@ -179,14 +197,21 @@ func getMainTaskId(taskId string) string {
 	return taskId
 }
 
+// taskLogScope 返回子任务应写入的主任务 ID 及其日志前缀；崩溃上报与 taskLog 共用，保持一致。
+func taskLogScope(taskId string) (mainTaskId, prefix string) {
+	mainTaskId = getMainTaskId(taskId)
+	if mainTaskId != taskId {
+		prefix = fmt.Sprintf("[Sub-%s] ", taskId[len(mainTaskId)+1:])
+	}
+	return mainTaskId, prefix
+}
+
 // taskLog 发布任务级别日志
 // 子任务的日志会同时写入主任务的日志流，方便统一查看
 func (w *Worker) taskLog(taskId, level, format string, args ...interface{}) {
-	mainTaskId := getMainTaskId(taskId)
-
-	if mainTaskId != taskId {
-		subIndex := taskId[len(mainTaskId)+1:]
-		format = fmt.Sprintf("[Sub-%s] %s", subIndex, format)
+	mainTaskId, prefix := taskLogScope(taskId)
+	if prefix != "" {
+		format = prefix + format
 	}
 
 	// 从 map 获取持久化的 logger 实例，仅在首次时创建
@@ -440,6 +465,7 @@ func NewWorker(config WorkerConfig) (*Worker, error) {
 		eventSampleSeen:   make(map[string]int),
 		eventSampleLogged: make(map[string]int),
 		progressByMain:    make(map[string]*mainTaskProgressState),
+		taskGate:          semaphore.NewWeighted(exclusiveWeight),
 	}
 
 	// Phase 2: 按需启用客户端优先级队列管理器
@@ -453,6 +479,7 @@ func NewWorker(config WorkerConfig) (*Worker, error) {
 				w.logger.Info("[TaskQueue] "+format, args...)
 			}
 		})
+		w.taskQueue.SetOnDropped(w.requeueDroppedTask)
 		logx.Infof("[Worker] TaskQueueManager enabled: maxQueueSize=%d, maxWaitTime=%v",
 			config.MaxQueueSize, config.MaxWaitTime)
 	}
@@ -483,15 +510,8 @@ func NewWorker(config WorkerConfig) (*Worker, error) {
 	// 初始化 IP 地理位置服务
 	w.initGeolocation()
 
-	// 创建本地结果队列
-	// 修复 P0：队列目录改到挂载卷 log/ 下（cscan_worker_logs 已挂载 /app/log），
-	// 避免容器 OOM 重启后本地队列文件随容器丢失；maxSize 提升至 2000，
-	// 降低扫描期 API 长时间不可用时队列溢出丢弃最旧结果的风险。
-	resultQueueDir := filepath.Join("log", "result_queue")
 	// 回放函数必须走直写（不带 fallback），避免二次入队导致自循环膨胀。
-	w.resultQueue = NewResultQueue(resultQueueDir, 2000, func(ctx context.Context, req *TaskResultReq) error {
-		return w.replayAssetResult(ctx, req)
-	})
+	w.resultQueue = newWorkerResultQueue(w.replayAssetResult)
 	// 漏洞/JS/证书结果对称接入本地队列重放（修复 P0：原保存无重试、无队列，API 抖动即永久丢失）
 	w.resultQueue.SetVulReplayFn(func(ctx context.Context, req *VulResultReq) error {
 		vuls := make([]*scanner.Vulnerability, 0, len(req.Vuls))
@@ -569,7 +589,12 @@ func (w *Worker) SetMongoDB(client *mongo.Client, db *mongo.Database) {
 	w.mongoClient = client
 	w.mongoDB = db
 	// 初始化 MongoDB 直写日志器（在 db 就绪后执行，避免 nil pointer）
-	InitMongoLogger(db, w.config.Name)
+	if err := InitMongoLogger(db, w.config.Name, w.config.RunDir); err != nil {
+		w.logger.Error("MongoLogger init failed, worker logs stay on console only: %v", err)
+	}
+	w.proxyTraffic = newProxyTrafficLogger(func(rows []model.ProxyTrafficRecord) error {
+		return model.RecordProxyTraffic(context.Background(), db, rows)
+	})
 	// HTTP 服务映射直连 MongoDB 读取，必须在 db 就绪后加载（不可提前到 NewWorker）
 	_, _, _, _ = w.loadHttpServiceMappings()
 	// 初始化本地模板库并后台首同步（不阻塞启动；同步完成前的扫描回退 Mongo 内容加载）
@@ -623,6 +648,7 @@ func (w *Worker) SetRedis(rdb *redis.Client) error {
 		return err
 	}
 	w.schedClient = client
+	w.attempts = &attemptLog{rdb: rdb}
 	logx.Infof("[Worker] SchedulerClient initialized for direct Redis scheduling")
 	return nil
 }
@@ -729,6 +755,27 @@ func (w *Worker) releaseOwnedTask(task *scheduler.TaskInfo) bool {
 	owned.control = nil
 	owned.mu.Unlock()
 	return w.ownedTasks.CompareAndDelete(key, value)
+}
+
+// requeueDroppedTask 归还已被本实例租约持有、但尚未开始执行的任务：
+// 入队被拒、被淘汰、过期或随队列停止。独立 ctx 与超时，因为 w.ctx 在停止阶段已取消。
+// 失败时保留本地所有权记录，由租约到期回收兜底
+func (w *Worker) requeueDroppedTask(task *scheduler.TaskInfo, reason string) {
+	if task == nil || w.schedClient == nil {
+		return
+	}
+	requeue := w.requeueLeasedTask
+	if requeue == nil {
+		requeue = w.schedClient.RequeueTask
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := requeue(ctx, task); err != nil {
+		w.logger.Error("pullTask: requeue task %s (%s) failed: %v", task.TaskId, reason, err)
+		return
+	}
+	w.releaseOwnedTask(task)
+	w.logger.Warn("Task %s released from local queue (%s) and requeued", task.TaskId, reason)
 }
 
 func (w *Worker) ownsExactTask(task *scheduler.TaskInfo) bool {
@@ -845,6 +892,20 @@ func (w *Worker) handleWorkerControl(action, param string) {
 	}
 }
 
+// maxWorkerConcurrency bounds the executor count a remote control message may request.
+const maxWorkerConcurrency = 64
+
+// workerConcurrency returns the configured task concurrency. The control channel may
+// change it at any time, so task code must not read the field without the lock.
+func (w *Worker) workerConcurrency() int {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	if w.config.Concurrency < 1 {
+		return 1
+	}
+	return w.config.Concurrency
+}
+
 // applyConcurrency 应用新的并发数：同步配置，按需补启执行协程
 // 调小并发时由任务拉取门限自然收敛，多余协程保持空闲
 func (w *Worker) applyConcurrency(newConcurrency int) {
@@ -853,6 +914,18 @@ func (w *Worker) applyConcurrency(newConcurrency int) {
 	}
 
 	w.mu.Lock()
+	limit := maxWorkerConcurrency
+	if w.config.MaxConcurrency > 0 {
+		limit = min(limit, w.config.MaxConcurrency)
+	}
+	if newConcurrency > limit {
+		// 期望值随每次心跳下发，同一个值只提示一次。
+		if w.cappedConcurrency != newConcurrency {
+			w.cappedConcurrency = newConcurrency
+			w.logger.Warn("并发数 %d 超出本节点允许的上限，按 %d 执行", newConcurrency, limit)
+		}
+		newConcurrency = limit
+	}
 	if w.config.Concurrency == newConcurrency {
 		w.mu.Unlock()
 		return
@@ -886,7 +959,8 @@ func (w *Worker) restartSelf() {
 	// 获取命令行参数
 	args := os.Args
 
-	w.logger.Info("Restarting worker: %s %v", executable, args[1:])
+	// 不记录完整参数：其中可能带 -k <install key> 等敏感项，脱敏无法覆盖裸参数。
+	w.logger.Info("Restarting worker: %s (%d args)", executable, len(args)-1)
 
 	// 等待一小段时间确保资源释放
 	time.Sleep(500 * time.Millisecond)
@@ -965,10 +1039,24 @@ func (w *Worker) Start() error {
 
 	// Worker 启动时恢复之前未完成的任务
 	w.recoverOrphanedTasks()
+	// 上一个进程异常退出时，其心跳还会保留最多 60 秒，期间它的任务不会被恢复，过期后再检查一次。
+	w.safeGo("late-orphan-recovery", func() {
+		select {
+		case <-time.After(orphanRecheckDelay):
+			w.recoverOrphanedTasks()
+		case <-w.stopChan:
+		}
+	})
 
 	// Phase 2: 启用客户端优先级队列管理器时启动过期清理协程
 	if w.taskQueue != nil {
 		w.taskQueue.Start(w.ctx)
+	}
+
+	// 标记已开始工作：必须在启动执行/拉取协程之前，否则先被领到的任务不会被登记，
+	// 进程异常退出时这些任务不会被记为中断。此后未经有序停机就消失即视为异常退出。
+	if err := w.config.RunDir.MarkStarted(); err != nil {
+		w.logger.Error("无法记录运行状态，异常退出可能不被识别: %v", err)
 	}
 
 	// 启动任务处理协程
@@ -992,6 +1080,9 @@ func (w *Worker) Start() error {
 	w.wg.Add(1)
 	go w.controlPollingWithRecovery()
 
+	if w.attempts == nil {
+		w.logger.Warn("未直连 Redis，无法识别反复使节点异常退出的任务，这类任务会一直重新派发")
+	}
 	w.logger.Info("Worker %s instance %s started with %d workers", w.workerName, w.instanceID, w.config.Concurrency)
 	return nil
 }
@@ -1412,6 +1503,9 @@ func (w *Worker) safeGoTask(taskId, label string, fn func()) {
 // pullTask 拉取单个任务，返回是否获取到任务
 // 优先使用 schedClient（Redis 直连），回退到 httpClient（HTTP）
 func (w *Worker) pullTask() bool {
+	if w.isolating.Load() > 0 {
+		return false // 此时领取的任务无法开始执行，留给其他节点
+	}
 	ctx := w.ctx
 
 	// 修复 #27：读取 concurrency 时加 RLock，避免与 applyConcurrency 写入竞争
@@ -1448,6 +1542,8 @@ func (w *Worker) pullTask() bool {
 				Config:             resp.Config,
 				LeaseToken:         resp.LeaseToken,
 				DispatchGeneration: resp.DispatchGeneration,
+				Priority:           resp.Priority,
+				Workers:            resp.Workers,
 			}
 		}
 	} else {
@@ -1472,6 +1568,16 @@ func (w *Worker) pullTask() bool {
 	if task == nil {
 		return false
 	}
+	if w.isolating.Load() > 0 && w.schedClient != nil {
+		// 隔离在 CheckTask 等待期间开始：此任务无法立即执行，带着原优先级与节点绑定退回队列留给其他节点。
+		// 退回失败时不弃置（否则任务滞留 processing 直到恢复），改为本地入队，等隔离结束后执行。
+		if err := w.schedClient.RequeueTask(ctx, task); err == nil {
+			w.logger.Info("pullTask: isolation started while acquiring, requeued task %s", task.TaskId)
+			return false
+		} else {
+			w.logger.Error("pullTask: requeue after isolation failed for %s, running locally: %v", task.TaskId, err)
+		}
+	}
 	if !w.registerOwnedTask(task) {
 		w.logger.Error("pullTask: rejected incomplete or conflicting acquired ownership for task %s", task.TaskId)
 		if w.schedClient != nil {
@@ -1490,13 +1596,7 @@ func (w *Worker) pullTask() bool {
 		if !w.taskQueue.Enqueue(task, priority) {
 			w.logger.Warn("pullTask: task %s rejected by TaskQueue (full or low-priority dropped), requeuing", task.TaskId)
 			// 修复 #15：本地入队失败时回滚到 Redis 队列，避免任务在 processing 中孤立
-			if w.schedClient != nil {
-				if err := w.schedClient.RequeueTask(ctx, task); err != nil {
-					w.logger.Error("pullTask: requeue task %s failed: %v", task.TaskId, err)
-				} else {
-					w.releaseOwnedTask(task)
-				}
-			}
+			w.requeueDroppedTask(task, "rejected")
 			return false
 		}
 		w.logger.Info("pullTask: task %s enqueued with priority %d (queue size: %d/%d)",
@@ -1515,6 +1615,9 @@ func (w *Worker) pullTask() bool {
 		return false
 	}
 }
+
+// orphanRecheckDelay 略大于实例心跳的 60 秒有效期
+const orphanRecheckDelay = 75 * time.Second
 
 // recoverOrphanedTasks Worker 启动时恢复之前未完成的任务
 func (w *Worker) recoverOrphanedTasks() {
@@ -1597,6 +1700,9 @@ func (w *Worker) stopAndDrain() {
 	// compare-and-delete this exact instance and leave newer same-name workers.
 	w.notifyOffline()
 
+	w.proxyTraffic.close()
+	// 关闭日志器前记一条有序停止，确保它随最后一批上传、不被误判为异常退出。
+	w.logger.Info("节点已有序停止，正在上传剩余日志")
 	if globalMongoLogger != nil {
 		globalMongoLogger.Close()
 	}
@@ -1621,10 +1727,40 @@ func (w *Worker) stopAndDrain() {
 	w.logger.Info("Worker %s instance %s stopped", w.workerName, w.instanceID)
 }
 
-// drainAndExit 优雅停止 Worker：先停止拉取新任务（关闭 stopChan），
-// 再等待在途任务执行完成（受 timeout 约束），超时后强制退出，避免任务永久挂起
-// 导致进程无法退出。修复缺陷 5：替代 StopImmediate 的“跳过在途任务”行为。
+// 停机各阶段的时限之和必须小于部署文件中的 stop_grace_period（90 秒），否则来不及收尾就会被强制终止。
+const (
+	shutdownDrainTimeout     = 60 * time.Second
+	shutdownInterruptTimeout = 15 * time.Second
+	shutdownFlushTimeout     = 5 * time.Second
+)
+
+// Shutdown 响应系统的停止信号，在限定时间内收尾并返回。
+func (w *Worker) Shutdown() {
+	w.drainAndExit(shutdownDrainTimeout, nil)
+}
+
+// interruptRunningTasks 中断在途任务且不上报结果，本节点离线后由可用节点重新执行。
+func (w *Worker) interruptRunningTasks() {
+	w.taskLeaseStates.Range(func(key, value interface{}) bool {
+		state, ok := value.(*taskLeaseState)
+		if !ok || state.closed.Load() || state.lost.Swap(true) {
+			return true
+		}
+		taskID, _, _ := strings.Cut(key.(string), "\x00")
+		w.taskLog(taskID, LevelWarn, "节点停机，本次执行已中断，任务将重新派发")
+		state.cancelTask()
+		return true
+	})
+}
+
+// drainAndExit 优雅停止 Worker：先停止拉取新任务（关闭 stopChan），再等待在途任务完成。
+// 超过 timeout 后中断任务并继续收尾；仍无法结束时只保证日志入库，然后退出。
 func (w *Worker) drainAndExit(timeout time.Duration, after func()) {
+	// 停机是主动行为：立即结算在途执行并停止登记新执行，即便 Docker 宽限期很短、
+	// 来不及走到下面的中断分支就被 SIGKILL，这些任务也不会被记成"异常退出"。
+	w.shuttingDown.Store(true)
+	w.settleAttempts()
+
 	done := make(chan struct{})
 	go func() {
 		// Stop() 内部会 wg.Wait()，等待当前 executeTask 及其子 goroutine 完成
@@ -1635,11 +1771,34 @@ func (w *Worker) drainAndExit(timeout time.Duration, after func()) {
 	case <-done:
 		w.logger.Info("Worker %s drained and stopped", w.config.Name)
 	case <-time.After(timeout):
-		w.logger.Warn("Worker %s graceful stop timed out after %s, forcing exit (in-flight tasks may be interrupted)",
-			w.config.Name, timeout)
+		w.logger.Warn("Worker %s graceful stop timed out after %s, interrupting in-flight tasks", w.config.Name, timeout)
+		w.interruptRunningTasks()
+		select {
+		case <-done:
+		case <-time.After(shutdownInterruptTimeout):
+			w.logger.Error("Worker %s tasks did not stop after interruption, forcing exit", w.config.Name)
+			w.settleAttempts()
+			w.flushLogs(shutdownFlushTimeout)
+		}
 	}
 	if after != nil {
 		after()
+	}
+}
+
+// flushLogs 在强制退出前尽量写完缓冲中的日志
+func (w *Worker) flushLogs(timeout time.Duration) {
+	if globalMongoLogger == nil {
+		return
+	}
+	flushed := make(chan struct{})
+	go func() {
+		globalMongoLogger.Close()
+		close(flushed)
+	}()
+	select {
+	case <-flushed:
+	case <-time.After(timeout):
 	}
 }
 
@@ -1685,7 +1844,7 @@ func (w *Worker) SubmitTask(task *scheduler.TaskInfo) {
 
 // handleTaskControl 统一处理任务控制信号(STOP/PAUSE)
 // 返回 true 表示任务被中止或暂停，调用方应直接 return
-func (w *Worker) handleTaskControl(ctx context.Context, task *scheduler.TaskInfo, config *scheduler.TaskConfig, completedPhases map[string]bool, assets []*scanner.Asset, timedOutHostPorts map[string]struct{}, phaseName string) bool {
+func (w *Worker) handleTaskControl(ctx context.Context, task *scheduler.TaskInfo, config *scheduler.TaskConfig, completedPhases map[string]bool, assets []*scanner.Asset, timedOutHostPorts map[string]struct{}, reportedPhaseKeys map[string]bool, phaseName string) bool {
 	if ctrl := w.checkTaskControl(ctx, task); ctrl == "STOP" {
 		reason := "Task stopped by user"
 		if phaseName != "" {
@@ -1699,10 +1858,18 @@ func (w *Worker) handleTaskControl(ctx context.Context, task *scheduler.TaskInfo
 		} else {
 			w.taskLog(task.TaskId, LevelInfo, "Task paused, saving progress...")
 		}
-		w.saveTaskProgress(ctx, task, completedPhases, assets, timedOutHostPorts)
+		w.saveTaskProgress(ctx, task, completedPhases, reportedPhaseKeys, assets, timedOutHostPorts)
 		return true
 	}
 	return false
+}
+
+// completedPhaseKey 把阶段键映射到 completedPhases 使用的键；仅 POC 两处键名不同。
+func completedPhaseKey(expectedPhase string) string {
+	if expectedPhase == "poc" {
+		return "pocscan"
+	}
+	return expectedPhase
 }
 
 func enabledTaskPhaseKeys(config *scheduler.TaskConfig) []string {
@@ -1798,36 +1965,22 @@ func (w *Worker) checkTaskControl(_ context.Context, task *scheduler.TaskInfo) s
 }
 
 // saveTaskProgress 保存暂停恢复快照。保存使用独立短超时，避免任务控制已取消时丢失快照。
-func (w *Worker) saveTaskProgress(_ context.Context, task *scheduler.TaskInfo, completedPhases map[string]bool, assets []*scanner.Asset, timedOutHostPorts map[string]struct{}) {
-	phases := make([]string, 0, len(completedPhases))
-	for phase, completed := range completedPhases {
-		if completed {
-			phases = append(phases, phase)
-		}
-	}
-	sort.Strings(phases)
-
-	assetsJSON, err := json.Marshal(assets)
+func (w *Worker) saveTaskProgress(_ context.Context, task *scheduler.TaskInfo, completedPhases, reportedPhaseKeys map[string]bool, assets []*scanner.Asset, timedOutHostPorts map[string]struct{}) {
+	assetsJSON, err := json.Marshal(withoutPayload(assets))
 	if err != nil {
 		w.taskLog(task.TaskId, LevelError, "marshal paused task assets failed; retaining execution ownership until shutdown: %v", err)
 		<-w.stopChan
 		return
 	}
-	timedOutKeys := make([]string, 0, len(timedOutHostPorts))
-	for key := range timedOutHostPorts {
-		timedOutKeys = append(timedOutKeys, key)
-	}
-	sort.Strings(timedOutKeys)
-	state := map[string]interface{}{
-		"completedPhases":   phases,
-		"assets":            string(assetsJSON),
-		"timedOutHostPorts": timedOutKeys,
-	}
-	stateJSON, err := json.Marshal(state)
+	stateJSON, assetsDropped, err := marshalProgress(completedPhases, reportedPhaseKeys, assetsJSON, timedOutHostPorts)
 	if err != nil {
 		w.taskLog(task.TaskId, LevelError, "marshal paused task state failed; retaining execution ownership until shutdown: %v", err)
 		<-w.stopChan
 		return
+	}
+	if assetsDropped {
+		// 超限快照丢弃资产正文，只保留阶段进度：已完成阶段恢复后仍被跳过，未完成阶段从头执行。
+		w.taskLog(task.TaskId, LevelWarn, "暂停快照含 %d 个资产，超过可保存的大小，恢复后未完成阶段将从头扫描", len(assets))
 	}
 
 	backoff := time.Second
@@ -1864,7 +2017,7 @@ func (w *Worker) saveTaskProgress(_ context.Context, task *scheduler.TaskInfo, c
 		cancel()
 		if saveErr == nil {
 			w.markTaskLeaseClosed(task)
-			w.taskLog(task.TaskId, LevelInfo, "Task %s progress saved: completedPhases=%v, assets=%d", task.TaskId, phases, len(assets))
+			w.taskLog(task.TaskId, LevelInfo, "Task %s progress saved: completedPhases=%d, assets=%d", task.TaskId, len(completedPhases), len(assets))
 			return
 		}
 		if errors.Is(saveErr, scheduler.ErrTaskLeaseConflict) {
@@ -2006,13 +2159,24 @@ func (w *Worker) executeTask(task *scheduler.TaskInfo) {
 	defer w.unregisterTaskLeaseState(task)
 	w.registerTaskLeaseState(task, nil)
 
+	// 记录本任务正在执行：进程若在执行途中被强制终止，下一个进程据此在该任务日志中注明异常退出。
+	w.config.RunDir.trackTask(task.TaskId, true)
+	defer w.config.RunDir.trackTask(task.TaskId, false)
+
 	// 添加 panic 恢复机制，防止单个任务的 panic 导致整个 Worker 挂掉
 	defer func() {
 		if r := recover(); r != nil {
-			// 使用 Worker 级别 logger，避免在 cleanupTaskLogger 之后创建孤儿 task logger
-			w.logger.Error("[Task:%s] Task execution panic recovered: %v, stack: %s", task.TaskId, r, string(getStackTrace()))
-			ctx := context.Background()
-			w.updateTaskStatus(ctx, task, scheduler.TaskStatusFailure, fmt.Sprintf("Task panic: %v", r))
+			// 异常值与调用栈分开记录：便于检索，且其中一条过长被截断时另一条仍完整。
+			// 直写 globalMongoLogger（不经已清理的 task logger 缓存），同时写入该任务日志与节点日志。
+			stack := string(getStackTrace())
+			w.logger.Error("[Task:%s] 任务执行 panic 已恢复: %v", task.TaskId, r)
+			w.logger.Error("[Task:%s] panic 调用栈:\n%s", task.TaskId, stack)
+			if globalMongoLogger != nil {
+				mainID, prefix := taskLogScope(task.TaskId)
+				globalMongoLogger.Write(LevelError, mainID, fmt.Sprintf("%s任务执行 panic 已恢复: %v", prefix, r))
+				globalMongoLogger.Write(LevelError, mainID, fmt.Sprintf("%spanic 调用栈:\n%s", prefix, stack))
+			}
+			w.updateTaskStatus(context.Background(), task, scheduler.TaskStatusFailure, fmt.Sprintf("Task panic: %v", r))
 		}
 	}()
 
@@ -2047,24 +2211,44 @@ func (w *Worker) executeTask(task *scheduler.TaskInfo) {
 	// A synthetic execution failure is emitted only when no canonical final
 	// payload was durably accepted. PAUSE remains resumable and skips fallback.
 	finalPayloadAccepted := false
+	fallbackReason := "执行失败"
 	targetCount := 0 // 仅用于日志展示
 	incrSent := 0    // 已确认由服务端记录的增量数
 	expectedPhaseKeys := []string(nil)
 	reportedPhaseKeys := make(map[string]bool)
+	lostPhaseResults := make(map[string]PhaseResult) // 上报未被记录且未完整完成的阶段
+	// 旧版快照只有 completedPhases、没有 reportedPhases，其中可能包含被暂停打断却被误标完成的阶段，
+	// 不能据此把缺失阶段补报为完成；此时宁可按 HEAD 行为响亮失败。
+	unverifiedCompletion := false
 	reportPhase := func(reportCtx context.Context, phase string, isCompleted bool, incrAmount int, phaseResult PhaseResult) phaseReportAck {
 		if w.taskLeaseLost(task) || w.taskLeaseClosed(task) {
 			return phaseReportAck{}
+		}
+		canonical := canonicalTaskPhase(phaseResult.Phase)
+		tracked := canonical != "complete" && canonical != "subtask_complete" && canonical != "execution"
+		if tracked && reportedPhaseKeys[canonical] {
+			// 该阶段已被主任务记录（上一轮执行时）：恢复后重扫只刷新结果数据，不再重复上报计数，
+			// 否则换了租约代次会被判为冲突、拖垮整个任务。
+			if reportCtx.Err() != nil {
+				// 重扫途中被暂停/取消：不能当作已完成，否则下次恢复会跳过它、留下未扫描的缺口。
+				return phaseReportAck{}
+			}
+			return phaseReportAck{Recorded: true}
 		}
 		if incrAmount <= 0 {
 			incrAmount = 1
 		}
 		ack := w.incrSubTaskDone(reportCtx, task, phase, isCompleted, incrAmount, phaseResult)
 		if !ack.Recorded {
+			if tracked && phaseResult.Status != scanner.PhaseComplete {
+				// 不能当作已完成，否则会被补报为完成：本次执行按真实结论补报，暂停恢复后重跑。
+				lostPhaseResults[canonical] = phaseResult
+				delete(completedPhases, completedPhaseKey(canonical))
+			}
 			return ack
 		}
 		incrSent += incrAmount
-		canonical := canonicalTaskPhase(phaseResult.Phase)
-		if canonical != "complete" && canonical != "subtask_complete" && canonical != "execution" {
+		if tracked {
 			reportedPhaseKeys[canonical] = true
 		}
 		return ack
@@ -2077,10 +2261,15 @@ func (w *Worker) executeTask(task *scheduler.TaskInfo) {
 			if reportedPhaseKeys[expectedPhase] {
 				continue
 			}
-			var missing PhaseResult
-			if skipped {
+			missing, isLost := lostPhaseResults[expectedPhase]
+			switch {
+			case isLost: // 沿用上报丢失的真实结论
+			case !unverifiedCompletion && completedPhases[completedPhaseKey(expectedPhase)]:
+				// 阶段确实已完成，只是上报在暂停竞态中丢失：补一个完成结果，而非失败，避免污染聚合。
+				missing = NewPhaseResult(expectedPhase, scanner.Coverage{Input: 1, Attempted: 1, Succeeded: 1}, false)
+			case skipped:
 				missing = NewPhaseResult(expectedPhase, scanner.Coverage{}, false)
-			} else {
+			default:
 				missing = missingPhaseResult(expectedPhase)
 				if canceled {
 					missing.Status = scanner.PhaseCanceled
@@ -2098,7 +2287,7 @@ func (w *Worker) executeTask(task *scheduler.TaskInfo) {
 		bgCtx := context.Background()
 		ctrl := w.checkTaskControl(bgCtx, task)
 		if ctrl == scheduler.TaskControlActionPause {
-			w.saveTaskProgress(bgCtx, task, completedPhases, allAssets, timedOutHostPorts)
+			w.saveTaskProgress(bgCtx, task, completedPhases, reportedPhaseKeys, allAssets, timedOutHostPorts)
 			return
 		}
 		if ctrl == scheduler.TaskControlActionStop {
@@ -2110,7 +2299,7 @@ func (w *Worker) executeTask(task *scheduler.TaskInfo) {
 			return
 		}
 		fallbackPhase := missingPhaseResult("execution")
-		ack := reportPhase(bgCtx, "完成", true, 1, fallbackPhase)
+		ack := reportPhase(bgCtx, fallbackReason, true, 1, fallbackPhase)
 		if ack.Recorded {
 			finalPayloadAccepted = true
 			if !ack.LeaseClosed {
@@ -2119,15 +2308,28 @@ func (w *Worker) executeTask(task *scheduler.TaskInfo) {
 		}
 	}()
 
+	var taskConfig map[string]interface{}
+	rawConfig := []byte(task.Config)
+	configErr := json.Unmarshal(rawConfig, &taskConfig)
+	// 先恢复上次保存的进度，开始执行前再次暂停也不会丢失。已上报阶段播种 reportedPhaseKeys，
+	// 避免恢复后把暂停前已被主任务记录的阶段重复上报或补报为缺失，否则会与已有记录冲突导致整任务失败。
+	var restoredReported []string
+	completedPhases, allAssets, timedOutHostPorts, restoredReported = w.restoreProgress(task, taskConfig)
+	for _, phase := range restoredReported {
+		reportedPhaseKeys[phase] = true
+	}
+	// 旧版快照没有 reportedPhases 字段（恢复为 nil），其 completedPhases 不可信，缺失阶段按失败补报。
+	unverifiedCompletion = restoredReported == nil && len(completedPhases) > 0
+
 	// A locally queued acquired task may already have a durable control before
-	// execution starts. STOP closes it; PAUSE writes an empty resumable snapshot.
+	// execution starts. STOP closes it; PAUSE keeps the restored progress.
 	switch ctrl := w.checkTaskControl(baseCtx, task); ctrl {
 	case scheduler.TaskControlActionStop:
 		w.taskLog(task.TaskId, LevelInfo, "任务在执行前已停止")
 		return
 	case scheduler.TaskControlActionPause:
 		w.taskLog(task.TaskId, LevelInfo, "任务在执行前已暂停")
-		w.saveTaskProgress(baseCtx, task, completedPhases, allAssets, timedOutHostPorts)
+		w.saveTaskProgress(baseCtx, task, completedPhases, reportedPhaseKeys, allAssets, timedOutHostPorts)
 		return
 	}
 
@@ -2145,15 +2347,72 @@ func (w *Worker) executeTask(task *scheduler.TaskInfo) {
 		return
 	}
 
-	var taskConfig map[string]interface{}
-	if err := json.Unmarshal([]byte(task.Config), &taskConfig); err != nil {
-		w.taskLog(task.TaskId, LevelError, "配置解析失败：%v", err)
-		w.updateTaskStatus(ctx, task, scheduler.TaskStatusFailure, "配置解析失败: "+err.Error())
+	if configErr != nil {
+		w.taskLog(task.TaskId, LevelError, "配置解析失败：%v", configErr)
+		w.updateTaskStatus(ctx, task, scheduler.TaskStatusFailure, "配置解析失败: "+configErr.Error())
 		return
 	}
 
-	// 检查任务类型，处理POC验证任务
 	taskType, _ := taskConfig["taskType"].(string)
+	// 排除规则与扫描出口都必须先确认：任何读取异常都不能退回到无规则或直连状态。
+	refuse := func(err error, reverifyReason string) {
+		fallbackReason = err.Error()
+		if ctx.Err() != nil {
+			return
+		}
+		w.taskLog(task.TaskId, LevelError, "%s", err.Error())
+		if taskType == "vuln_reverify" && w.httpClient != nil {
+			w.reportReverifyResult(ctx, task, taskConfig, reverifyFailure(reverifyReason))
+		}
+		w.updateTaskStatus(ctx, task, scheduler.TaskStatusFailure, err.Error())
+	}
+	leave, err := w.enterAttempt(ctx, task)
+	if err != nil {
+		if ctx.Err() == nil && isValidObjectID(task.MainTaskId) {
+			// 只把这个子任务的各阶段记为失败；直接置失败会连带结束同一主任务的其他子任务。
+			w.taskLog(task.TaskId, LevelError, "%s", err.Error())
+			fallbackReason = err.Error()
+			if config, parseErr := scheduler.ParseTaskConfig(task.Config); parseErr == nil {
+				expectedPhaseKeys = enabledTaskPhaseKeys(config)
+			}
+			return
+		}
+		refuse(err, model.ReverifyConclusionInconclusive)
+		return
+	}
+	defer leave()
+	exclusions, err := w.loadTaskExclusions(ctx, rawConfig)
+	if err != nil {
+		refuse(err, model.ReverifyExclusionsUnavailable)
+		return
+	}
+	phases := taskProxyPhases(taskType, task.Config)
+	exit, err := w.loadTaskEgress(ctx, phases)
+	if err != nil {
+		refuse(err, model.ReverifyEgressUnavailable)
+		return
+	}
+	if exit.route != nil {
+		defer exit.route.Close()
+		exit.route.AuditHTTP = w.proxyTraffic.observer(task.TaskId, exit.route.NodeID, exit.route.Name)
+		ctx = egress.WithRoute(ctx, exit.route)
+		w.taskLog(task.TaskId, LevelInfo, "%s", exit.describe(phases))
+		if substituted := egressSubstitutedTools(exit.route); substituted != "" {
+			w.taskLog(task.TaskId, LevelInfo, "经代理的阶段中，无法经代理工作的工具已改用经出口的进程内探测：%s", substituted)
+		}
+		if exit.locked > 0 {
+			w.taskLog(task.TaskId, LevelWarn, "扫描出口：%d 个节点的凭据无法读取，已跳过，请检查节点凭据", exit.locked)
+		}
+	}
+
+	// Operator-supplied validation and reverify targets stay inside the global blacklist.
+	if taskType != "" {
+		if dropped := w.filterValidationTargets(taskConfig, exclusions.global); dropped > 0 {
+			w.taskLog(task.TaskId, LevelWarn, "Blacklist: filtered %d validation targets", dropped)
+		}
+	}
+
+	// 检查任务类型，处理POC验证任务
 	if taskType == "poc_validate" {
 		w.executePocValidateTask(ctx, task, taskConfig, startTime)
 		return
@@ -2304,8 +2563,8 @@ func (w *Worker) executeTask(task *scheduler.TaskInfo) {
 	}
 
 	// 应用全局黑名单过滤
-	blacklistMatcher := w.getBlacklistMatcher(ctx, task.TaskId)
-	if blacklistMatcher != nil && !blacklistMatcher.IsEmpty() {
+	blacklistMatcher := exclusions.global
+	if !blacklistMatcher.IsEmpty() {
 		originalCount := len(targets)
 		blacklistedTargets := blacklistMatcher.GetBlacklistedTargets(targets)
 		targets = blacklistMatcher.FilterTargets(targets)
@@ -2336,6 +2595,9 @@ func (w *Worker) executeTask(task *scheduler.TaskInfo) {
 			}
 			return
 		}
+		// Later phases regenerate assets from the raw target string (force scan, port scan
+		// disabled), so it must hold only the targets that passed the filter.
+		target = strings.Join(targets, "\n")
 	}
 
 	// 输出任务开始日志
@@ -2343,36 +2605,6 @@ func (w *Worker) executeTask(task *scheduler.TaskInfo) {
 	w.taskLog(task.TaskId, LevelInfo, "任务开始")
 	w.taskLog(task.TaskId, LevelInfo, "扫描阶段：%s", strings.Join(enabledPhases, " → "))
 	w.taskLog(task.TaskId, LevelInfo, "扫描目标（%d）：%s", targetCount, strings.Join(targets, "，"))
-
-	// 解析恢复状态（如果是继续执行的任务）
-	var resumeState map[string]interface{}
-	if stateStr, ok := taskConfig["resumeState"].(string); ok && stateStr != "" {
-		json.Unmarshal([]byte(stateStr), &resumeState)
-		w.taskLog(task.TaskId, LevelInfo, "Resuming from saved state")
-	}
-	completedPhases = make(map[string]bool)
-	if resumeState != nil {
-		if phases, ok := resumeState["completedPhases"].([]interface{}); ok {
-			for _, p := range phases {
-				if ps, ok := p.(string); ok {
-					completedPhases[ps] = true
-				}
-			}
-		}
-		// 恢复已扫描的资产
-		if assetsJson, ok := resumeState["assets"].(string); ok && assetsJson != "" {
-			json.Unmarshal([]byte(assetsJson), &allAssets)
-			w.taskLog(task.TaskId, LevelInfo, "Restored %d assets", len(allAssets))
-		}
-		if timeoutKeys, ok := resumeState["timedOutHostPorts"].([]interface{}); ok {
-			timedOutHostPorts = make(map[string]struct{}, len(timeoutKeys))
-			for _, value := range timeoutKeys {
-				if key, ok := value.(string); ok && key != "" {
-					timedOutHostPorts[key] = struct{}{}
-				}
-			}
-		}
-	}
 
 	// 当端口扫描禁用时，需要从目标生成初始资产列表
 	// 支持 IP:Port 格式的目标，用于资产扫描场景
@@ -2383,7 +2615,9 @@ func (w *Worker) executeTask(task *scheduler.TaskInfo) {
 			(config.PocScan != nil && config.PocScan.Enable)
 
 		if needAssets {
-			generatedAssets := w.generateAssetsFromTarget(target, config.PortScan)
+			// 目标解析服务于这些阶段，其中任一阶段经代理，解析就经出口发出。
+			ctx := exit.context(ctx, "portidentify", "fingerprint", "poc")
+			generatedAssets := w.generateAssetsFromTarget(ctx, target, config.PortScan)
 			if len(generatedAssets) > 0 {
 				allAssets = generatedAssets
 				w.taskLog(task.TaskId, LevelInfo, "Generated %d assets from target (port scan disabled)", len(allAssets))
@@ -2393,6 +2627,8 @@ func (w *Worker) executeTask(task *scheduler.TaskInfo) {
 
 	// 执行子域名扫描（在端口扫描之前）
 	if config.DomainScan != nil && config.DomainScan.Enable && !completedPhases["domainscan"] {
+		// 每个阶段在自己的作用域内选择直连或经代理，后续阶段同理。
+		ctx := exit.context(ctx, "domainscan")
 		// 检查控制信号
 		if ctrl := w.checkTaskControl(ctx, task); ctrl == "STOP" {
 			w.logTaskAbort(task, config, completedPhases, "Task stopped by user before domain scan")
@@ -2405,8 +2641,9 @@ func (w *Worker) executeTask(task *scheduler.TaskInfo) {
 		eligibleTargets := filterEligibleSubdomainTargets(targets)
 		if len(eligibleTargets) == 0 {
 			w.taskLog(task.TaskId, LevelInfo, "子域名扫描不适用于当前目标，已跳过")
-			completedPhases["domainscan"] = true
-			reportPhase(ctx, "子域名扫描", false, 1, NewPhaseResult("domainscan", scanner.Coverage{}, false))
+			if reportPhase(ctx, "子域名扫描", false, 1, NewPhaseResult("domainscan", scanner.Coverage{}, false)).Recorded {
+				completedPhases["domainscan"] = true
+			}
 
 			goto domainScanDone
 		}
@@ -2443,7 +2680,7 @@ func (w *Worker) executeTask(task *scheduler.TaskInfo) {
 		subfinderOpts := &scanner.SubfinderOptions{
 			Timeout:            config.DomainScan.Timeout,
 			MaxEnumerationTime: config.DomainScan.MaxEnumerationTime,
-			Threads:            w.config.Concurrency, // 使用Worker并发数
+			Threads:            w.workerConcurrency(), // 使用Worker并发数
 			RateLimit:          config.DomainScan.RateLimit,
 			Sources:            config.DomainScan.Sources,
 			ExcludeSources:     config.DomainScan.ExcludeSources,
@@ -2451,7 +2688,7 @@ func (w *Worker) executeTask(task *scheduler.TaskInfo) {
 			Recursive:          config.DomainScan.Recursive,
 			RemoveWildcard:     config.DomainScan.RemoveWildcard,
 			ResolveDNS:         config.DomainScan.ResolveDNS,
-			Concurrent:         w.config.Concurrency, // 域名解析并发与 Worker 并发对齐
+			Concurrent:         w.workerConcurrency(), // 域名解析并发与 Worker 并发对齐
 			ProviderConfig:     providerConfig,
 		}
 
@@ -2466,6 +2703,8 @@ func (w *Worker) executeTask(task *scheduler.TaskInfo) {
 
 		// 执行子域名扫描
 		var subfinderAssets []*scanner.Asset
+		// 记录阶段内的首个错误：子域名为 0 时须区分“确实没有”与“枚举失败”。
+		var domainPhaseErr error
 		// 只有启用Subfinder时才执行被动枚举
 		if config.DomainScan.Subfinder {
 			if s, ok := w.scanners["subfinder"]; ok {
@@ -2488,12 +2727,16 @@ func (w *Worker) executeTask(task *scheduler.TaskInfo) {
 				})
 				if err != nil {
 					w.taskLog(task.TaskId, LevelError, "Subfinder error: %v", err)
-				} else if result != nil && len(result.Assets) > 0 {
+					domainPhaseErr = err
+				}
+				// 部分主域失败时，其余主域的结果随错误一起返回，仍要交给后续步骤。
+				if result != nil && len(result.Assets) > 0 {
 					subfinderAssets = result.Assets
 					w.taskLog(task.TaskId, LevelInfo, "Subfinder: found %d subdomains", len(subfinderAssets))
 				}
 			} else {
 				w.taskLog(task.TaskId, LevelWarn, "Subfinder scanner not available")
+				domainPhaseErr = errors.New("subfinder scanner not available")
 			}
 		} else {
 			w.taskLog(task.TaskId, LevelInfo, "Subfinder disabled, skipping passive enumeration")
@@ -2510,6 +2753,7 @@ func (w *Worker) executeTask(task *scheduler.TaskInfo) {
 			dictResp, err := w.loadSubdomainDicts(ctx, config.DomainScan.SubdomainDictIds)
 			if err != nil {
 				w.taskLog(task.TaskId, LevelError, "Bruteforce: get dicts failed: %v", err)
+				domainPhaseErr = err
 			} else if dictResp != nil && len(dictResp.Dicts) > 0 {
 				// 合并所有字典内容
 				var allWords []string
@@ -2532,11 +2776,11 @@ func (w *Worker) executeTask(task *scheduler.TaskInfo) {
 					// 构建暴力破解选项（包含增强功能）
 					bruteforceOpts := &scanner.SubdomainBruteforceOptions{
 						Wordlist:       strings.Join(allWords, "\n"),
-						Threads:        w.config.Concurrency * 2,
+						Threads:        w.workerConcurrency() * 2,
 						Timeout:        config.DomainScan.BruteforceTimeout * 60, // 转换为秒
 						WildcardFilter: config.DomainScan.RemoveWildcard,
 						ResolveDNS:     config.DomainScan.ResolveDNS,
-						Concurrent:     w.config.Concurrency * 10,
+						Concurrent:     w.workerConcurrency() * 10,
 						// 引擎配置
 						Engine:       config.DomainScan.BruteforceEngine,
 						Bandwidth:    config.DomainScan.Bandwidth,
@@ -2606,12 +2850,18 @@ func (w *Worker) executeTask(task *scheduler.TaskInfo) {
 
 						if err != nil {
 							w.taskLog(task.TaskId, LevelError, "Bruteforce error: %v", err)
+							if domainPhaseErr == nil {
+								domainPhaseErr = err
+							}
 						} else if bruteResult != nil && len(bruteResult.Assets) > 0 {
 							bruteforceAssets = bruteResult.Assets
 							w.taskLog(task.TaskId, LevelInfo, "Bruteforce: found %d subdomains", len(bruteforceAssets))
 						}
 					} else {
 						w.taskLog(task.TaskId, LevelWarn, "Subdomain bruteforce scanner not available")
+						if domainPhaseErr == nil {
+							domainPhaseErr = errors.New("subdomain bruteforce scanner not available")
+						}
 					}
 				}
 			}
@@ -2639,19 +2889,16 @@ func (w *Worker) executeTask(task *scheduler.TaskInfo) {
 		}
 
 		// 应用黑名单过滤子域名结果
-		if blacklistMatcher != nil && !blacklistMatcher.IsEmpty() {
+		if !blacklistMatcher.IsEmpty() {
 			mergedAssets = w.filterAssetsByBlacklist(mergedAssets, blacklistMatcher, task.TaskId)
 		}
 
 		// 应用端口扫描排除目标过滤子域名解析的IP
-		if config.PortScan != nil && config.PortScan.ExcludeHosts != "" {
-			excludeMatcher := utils.NewExcludeHostsMatcher(config.PortScan.ExcludeHosts)
-			if excludeMatcher != nil && !excludeMatcher.IsEmpty() {
-				originalCount := len(mergedAssets)
-				mergedAssets = w.filterAssetsByExcludeHosts(mergedAssets, excludeMatcher, task.TaskId)
-				if filteredCount := originalCount - len(mergedAssets); filteredCount > 0 {
-					w.taskLog(task.TaskId, LevelInfo, "ExcludeHosts: filtered %d subdomains by resolved IP", filteredCount)
-				}
+		if exclusions.hosts != nil {
+			originalCount := len(mergedAssets)
+			mergedAssets = w.filterAssetsByExcludeHosts(mergedAssets, exclusions.hosts, task.TaskId)
+			if filteredCount := originalCount - len(mergedAssets); filteredCount > 0 {
+				w.taskLog(task.TaskId, LevelInfo, "ExcludeHosts: filtered %d subdomains by resolved IP", filteredCount)
 			}
 		}
 
@@ -2677,7 +2924,7 @@ func (w *Worker) executeTask(task *scheduler.TaskInfo) {
 		if len(mergedAssets) > 0 {
 			allAssets = append(allAssets, mergedAssets...)
 		}
-		if w.handleTaskControl(ctx, task, config, completedPhases, allAssets, timedOutHostPorts, "domain scan") {
+		if w.handleTaskControl(ctx, task, config, completedPhases, allAssets, timedOutHostPorts, reportedPhaseKeys, "domain scan") {
 			return
 		}
 
@@ -2686,7 +2933,7 @@ func (w *Worker) executeTask(task *scheduler.TaskInfo) {
 		case <-ctx.Done():
 			w.taskLog(task.TaskId, LevelInfo, "Domain scan canceled by context")
 			// 资产已在各阶段完成后立即保存，此处只需保存任务进度
-			w.saveTaskProgress(ctx, task, completedPhases, allAssets, timedOutHostPorts)
+			w.saveTaskProgress(ctx, task, completedPhases, reportedPhaseKeys, allAssets, timedOutHostPorts)
 			return
 		default:
 		}
@@ -2711,7 +2958,7 @@ func (w *Worker) executeTask(task *scheduler.TaskInfo) {
 
 		completedPhases["domainscan"] = true
 		// 子域名扫描模块完成，递增子任务进度
-		domainCoverage := scanner.Coverage{Input: len(eligibleTargets), Attempted: len(eligibleTargets), Succeeded: len(eligibleTargets)}
+		domainCoverage := phaseCoverage(len(eligibleTargets), domainPhaseErr, len(mergedAssets) > 0)
 		domainPhase := NewPhaseResult("domainscan", domainCoverage, false)
 		domainPhase.Assets = len(mergedAssets)
 		domainPhase.UsableResults = domainCoverage.Succeeded > 0 || len(mergedAssets) > 0
@@ -2723,8 +2970,10 @@ domainScanDone:
 
 	// 执行端口扫描（只有明确启用时才执行）
 	if config.PortScan != nil && config.PortScan.Enable && !completedPhases["portscan"] {
+		// 端口发现逐个端口试探，不记入扫描流量：每秒上千条会挤占日志窗口，高速率下转发的开销还会导致漏报端口。
+		ctx := egress.Unaudited(exit.context(ctx, "portscan"))
 		// 检查控制信号
-		if w.handleTaskControl(ctx, task, config, completedPhases, allAssets, timedOutHostPorts, "") {
+		if w.handleTaskControl(ctx, task, config, completedPhases, allAssets, timedOutHostPorts, reportedPhaseKeys, "") {
 			return
 		}
 
@@ -2747,8 +2996,9 @@ domainScanDone:
 			}
 			if len(resolvable) == 0 {
 				w.taskLog(task.TaskId, LevelWarn, "Port scan: no resolvable targets, skipping port scan phase")
-				completedPhases["portscan"] = true
-				reportPhase(ctx, "端口扫描", false, 1, NewPhaseResult("portscan", scanner.Coverage{}, false))
+				if reportPhase(ctx, "端口扫描", false, 1, NewPhaseResult("portscan", scanner.Coverage{}, false)).Recorded {
+					completedPhases["portscan"] = true
+				}
 
 				goto portScanDone
 			}
@@ -2834,7 +3084,11 @@ domainScanDone:
 		w.taskLog(task.TaskId, LevelInfo,
 			"端口扫描开始：%s，目标 %d 个，端口范围 %s，单目标超时 %d 秒",
 			toolDisplay, portTargetCount, portRangeDisplay, targetTimeout)
-		portCtx, portCancel := context.WithTimeout(ctx, time.Duration(portScanTimeout)*time.Second)
+		portCtx, portCancel := ctx, context.CancelFunc(func() {})
+		// Naabu 进程逐目标计时，等待进程名额的时间无法预估，不设阶段总时限；其余方式没有逐目标时限。
+		if portDiscoveryTool != "naabu" || !egress.CanLaunch(ctx, "naabu") {
+			portCtx, portCancel = context.WithTimeout(ctx, time.Duration(portScanTimeout)*time.Second)
+		}
 
 		var openPorts []*scanner.Asset
 		portScanTimedOut := false
@@ -2881,6 +3135,9 @@ domainScanDone:
 					skippedHosts = append(skippedHosts, masscanResult.DNSFailedHosts...)
 					w.taskLog(task.TaskId, LevelInfo, "DNS resolution failed for %d hosts, will skip in subsequent phases", len(masscanResult.DNSFailedHosts))
 				}
+			} else if err != nil {
+				// Without a diagnostic the default coverage would report every target as scanned.
+				portPhaseResult = NewPhaseResult("portscan", phaseCoverage(portTargetCount, err, false), false)
 			}
 		case "tcp":
 			tcpOptions := &scanner.PortScanOptions{
@@ -2933,6 +3190,8 @@ domainScanDone:
 					skippedHosts = append(skippedHosts, tcpResult.DNSFailedHosts...)
 					w.taskLog(task.TaskId, LevelInfo, "DNS resolution failed for %d hosts, will skip in subsequent phases", len(tcpResult.DNSFailedHosts))
 				}
+			} else if err != nil {
+				portPhaseResult = NewPhaseResult("portscan", phaseCoverage(portTargetCount, err, false), false)
 			}
 		case "naabu":
 			naabuScanner := w.scanners["naabu"]
@@ -2989,6 +3248,8 @@ domainScanDone:
 					skippedHosts = append(skippedHosts, naabuResult.DNSFailedHosts...)
 					w.taskLog(task.TaskId, LevelInfo, "DNS resolution failed for %d hosts, will skip in subsequent phases", len(naabuResult.DNSFailedHosts))
 				}
+			} else if err != nil && err != scanner.ErrPortThresholdExceeded {
+				portPhaseResult = NewPhaseResult("portscan", phaseCoverage(portTargetCount, err, false), false)
 			}
 		default:
 			w.taskLog(task.TaskId, LevelError, "Unsupported port scan tool: %s", portDiscoveryTool)
@@ -3052,90 +3313,101 @@ domainScanDone:
 
 portScanDone:
 
+	// Domains and ranges may resolve into blacklisted networks after discovery.
+	allAssets = w.filterAssetsByBlacklist(allAssets, exclusions.global, task.TaskId)
+
 	// 检查控制信号
-	if w.handleTaskControl(ctx, task, config, completedPhases, allAssets, timedOutHostPorts, "") {
+	if w.handleTaskControl(ctx, task, config, completedPhases, allAssets, timedOutHostPorts, reportedPhaseKeys, "") {
 		return
 	}
 
 	// 执行端口识别（Nmap服务识别）- 独立阶段
 	if config.PortIdentify != nil && config.PortIdentify.Enable && !completedPhases["portidentify"] {
+		ctx := exit.context(ctx, "portidentify")
 		// 强制扫描模式：没有资产时从用户输入目标生成资产
 		// GenerateAssetsFromTargets 已过滤DNS解析失败的域名
 		if len(allAssets) == 0 && target != "" && config.PortIdentify.ForceScan {
-			generatedAssets := scanner.GenerateAssetsFromTargets(target)
+			generatedAssets := scanner.GenerateAssetsFromTargets(ctx, target)
 			generatedAssets = filterSkippedHostsAssets(generatedAssets, skippedHosts)
 			if len(generatedAssets) > 0 {
 				allAssets = append(allAssets, generatedAssets...)
 				w.taskLog(task.TaskId, LevelInfo, "Port identify: generated %d assets from target (force scan)", len(generatedAssets))
 			}
 		}
+		allAssets = w.filterAssetsByBlacklist(allAssets, exclusions.global, task.TaskId)
 
 		// 没有资产时跳过实际扫描，但仍需递增进度
 		if len(allAssets) == 0 {
 			w.taskLog(task.TaskId, LevelInfo, "Port identify: skipped (no assets)")
-			completedPhases["portidentify"] = true
-			reportPhase(ctx, "端口识别", false, 1, NewPhaseResult("portidentify", scanner.Coverage{}, false))
+			if reportPhase(ctx, "端口识别", false, 1, NewPhaseResult("portidentify", scanner.Coverage{}, false)).Recorded {
+				completedPhases["portidentify"] = true
+			}
 
 		} else {
 			// 检查控制信号
-			if w.handleTaskControl(ctx, task, config, completedPhases, allAssets, timedOutHostPorts, "") {
+			if w.handleTaskControl(ctx, task, config, completedPhases, allAssets, timedOutHostPorts, reportedPhaseKeys, "") {
 				return
 			}
 
 			// 更新当前阶段
 			w.updateTaskProgressWithPhase(ctx, task, 40, "端口识别中", "端口识别")
 
-			var identifiedAssets []*scanner.Asset
 			var identifyPhase PhaseResult
 			tool := strings.ToLower(strings.TrimSpace(config.PortIdentify.Tool))
 			if tool == "" || tool == "nmap" {
 				merged := w.executePortIdentifyWithNmapResult(ctx, task, allAssets, config.PortIdentify, orgId)
-				identifiedAssets = merged.Assets
 				timedOutHostPorts = merged.TimedOutHostPorts
 				identifyPhase = merged.Phase
+				// Nmap execution already returns the cloned, stable-deduplicated discovery
+				// baseline with per-port outcomes merged. Do not reconstruct or supplement
+				// it here: doing so previously reintroduced replacement semantics.
+				allAssets = merged.Assets
 			} else {
-				identifiedAssets = w.executePortIdentify(ctx, task, allAssets, config.PortIdentify, orgId)
-				identifyPhase = NewPhaseResult("portidentify", scanner.Coverage{Input: len(allAssets), Attempted: len(allAssets), Succeeded: len(identifiedAssets)}, false)
-			}
-			// Nmap execution already returns the cloned, stable-deduplicated discovery
-			// baseline with per-port outcomes merged. Do not reconstruct or supplement
-			// it here: doing so previously reintroduced replacement semantics.
-			if tool == "" || tool == "nmap" || len(identifiedAssets) > 0 {
-				allAssets = identifiedAssets
+				identified, identifyErr := w.executePortIdentify(ctx, task, allAssets, config.PortIdentify, orgId)
+				identifyPhase = NewPhaseResult("portidentify", phaseCoverage(len(allAssets), identifyErr, len(identified) > 0), false)
+				// 中断或失败时只返回已处理的资产，不能用它替换全部；fingerprintx 就地更新，已识别的内容不会丢。
+				if identifyErr == nil && len(identified) > 0 {
+					allAssets = identified
+				}
 			}
 			identifyPhase.Assets = len(allAssets)
 			identifyPhase.UsableResults = len(allAssets) > 0
-			completedPhases["portidentify"] = true
-			// 端口识别模块完成，递增子任务进度
-			reportPhase(ctx, "端口识别", false, 1, identifyPhase)
+			// 仅在上报成功时标记完成：暂停/取消使上报失败时不能记为已完成，否则恢复后该阶段
+			// 既不重跑也补报缺失，拖垮整个任务。
+			if reportPhase(ctx, "端口识别", false, 1, identifyPhase).Recorded {
+				completedPhases["portidentify"] = true
+			}
 
 		}
 	}
 
 	// 检查控制信号
-	if w.handleTaskControl(ctx, task, config, completedPhases, allAssets, timedOutHostPorts, "") {
+	if w.handleTaskControl(ctx, task, config, completedPhases, allAssets, timedOutHostPorts, reportedPhaseKeys, "") {
 		return
 	}
 
 	// 执行指纹识别
 	if config.Fingerprint != nil && config.Fingerprint.Enable && !completedPhases["fingerprint"] {
+		ctx := exit.context(ctx, "fingerprint")
 		fingerprintPhaseResult := NewPhaseResult("fingerprint", scanner.Coverage{}, false)
 		// 强制扫描模式：没有资产时从用户输入目标生成资产
 		// GenerateAssetsFromTargets 已过滤DNS解析失败的域名
 		if len(allAssets) == 0 && target != "" && config.Fingerprint.ForceScan {
-			generatedAssets := scanner.GenerateAssetsFromTargets(target)
+			generatedAssets := scanner.GenerateAssetsFromTargets(ctx, target)
 			generatedAssets = filterSkippedHostsAssets(generatedAssets, skippedHosts)
 			if len(generatedAssets) > 0 {
 				allAssets = append(allAssets, generatedAssets...)
 			}
 		}
+		allAssets = w.filterAssetsByBlacklist(allAssets, exclusions.global, task.TaskId)
 
 		fingerprintCandidates := excludeAssetsByHostPort(allAssets, timedOutHostPorts)
 		// 没有可扫描资产时跳过；TIMEOUT 资产仍保留在 allAssets 中用于入库和计数。
 		if len(fingerprintCandidates) == 0 {
 			w.taskLog(task.TaskId, LevelInfo, "指纹识别无可扫描资产，已跳过")
-			completedPhases["fingerprint"] = true
-			reportPhase(ctx, "指纹识别", false, 1, fingerprintPhaseResult)
+			if reportPhase(ctx, "指纹识别", false, 1, fingerprintPhaseResult).Recorded {
+				completedPhases["fingerprint"] = true
+			}
 
 		} else {
 			// 在指纹识别开始前检查停止信号
@@ -3144,7 +3416,7 @@ portScanDone:
 				return
 			} else if ctrl == "PAUSE" {
 				w.taskLog(task.TaskId, LevelInfo, "Task paused, saving progress...")
-				w.saveTaskProgress(ctx, task, completedPhases, allAssets, timedOutHostPorts)
+				w.saveTaskProgress(ctx, task, completedPhases, reportedPhaseKeys, allAssets, timedOutHostPorts)
 				return
 			}
 
@@ -3161,9 +3433,10 @@ portScanDone:
 				if targetTimeout <= 0 {
 					targetTimeout = 30
 				}
-				config.Fingerprint.Concurrency = w.config.Concurrency
+				workerConcurrency := w.workerConcurrency()
+				config.Fingerprint.Concurrency = workerConcurrency
 				w.taskLog(task.TaskId, LevelInfo, "指纹识别开始：候选资产 %d，单目标超时 %d 秒，并发 %d，主动识别 %t，截图 %t",
-					len(fingerprintCandidates), targetTimeout, w.config.Concurrency, config.Fingerprint.ActiveScan, config.Fingerprint.Screenshot)
+					len(fingerprintCandidates), targetTimeout, workerConcurrency, config.Fingerprint.ActiveScan, config.Fingerprint.Screenshot)
 
 				nonHTTPCount := 0
 				if filterMode == "service_mapping" {
@@ -3309,17 +3582,19 @@ portScanDone:
 			completedPhases["fingerprint"] = true
 			// 指纹识别模块完成，递增子任务进度
 			reportPhase(ctx, "指纹识别", false, 1, fingerprintPhaseResult)
+			allAssets = withoutPayload(allAssets)
 
 		} // 结束 len(allAssets) > 0 的 else 分支
 	}
 
 	// 检查控制信号
-	if w.handleTaskControl(ctx, task, config, completedPhases, allAssets, timedOutHostPorts, "") {
+	if w.handleTaskControl(ctx, task, config, completedPhases, allAssets, timedOutHostPorts, reportedPhaseKeys, "") {
 		return
 	}
 
 	// 执行弱口令扫描（在指纹识别之后、目录扫描之前）
 	if config.BruteScan != nil && config.BruteScan.Enable && !completedPhases["brutescan"] {
+		ctx := exit.context(ctx, "brutescan")
 		w.taskLog(task.TaskId, LevelInfo, "Brute scan: starting, total assets=%d, forceScan=%v, services=%v", len(allAssets), config.BruteScan.ForceScan, config.BruteScan.Services)
 
 		// 强制扫描模式：没有资产时从用户输入目标生成资产
@@ -3336,16 +3611,18 @@ portScanDone:
 				}
 			}
 		}
+		allAssets = w.filterAssetsByBlacklist(allAssets, exclusions.global, task.TaskId)
 
 		// 仍然没有资产时跳过
 		if len(allAssets) == 0 {
 			w.taskLog(task.TaskId, LevelInfo, "Brute scan: skipped (no assets)")
-			completedPhases["brutescan"] = true
-			reportPhase(ctx, "弱口令扫描", false, 1, NewPhaseResult("brutescan", scanner.Coverage{}, false))
+			if reportPhase(ctx, "弱口令扫描", false, 1, NewPhaseResult("brutescan", scanner.Coverage{}, false)).Recorded {
+				completedPhases["brutescan"] = true
+			}
 
 		} else {
 			// 检查控制信号
-			if w.handleTaskControl(ctx, task, config, completedPhases, allAssets, timedOutHostPorts, "") {
+			if w.handleTaskControl(ctx, task, config, completedPhases, allAssets, timedOutHostPorts, reportedPhaseKeys, "") {
 				return
 			}
 
@@ -3353,45 +3630,49 @@ portScanDone:
 			w.updateTaskProgressWithPhase(ctx, task, 65, "弱口令扫描中", "弱口令扫描")
 
 			// 执行弱口令扫描
-			bruteVulns := w.executeBruteScan(ctx, task, allAssets, config.BruteScan, orgId)
+			bruteVulns, bruteErr := w.executeBruteScan(ctx, task, allAssets, config.BruteScan, orgId)
 			if len(bruteVulns) > 0 {
 				w.taskLog(task.TaskId, LevelInfo, "Brute scan completed: found %d weak passwords", len(bruteVulns))
 			}
-			completedPhases["brutescan"] = true
-			brutePhase := NewPhaseResult("brutescan", scanner.Coverage{Input: len(allAssets), Attempted: len(allAssets), Succeeded: len(allAssets)}, false)
+			brutePhase := NewPhaseResult("brutescan", phaseCoverage(len(allAssets), bruteErr, len(bruteVulns) > 0), false)
 			brutePhase.UsableResults = len(allAssets) > 0 || len(bruteVulns) > 0
 			brutePhase.Vulnerabilities = len(bruteVulns)
-			reportPhase(ctx, "弱口令扫描", false, 1, brutePhase)
+			if reportPhase(ctx, "弱口令扫描", false, 1, brutePhase).Recorded {
+				completedPhases["brutescan"] = true
+			}
 
 		}
 	}
 
 	// 检查控制信号
-	if w.handleTaskControl(ctx, task, config, completedPhases, allAssets, timedOutHostPorts, "") {
+	if w.handleTaskControl(ctx, task, config, completedPhases, allAssets, timedOutHostPorts, reportedPhaseKeys, "") {
 		return
 	}
 
 	// 执行目录扫描（在弱口令扫描之后、POC扫描之前）
 	if config.DirScan != nil && config.DirScan.Enable && !completedPhases["dirscan"] {
+		ctx := exit.context(ctx, "dirscan")
 		// 强制扫描模式：没有资产时从用户输入目标生成资产
 		if len(allAssets) == 0 && target != "" && config.DirScan.ForceScan {
-			generatedAssets := scanner.GenerateAssetsFromTargets(target)
+			generatedAssets := scanner.GenerateAssetsFromTargets(ctx, target)
 			generatedAssets = filterSkippedHostsAssets(generatedAssets, skippedHosts)
 			if len(generatedAssets) > 0 {
 				allAssets = append(allAssets, generatedAssets...)
 				w.taskLog(task.TaskId, LevelInfo, "Dir scan: generated %d assets from target (force scan)", len(generatedAssets))
 			}
 		}
+		allAssets = w.filterAssetsByBlacklist(allAssets, exclusions.global, task.TaskId)
 
 		// 仍然没有资产时跳过
 		if len(allAssets) == 0 {
 			w.taskLog(task.TaskId, LevelInfo, "Dir scan: skipped (no assets)")
-			completedPhases["dirscan"] = true
-			reportPhase(ctx, "目录扫描", false, 1, NewPhaseResult("dirscan", scanner.Coverage{}, false))
+			if reportPhase(ctx, "目录扫描", false, 1, NewPhaseResult("dirscan", scanner.Coverage{}, false)).Recorded {
+				completedPhases["dirscan"] = true
+			}
 
 		} else {
 			// 检查控制信号
-			if w.handleTaskControl(ctx, task, config, completedPhases, allAssets, timedOutHostPorts, "") {
+			if w.handleTaskControl(ctx, task, config, completedPhases, allAssets, timedOutHostPorts, reportedPhaseKeys, "") {
 				return
 			}
 
@@ -3399,88 +3680,96 @@ portScanDone:
 			w.updateTaskProgressWithPhase(ctx, task, 70, "目录扫描中", "目录扫描")
 
 			// 执行目录扫描
-			dirScanAssets := w.executeDirScan(ctx, task, allAssets, config.DirScan, orgId)
+			dirScanAssets, dirErr := w.executeDirScan(ctx, task, allAssets, config.DirScan, orgId)
 			if len(dirScanAssets) > 0 {
 				// 注意：目录扫描结果不添加到 allAssets，避免影响后续 POC 扫描
 				// 目录扫描结果是 URL 路径，不是独立的扫描目标
 				w.taskLog(task.TaskId, LevelInfo, "Dir scan completed: found %d paths", len(dirScanAssets))
 				// 目录扫描结果已在 executeDirScan 中通过 saveDirScanResults 保存到数据库
 			}
-			completedPhases["dirscan"] = true
-			dirPhase := NewPhaseResult("dirscan", scanner.Coverage{Input: len(allAssets), Attempted: len(allAssets), Succeeded: len(allAssets)}, false)
+			dirPhase := NewPhaseResult("dirscan", phaseCoverage(len(allAssets), dirErr, len(dirScanAssets) > 0), false)
 			dirPhase.UsableResults = len(allAssets) > 0 || len(dirScanAssets) > 0
-			reportPhase(ctx, "目录扫描", false, 1, dirPhase)
+			if reportPhase(ctx, "目录扫描", false, 1, dirPhase).Recorded {
+				completedPhases["dirscan"] = true
+			}
 
 		}
 	}
 
 	// 检查控制信号
-	if w.handleTaskControl(ctx, task, config, completedPhases, allAssets, timedOutHostPorts, "") {
+	if w.handleTaskControl(ctx, task, config, completedPhases, allAssets, timedOutHostPorts, reportedPhaseKeys, "") {
 		return
 	}
 
 	// 执行 JSFinder 扫描（JS 敏感信息 + 未授权检测）
 	if config.JSFinder != nil && config.JSFinder.Enable && !completedPhases["jsfinder"] {
+		ctx := exit.context(ctx, "jsfinder")
 		// 强制扫描模式：没有资产时从用户输入目标生成资产
 		if len(allAssets) == 0 && target != "" && config.JSFinder.ForceScan {
-			generatedAssets := scanner.GenerateAssetsFromTargets(target)
+			generatedAssets := scanner.GenerateAssetsFromTargets(ctx, target)
 			generatedAssets = filterSkippedHostsAssets(generatedAssets, skippedHosts)
 			if len(generatedAssets) > 0 {
 				allAssets = append(allAssets, generatedAssets...)
 				w.taskLog(task.TaskId, LevelInfo, "JSFinder: generated %d assets from target (force scan)", len(generatedAssets))
 			}
 		}
+		allAssets = w.filterAssetsByBlacklist(allAssets, exclusions.global, task.TaskId)
 
 		if len(allAssets) == 0 {
 			w.taskLog(task.TaskId, LevelInfo, "JSFinder: skipped (no assets)")
-			completedPhases["jsfinder"] = true
-			reportPhase(ctx, "JS扫描", false, 1, NewPhaseResult("jsfinder", scanner.Coverage{}, false))
+			if reportPhase(ctx, "JS扫描", false, 1, NewPhaseResult("jsfinder", scanner.Coverage{}, false)).Recorded {
+				completedPhases["jsfinder"] = true
+			}
 
 		} else {
-			if w.handleTaskControl(ctx, task, config, completedPhases, allAssets, timedOutHostPorts, "") {
+			if w.handleTaskControl(ctx, task, config, completedPhases, allAssets, timedOutHostPorts, reportedPhaseKeys, "") {
 				return
 			}
 
 			w.updateTaskProgressWithPhase(ctx, task, 80, "JS扫描中", "JS扫描")
 
-			jsfinderResults := w.executeJSFinder(ctx, task, allAssets, config.JSFinder, orgId)
+			jsfinderResults, jsErr := w.executeJSFinder(ctx, task, allAssets, config.JSFinder, exclusions.js, orgId)
 			// 结果已通过 OnResultFound 流式入库，此处仅记录日志
 			if len(jsfinderResults) > 0 {
 				w.taskLog(task.TaskId, LevelInfo, "JSFinder: %d findings (streamed)", len(jsfinderResults))
 			}
 			w.updateTaskProgressWithPhase(ctx, task, 85, "JS扫描完成", "JS扫描")
-			completedPhases["jsfinder"] = true
-			jsPhase := NewPhaseResult("jsfinder", scanner.Coverage{Input: len(allAssets), Attempted: len(allAssets), Succeeded: len(allAssets)}, false)
+			jsPhase := NewPhaseResult("jsfinder", phaseCoverage(len(allAssets), jsErr, len(jsfinderResults) > 0), false)
 			jsPhase.UsableResults = len(allAssets) > 0 || len(jsfinderResults) > 0
-			reportPhase(ctx, "JS扫描", false, 1, jsPhase)
+			if reportPhase(ctx, "JS扫描", false, 1, jsPhase).Recorded {
+				completedPhases["jsfinder"] = true
+			}
 
 		}
 	}
 
 	// 检查控制信号
-	if w.handleTaskControl(ctx, task, config, completedPhases, allAssets, timedOutHostPorts, "") {
+	if w.handleTaskControl(ctx, task, config, completedPhases, allAssets, timedOutHostPorts, reportedPhaseKeys, "") {
 		return
 	}
 
 	// 执行POC扫描 (使用Nuclei引擎)
 	if config.PocScan != nil && config.PocScan.Enable && !completedPhases["pocscan"] {
+		ctx := exit.context(ctx, "poc")
 		pocPhaseResult := NewPhaseResult("poc", scanner.Coverage{}, false)
 		// 强制扫描模式：没有资产时从用户输入目标生成资产
 		if len(allAssets) == 0 && target != "" && config.PocScan.ForceScan {
-			generatedAssets := scanner.GenerateAssetsFromTargets(target)
+			generatedAssets := scanner.GenerateAssetsFromTargets(ctx, target)
 			generatedAssets = filterSkippedHostsAssets(generatedAssets, skippedHosts)
 			if len(generatedAssets) > 0 {
 				allAssets = append(allAssets, generatedAssets...)
 			}
 		}
+		allAssets = w.filterAssetsByBlacklist(allAssets, exclusions.global, task.TaskId)
 
 		pocAssets := excludeAssetsByHostPort(allAssets, timedOutHostPorts)
 		// 没有可扫描资产时跳过；TIMEOUT 资产仍保留在全量资产结果中。
 		if len(pocAssets) == 0 {
 			w.taskLog(task.TaskId, LevelInfo, "漏洞扫描无可扫描资产，已跳过")
-			completedPhases["pocscan"] = true
 			pocPhaseResult = NewPhaseResult("poc", scanner.Coverage{}, false)
-			reportPhase(ctx, "漏洞扫描", false, 1, pocPhaseResult)
+			if reportPhase(ctx, "漏洞扫描", false, 1, pocPhaseResult).Recorded {
+				completedPhases["pocscan"] = true
+			}
 
 		} else {
 			// 在POC扫描开始前检查停止信号
@@ -3489,7 +3778,7 @@ portScanDone:
 				return
 			} else if ctrl == "PAUSE" {
 				w.taskLog(task.TaskId, LevelInfo, "Task paused, saving progress...")
-				w.saveTaskProgress(ctx, task, completedPhases, allAssets, timedOutHostPorts)
+				w.saveTaskProgress(ctx, task, completedPhases, reportedPhaseKeys, allAssets, timedOutHostPorts)
 				return
 			}
 
@@ -3518,7 +3807,7 @@ portScanDone:
 						return
 					}
 					loggedVulnerabilities[key] = struct{}{}
-					w.taskLog(task.TaskId, LevelInfo, "发现漏洞：%s → %s", vul.PocFile, vul.Url)
+					w.taskLog(task.TaskId, LevelInfo, "发现漏洞：%s → %s", vul.PocFile, logprivacy.URL(vul.Url))
 				}
 
 				// 模板解析：优先本地模板库（库文件硬链接进扫描目录），未命中回退 Mongo 内容加载
@@ -3773,8 +4062,7 @@ portScanDone:
 				pocPhaseResult = NewPhaseResult("poc", scanner.Coverage{Input: len(pocAssets), Uncovered: len(pocAssets)}, false, scanner.ReasonZeroCoverage)
 				pocPhaseResult.VulnerabilityConclusion = model.VulnerabilityConclusionNotEvaluated
 			}
-			w.taskLog(task.TaskId, LevelInfo, "漏洞扫描完成：状态 %s，扫描资产 %d，漏洞 %d",
-				pocPhaseResult.Status, len(pocAssets), pocPhaseResult.Vulnerabilities)
+			w.taskLog(task.TaskId, LevelInfo, "%s", formatPocPhaseLog(pocPhaseResult))
 			reportPhase(ctx, "漏洞扫描", false, 1, pocPhaseResult)
 
 		} // 结束 len(allAssets) > 0 的 else 分支
@@ -3857,14 +4145,24 @@ func (w *Worker) updateTaskStatus(ctx context.Context, task *scheduler.TaskInfo,
 		return scheduler.ErrTaskLeaseConflict
 	}
 	taskId := task.TaskId
+	phase, progress := "", 0
+	switch status {
+	case scheduler.TaskStatusSuccess:
+		phase, progress = "完成", 100
+	case scheduler.TaskStatusFailure:
+		phase, progress = "失败", 100
+		// 直连路径只保存阶段名，不向其复制未经筛选的异常文本。
+		switch {
+		case result == globalRulesUnavailable, result == excludedHostsInvalid, result == domainRulesUnavailable,
+			result == scanEgressUnconfirmed, result == scanEgressNoCredential:
+			phase = result
+		case strings.HasPrefix(result, scanEgressNoNode):
+			// 出口故障摘要只含固定文案与计数，不含节点地址或凭据。
+			phase = result
+		}
+	}
 	err := retryTaskOperationBusy(ctx, func() error {
 		if w.schedClient != nil {
-			phase := ""
-			progress := 0
-			if status == scheduler.TaskStatusSuccess || status == scheduler.TaskStatusFailure {
-				phase = "完成"
-				progress = 100
-			}
 			return w.schedClient.UpdateTask(ctx, taskId, task.LeaseToken, status, progress, phase, "")
 		}
 		if w.httpClient != nil {
@@ -3874,10 +4172,8 @@ func (w *Worker) updateTaskStatus(ctx context.Context, task *scheduler.TaskInfo,
 				State:      status,
 				Worker:     w.workerName,
 				Result:     result,
-			}
-			if status == scheduler.TaskStatusSuccess || status == scheduler.TaskStatusFailure {
-				req.Progress = 100
-				req.Phase = "完成"
+				Phase:      phase,
+				Progress:   progress,
 			}
 			_, updateErr := w.httpClient.UpdateTask(ctx, req)
 			return updateErr

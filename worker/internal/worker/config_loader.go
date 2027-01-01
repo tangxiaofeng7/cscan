@@ -7,10 +7,14 @@ package worker
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"cscan/internal/model"
+	"cscan/pkg/utils"
 
 	"go.mongodb.org/mongo-driver/bson"
 )
@@ -711,8 +715,8 @@ type WeakpassDictResp struct {
 	Count int                `json:"count"`
 }
 
-// loadWeakpassDicts 加载弱口令字典（语义同 WorkerConfigWeakpassDictHandler）：
-// 优先按字典 ID；否则按服务过滤（匹配服务 + common 通用字典）；都未指定时返回全部启用字典。
+// loadWeakpassDicts 加载弱口令字典：优先按字典 ID（已停用的不再使用）；否则按服务过滤
+// （匹配服务 + common 通用字典）；都未指定时返回全部启用字典（仅在任务未限定服务时使用）。
 func (w *Worker) loadWeakpassDicts(ctx context.Context, dictIds []string, services []string) (*WeakpassDictResp, error) {
 	if w.mongoDB == nil {
 		return nil, fmt.Errorf("mongo direct connection unavailable")
@@ -723,7 +727,13 @@ func (w *Worker) loadWeakpassDicts(ctx context.Context, dictIds []string, servic
 	var err error
 
 	if len(dictIds) > 0 {
-		dicts, err = dictModel.FindByIds(ctx, dictIds)
+		var selected []model.WeakpassDict
+		selected, err = dictModel.FindByIds(ctx, dictIds)
+		for _, d := range selected {
+			if d.Enabled {
+				dicts = append(dicts, d)
+			}
+		}
 	} else if len(services) > 0 {
 		var allDicts []model.WeakpassDict
 		allDicts, err = dictModel.FindEnabled(ctx, "")
@@ -766,23 +776,71 @@ func (w *Worker) loadWeakpassDicts(ctx context.Context, dictIds []string, servic
 
 // ==================== 黑名单 ====================
 
-// BlacklistRulesResp 黑名单规则加载响应
-type BlacklistRulesResp struct {
-	Code  int      `json:"code"`
-	Msg   string   `json:"msg"`
-	Rules []string `json:"rules"`
+const (
+	globalRulesUnavailable = "全局黑名单无法确认，已拒绝执行"
+	excludedHostsInvalid   = "排除目标配置无效，已拒绝执行"
+	domainRulesUnavailable = "域名黑名单无法确认，已拒绝执行"
+)
+
+type taskExclusions struct {
+	global, hosts *utils.BlacklistMatcher
+	js            *model.JSFinderConfig
 }
 
-// loadBlacklistRules 加载启用的黑名单规则（语义同 GetBlacklistRules：禁用或无规则返回空列表）
-func (w *Worker) loadBlacklistRules(ctx context.Context) (*BlacklistRulesResp, error) {
-	if w.mongoDB == nil {
-		return nil, fmt.Errorf("mongo direct connection unavailable")
-	}
+// 直接从原始配置读取。先转为 map 会丢失重复键，空值可能覆盖原有排除项。
+type exclusionField[T any] struct {
+	value   T
+	seen    bool
+	invalid bool
+}
 
+func (f *exclusionField[T]) UnmarshalJSON(raw []byte) error {
+	if f.seen || string(raw) == "null" || json.Unmarshal(raw, &f.value) != nil {
+		f.invalid = true
+		return errors.New("ambiguous or invalid exclusion field")
+	}
+	f.seen = true
+	return nil
+}
+
+// 必须先核对排除配置，任何读取异常都不能退回到无规则状态。
+func (w *Worker) loadTaskExclusions(ctx context.Context, config []byte) (*taskExclusions, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if w.mongoDB == nil || ctx.Err() != nil {
+		return nil, errors.New(globalRulesUnavailable)
+	}
 	rules, err := model.NewBlacklistConfigModel(w.mongoDB).GetRules(ctx)
 	if err != nil {
-		return &BlacklistRulesResp{Code: -1, Msg: "获取黑名单规则失败"}, nil
+		return nil, errors.New(globalRulesUnavailable)
 	}
-
-	return &BlacklistRulesResp{Code: 0, Msg: "success", Rules: rules}, nil
+	var input struct {
+		Ports exclusionField[struct {
+			Hosts exclusionField[string] `json:"excludeHosts"`
+		}] `json:"portscan"`
+		JS exclusionField[struct {
+			Enable exclusionField[bool] `json:"enable"`
+		}] `json:"jsfinder"`
+	}
+	if err := json.Unmarshal(config, &input); err != nil {
+		if input.JS.invalid {
+			return nil, errors.New(domainRulesUnavailable)
+		}
+		return nil, errors.New(excludedHostsInvalid)
+	}
+	hosts, err := utils.NewExcludeHostsMatcher(input.Ports.value.Hosts.value)
+	if err != nil {
+		return nil, errors.New(excludedHostsInvalid)
+	}
+	out := &taskExclusions{global: utils.NewBlacklistMatcher(rules), hosts: hosts}
+	if input.JS.value.Enable.value {
+		out.js, err = model.NewJSFinderConfigModel(w.mongoDB).Get(ctx)
+		if err != nil || out.js == nil || out.js.DomainBlacklist == nil {
+			return nil, errors.New(domainRulesUnavailable)
+		}
+	}
+	if ctx.Err() != nil {
+		return nil, errors.New(globalRulesUnavailable)
+	}
+	return out, nil
 }

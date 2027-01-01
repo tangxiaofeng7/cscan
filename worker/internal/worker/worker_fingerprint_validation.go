@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"cscan/internal/egress"
 	"cscan/internal/model"
 	"cscan/internal/scanner"
 	"cscan/internal/scheduler"
@@ -67,7 +68,7 @@ func (w *Worker) executeFingerprintValidateTask(ctx context.Context, task *sched
 	}
 
 	// 1. 获取目标数据（HTTP请求 + 指纹数据）
-	data, err := w.fetchFingerprintDataForValidate(url)
+	data, err := w.fetchFingerprintDataForValidate(ctx, url)
 	if err != nil {
 		w.saveFingerprintValidationResult(ctx, task, "", FingerprintValidationResult{Error: "请求目标失败: " + err.Error()})
 		return
@@ -183,7 +184,7 @@ func (w *Worker) executeActiveFingerprintValidateTask(ctx context.Context, task 
 	// 4. 遍历每个探测路径
 	anyMatched := false
 	var pathResults []PathResult
-	client := w.createValidateHttpClientForWorker()
+	client := w.createValidateHttpClientForWorker(ctx)
 
 	for _, path := range activeFp.Paths {
 		pr := PathResult{Path: path}
@@ -309,12 +310,12 @@ func (w *Worker) saveFingerprintValidationResult(ctx context.Context, task *sche
 }
 
 // fetchFingerprintDataForValidate 从目标URL获取指纹数据
-func (w *Worker) fetchFingerprintDataForValidate(targetUrl string) (*scanner.FingerprintData, error) {
+func (w *Worker) fetchFingerprintDataForValidate(ctx context.Context, targetUrl string) (*scanner.FingerprintData, error) {
 	targetUrl = extractBaseUrlForWorker(targetUrl)
 
 	w.logger.Info("[Fingerprint] HTTP GET %s", targetUrl)
 
-	client := &http.Client{
+	client := egress.FromContext(ctx).Client(&http.Client{
 		Timeout: 15 * time.Second,
 		Transport: &http.Transport{
 			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
@@ -325,7 +326,7 @@ func (w *Worker) fetchFingerprintDataForValidate(targetUrl string) (*scanner.Fin
 			}
 			return nil
 		},
-	}
+	})
 
 	start := time.Now()
 	resp, err := client.Get(targetUrl)
@@ -336,7 +337,7 @@ func (w *Worker) fetchFingerprintDataForValidate(targetUrl string) (*scanner.Fin
 	defer resp.Body.Close()
 	w.logger.Info("[Fingerprint] HTTP %s -> %d %s (%dms)", targetUrl, resp.StatusCode, resp.Status, time.Since(start).Milliseconds())
 
-	bodyBytes, err := io.ReadAll(resp.Body)
+	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
 	if err != nil {
 		return nil, err
 	}
@@ -473,7 +474,7 @@ func mmh3Hash32ForWorker(data []byte) uint32 {
 }
 
 // createValidateHttpClientForWorker 创建HTTP客户端
-func (w *Worker) createValidateHttpClientForWorker() *http.Client {
+func (w *Worker) createValidateHttpClientForWorker(ctx context.Context) *http.Client {
 	dialer := &net.Dialer{
 		Timeout:   8 * time.Second,
 		KeepAlive: 0,
@@ -488,7 +489,7 @@ func (w *Worker) createValidateHttpClientForWorker() *http.Client {
 		TLSHandshakeTimeout: 8 * time.Second,
 		ForceAttemptHTTP2:   false,
 	}
-	return &http.Client{
+	return egress.FromContext(ctx).Client(&http.Client{
 		Timeout:   15 * time.Second,
 		Transport: transport,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
@@ -497,7 +498,7 @@ func (w *Worker) createValidateHttpClientForWorker() *http.Client {
 			}
 			return nil
 		},
-	}
+	})
 }
 
 // smartHttpRequestForWorker 智能HTTP请求，自动处理协议切换

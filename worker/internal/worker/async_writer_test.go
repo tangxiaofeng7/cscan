@@ -5,6 +5,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"cscan/internal/scanner"
@@ -64,6 +65,50 @@ func newTestAsyncWriter(h *asyncWriterTestHarness, cfg AsyncWriterConfig) *Async
 		SaveDirScan: h.saveDirScan,
 	})
 	return w
+}
+
+func TestAsyncWriterDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// A hung storage call must not stall producers or consume the next
+		// batch's deadline. No server, external clock or real sleep is needed.
+		const limit = 2 * time.Second
+		var calls int
+		w := NewAsyncResultWriter(AsyncWriterConfig{
+			ChanSize: 1, MaxAssetsBatch: 1, FlushTimeout: limit, FlushInterval: time.Hour,
+		}, AsyncWriteCallbacks{
+			SaveAssets: func(ctx context.Context, _ string, _ string, _ []*scanner.Asset) error {
+				calls++
+				if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) != limit {
+					t.Error("batch did not receive its own deadline")
+					return context.DeadlineExceeded
+				}
+				if calls == 1 {
+					<-ctx.Done()
+					return ctx.Err()
+				}
+				return nil
+			},
+		})
+		w.Start()
+		defer w.Stop()
+		enqueue := func() bool {
+			return w.Enqueue(&asyncWriteRequest{
+				kind: asyncWriteAssets, mainTaskID: "fixture", assets: []*scanner.Asset{{}},
+			})
+		}
+		if !enqueue() {
+			t.Fatal("first write rejected")
+		}
+		synctest.Wait()
+		if calls != 1 || !enqueue() || enqueue() {
+			t.Fatal("expected one blocked write, one queued write and one explicit rejection")
+		}
+		time.Sleep(limit)
+		synctest.Wait()
+		if calls != 2 {
+			t.Fatal("next batch was blocked after the first deadline")
+		}
+	})
 }
 
 // TestAsyncResultWriter_BatchByInterval 定时 flush：零散请求在 flush 间隔内聚合为单批

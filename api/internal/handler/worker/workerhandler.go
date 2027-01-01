@@ -1,8 +1,10 @@
 package worker
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -10,6 +12,7 @@ import (
 	"cscan/api/internal/logic"
 	"cscan/api/internal/svc"
 	"cscan/api/internal/types"
+	"cscan/internal/model"
 	"cscan/pkg/response"
 	"cscan/pkg/xerr"
 
@@ -101,18 +104,98 @@ func WorkerLogsClearHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	}
 }
 
-// WorkerLogsHistoryHandler 获取 Worker 历史日志（从文件读取）
+type workerLogRequest struct {
+	Limit  int    `json:"limit"`
+	Format string `json:"format"`
+	model.WorkerLogFilter
+}
+
+const maxExportCount = 10000
+
+func readLogRequest(r *http.Request) (*workerLogRequest, error) {
+	var req *workerLogRequest
+	dec := json.NewDecoder(r.Body)
+	if dec.Decode(&req) != nil || req == nil || dec.Decode(new(any)) != io.EOF || req.Limit < 0 {
+		return nil, xerr.NewParamError("日志查询参数无效")
+	}
+	if req.Date != "" {
+		if _, err := time.Parse(time.DateOnly, req.Date); err != nil {
+			return nil, xerr.NewParamError("日志日期无效")
+		}
+	}
+	if req.Paged {
+		// 分页需要 JSON 中的续查游标。旧版文本和 CSV 下载仍走原有路径。
+		if (req.Format != "" && req.Format != "json") || req.ValidatePage() != nil {
+			return nil, xerr.NewParamError("日志分页或筛选参数无效")
+		}
+	} else if req.Before != "" || req.StartTime != "" || req.EndTime != "" || req.Incident != "" {
+		return nil, xerr.NewParamError("请启用日志分页查询")
+	}
+	return req, nil
+}
+
+// serveWorkerLogPage 查询整个保留期。历史页和导出使用相同筛选条件，total 仅表示本次返回条数。
+func serveWorkerLogPage(w http.ResponseWriter, r *http.Request, reader *svc.WorkerLogReader, req *workerLogRequest, export bool) {
+	if reader == nil {
+		response.Error(w, xerr.NewServerError("日志服务暂不可用"))
+		return
+	}
+	limit := min(req.Limit, 1000)
+	if export {
+		limit = maxExportCount
+	} else if limit == 0 {
+		limit = 500
+	}
+	page, err := reader.ReadWorkerLogPage(r.Context(), req.WorkerLogFilter, limit)
+	if r.Context().Err() == context.Canceled {
+		return // 切换节点或取消追踪属于正常操作，避免写入错误日志。
+	}
+	if err != nil {
+		response.Error(w, err)
+		return
+	}
+	body := map[string]any{
+		"code": 0, "total": len(page.Entries), "hasMore": page.HasMore,
+		"nextBefore": page.NextBefore, "partial": page.Partial,
+	}
+	if export {
+		now := time.Now()
+		w.Header().Set("Content-Disposition", "attachment; filename=worker-logs-"+now.Format("20060102-150405")+".json")
+		body["exportTime"] = now.Format("2006-01-02 15:04:05")
+		body["logs"] = page.Entries
+	} else {
+		body["list"] = page.Entries
+	}
+	httpx.OkJson(w, body)
+}
+
+func workerLogEntries(ctx context.Context, reader *svc.WorkerLogReader, req *workerLogRequest, limit int) ([]svc.WorkerLogEntry, error) {
+	if reader == nil {
+		return nil, xerr.NewServerError("日志服务暂不可用")
+	}
+	query := req.WorkerLogFilter
+	if query.Worker == "" && query.Date == "" {
+		latest, err := reader.FindLatestDate()
+		if err != nil || latest == "" {
+			return []svc.WorkerLogEntry{}, err
+		}
+		query.Date = latest
+	}
+	return reader.ReadFilteredTail(ctx, query, limit)
+}
+
+// WorkerLogsHistoryHandler 获取 Worker 历史日志
 func WorkerLogsHistoryHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			Limit        int    `json:"limit"`        // 返回条数，默认500
-			Worker       string `json:"worker"`       // 指定 Worker 名称
-			Level        string `json:"level"`        // 过滤日志级别
-			Search       string `json:"search"`       // 模糊搜索关键词
-			Date         string `json:"date"`         // 指定日期 YYYY-MM-DD，空则取最新
-			IncludeDebug bool   `json:"includeDebug"` // 是否包含 DEBUG 级别日志，默认 false
+		req, err := readLogRequest(r)
+		if err != nil {
+			response.Error(w, err)
+			return
 		}
-		json.NewDecoder(r.Body).Decode(&req)
+		if req.Paged {
+			serveWorkerLogPage(w, r, svcCtx.WorkerLogReader, req, false)
+			return
+		}
 		if req.Limit <= 0 {
 			req.Limit = 500
 		}
@@ -120,53 +203,11 @@ func WorkerLogsHistoryHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 			req.Limit = 10000
 		}
 
-		// 从 MongoDB 读取日志
-		var entries []svc.WorkerLogEntry
-		var err error
-		if req.Worker != "" {
-			entries, err = svcCtx.WorkerLogReader.ReadTail(req.Worker, req.Date, req.Limit)
-		} else {
-			// 未指定 Worker，读取所有 Worker 的日志合并
-			if req.Date == "" {
-				req.Date, _ = svcCtx.WorkerLogReader.FindLatestDate()
-			}
-			workers, _ := svcCtx.WorkerLogReader.ListWorkers(req.Date)
-			for _, wn := range workers {
-				e, _ := svcCtx.WorkerLogReader.ReadTail(wn, req.Date, req.Limit*5)
-				entries = append(entries, e...)
-			}
-		}
-
+		req.SearchLevel = true
+		result, err := workerLogEntries(r.Context(), svcCtx.WorkerLogReader, req, req.Limit)
 		if err != nil {
 			response.Error(w, err)
 			return
-		}
-
-		// 过滤
-		searchLower := strings.ToLower(req.Search)
-		levelUpper := strings.ToUpper(req.Level)
-		result := make([]svc.WorkerLogEntry, 0, req.Limit)
-		for _, e := range entries {
-			// DEBUG 级别默认过滤（可通过 IncludeDebug 开启，或显式指定 Level=DEBUG）
-			if !req.IncludeDebug && levelUpper != "DEBUG" && strings.EqualFold(e.Level, "DEBUG") {
-				continue
-			}
-			if req.Level != "" && strings.ToUpper(e.Level) != levelUpper {
-				continue
-			}
-			if req.Search != "" {
-				if !strings.Contains(strings.ToLower(e.Msg), searchLower) &&
-					!strings.Contains(strings.ToLower(e.Worker), searchLower) &&
-					!strings.Contains(strings.ToLower(e.Level), searchLower) {
-					continue
-				}
-			}
-			result = append(result, e)
-		}
-
-		// 返回最后 N 条
-		if len(result) > req.Limit {
-			result = result[len(result)-req.Limit:]
 		}
 
 		httpx.OkJson(w, map[string]interface{}{
@@ -177,58 +218,26 @@ func WorkerLogsHistoryHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	}
 }
 
-// WorkerLogsExportHandler 导出日志（从文件读取）
+// WorkerLogsExportHandler 导出日志
 func WorkerLogsExportHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			Format       string `json:"format"`       // json, txt, csv
-			Search       string `json:"search"`       // 模糊搜索关键词
-			Worker       string `json:"worker"`       // 过滤指定 Worker
-			Level        string `json:"level"`        // 过滤日志级别
-			Date         string `json:"date"`         // 指定日期
-			IncludeDebug bool   `json:"includeDebug"` // 是否包含 DEBUG 级别日志，默认 false
+		req, err := readLogRequest(r)
+		if err != nil {
+			response.Error(w, err)
+			return
 		}
-		json.NewDecoder(r.Body).Decode(&req)
+		if req.Paged {
+			serveWorkerLogPage(w, r, svcCtx.WorkerLogReader, req, true)
+			return
+		}
 		if req.Format == "" {
 			req.Format = "json"
 		}
 
-		const maxExportCount = 10000
-		var entries []svc.WorkerLogEntry
-		if req.Worker != "" {
-			entries, _ = svcCtx.WorkerLogReader.ReadTail(req.Worker, req.Date, maxExportCount)
-		} else {
-			if req.Date == "" {
-				req.Date, _ = svcCtx.WorkerLogReader.FindLatestDate()
-			}
-			workers, _ := svcCtx.WorkerLogReader.ListWorkers(req.Date)
-			for _, wn := range workers {
-				e, _ := svcCtx.WorkerLogReader.ReadTail(wn, req.Date, maxExportCount)
-				entries = append(entries, e...)
-			}
-		}
-
-		searchLower := strings.ToLower(req.Search)
-		levelUpper := strings.ToUpper(req.Level)
-		result := make([]svc.WorkerLogEntry, 0)
-		for _, e := range entries {
-			// DEBUG 级别默认过滤（可通过 IncludeDebug 开启，或显式指定 Level=DEBUG）
-			if !req.IncludeDebug && levelUpper != "DEBUG" && strings.EqualFold(e.Level, "DEBUG") {
-				continue
-			}
-			if req.Level != "" && strings.ToUpper(e.Level) != levelUpper {
-				continue
-			}
-			if req.Worker != "" && e.Worker != req.Worker {
-				continue
-			}
-			if req.Search != "" {
-				if !strings.Contains(strings.ToLower(e.Msg), searchLower) &&
-					!strings.Contains(strings.ToLower(e.Worker), searchLower) {
-					continue
-				}
-			}
-			result = append(result, e)
+		result, err := workerLogEntries(r.Context(), svcCtx.WorkerLogReader, req, maxExportCount)
+		if err != nil {
+			response.Error(w, err)
+			return
 		}
 
 		filename := fmt.Sprintf("worker-logs-%s", time.Now().Format("20060102-150405"))

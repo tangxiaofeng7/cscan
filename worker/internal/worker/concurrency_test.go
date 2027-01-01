@@ -7,6 +7,7 @@ import (
 	"cscan/internal/scheduler"
 
 	"github.com/stretchr/testify/assert"
+	"golang.org/x/sync/semaphore"
 )
 
 func newTestWorker(concurrency int) *Worker {
@@ -16,6 +17,7 @@ func newTestWorker(concurrency int) *Worker {
 		taskChan:      make(chan *scheduler.TaskInfo, concurrency),
 		stopChan:      make(chan struct{}),
 		executorCount: concurrency,
+		taskGate:      semaphore.NewWeighted(exclusiveWeight),
 	}
 }
 
@@ -59,4 +61,16 @@ func TestApplyConcurrencyRejectsInvalidValues(t *testing.T) {
 
 	w.applyConcurrency(-3)
 	assert.Equal(t, 5, w.config.Concurrency)
+}
+
+func TestApplyConcurrencyStaysWithinMemory(t *testing.T) {
+	w := newTestWorker(5)
+	w.config.MaxConcurrency = 6
+
+	w.applyConcurrency(50)
+	assert.Equal(t, 6, w.config.Concurrency)
+	assert.Equal(t, 50, w.cappedConcurrency)
+
+	w.applyConcurrency(2)
+	assert.Equal(t, 2, w.config.Concurrency)
 }

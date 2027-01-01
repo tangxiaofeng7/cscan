@@ -3,15 +3,15 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"time"
 
+	"cscan/internal/logprivacy"
 	"cscan/internal/model"
 	"cscan/internal/scanner"
 	"cscan/internal/scheduler"
-
-	"github.com/zeromicro/go-zero/core/logx"
 )
 
 func (w *Worker) executePocValidateTask(ctx context.Context, task *scheduler.TaskInfo, taskConfig map[string]interface{}, startTime time.Time) {
@@ -160,8 +160,7 @@ func (w *Worker) executePocValidateTask(ctx context.Context, task *scheduler.Tas
 				Request:     vul.Request,
 				Response:    vul.Response,
 			})
-			logx.Infof("[%s] Vulnerability found! Matched URL: %s", task.TaskId, vul.Url)
-			w.taskLog(task.TaskId, LevelInfo, "[%s] Vulnerability found! Matched URL: %s", task.TaskId, vul.Url)
+			w.taskLog(task.TaskId, LevelInfo, "[%s] Vulnerability found! Matched URL: %s", task.TaskId, logprivacy.URL(vul.Url))
 		}
 		w.saveVulResultWithFallback(ctx, task.MainTaskId, result.Vulnerabilities)
 	} else {
@@ -187,9 +186,8 @@ func (w *Worker) executePocValidateTask(ctx context.Context, task *scheduler.Tas
 // executeVulnReverifyTask 执行单条漏洞复验（复测）任务
 func (w *Worker) executeVulnReverifyTask(ctx context.Context, task *scheduler.TaskInfo, taskConfig map[string]interface{}, startTime time.Time) {
 	defer func() {
-		if r := recover(); r != nil {
-			w.taskLog(task.TaskId, LevelError, "Vuln reverify task panic recovered: %v, stack: %s", r, string(getStackTrace()))
-			w.reportReverifyResult(ctx, task, taskConfig, model.ReverifyConclusionReachableUntested, fmt.Sprintf("reverify panic: %v", r))
+		if recover() != nil {
+			w.reportReverifyResult(ctx, task, taskConfig, reverifyFailure(scanner.ReasonExecutionError))
 		}
 	}()
 
@@ -238,20 +236,19 @@ func (w *Worker) executeVulnReverifyTask(ctx context.Context, task *scheduler.Ta
 	}
 	if target == "" {
 		w.taskLog(task.TaskId, LevelError, "[%s] 漏洞复验失败: 无法构造复测目标", task.TaskId)
-		w.reportReverifyResult(ctx, task, taskConfig, model.ReverifyConclusionUnreachable, "无法构造复测目标(url/authority/host均为空)")
+		w.reportReverifyResult(ctx, task, taskConfig, reverifyFailure("missing_target"))
 		return
 	}
 
 	nucleiScanner, ok := w.scanners["nuclei"]
 	if !ok {
 		w.taskLog(task.TaskId, LevelError, "[%s] 漏洞复验失败: Nuclei扫描器未初始化", task.TaskId)
-		w.reportReverifyResult(ctx, task, taskConfig, model.ReverifyConclusionReachableUntested, "Nuclei扫描器未初始化")
+		w.reportReverifyResult(ctx, task, taskConfig, reverifyFailure("tool_unavailable"))
 		return
 	}
 
 	if pocFile == "" {
-		w.taskLog(task.TaskId, LevelInfo, "[%s] 漏洞无关联POC模板，无法精准复测，按可达未测处理", task.TaskId)
-		w.reportReverifyResult(ctx, task, taskConfig, model.ReverifyConclusionReachableUntested, "漏洞无关联POC模板，无法精准复测")
+		w.reportReverifyResult(ctx, task, taskConfig, reverifyFailure(scanner.ReasonTemplateUnavailable))
 		return
 	}
 
@@ -259,19 +256,8 @@ func (w *Worker) executeVulnReverifyTask(ctx context.Context, task *scheduler.Ta
 	resp, err := w.loadTemplates(ctx, &TemplatesReq{
 		NucleiTemplateIds: []string{pocFile},
 	})
-	if err != nil {
-		msg := "获取复验模板失败: " + err.Error()
-		w.taskLog(task.TaskId, LevelError, "[%s] %s", task.TaskId, msg)
-		w.reportReverifyResult(ctx, task, taskConfig, model.ReverifyConclusionUnreachable, msg)
-		return
-	}
-	if !resp.Success || len(resp.Templates) == 0 {
-		msg := "复验模板为空"
-		if resp.Msg != "" {
-			msg = "获取复验模板失败: " + resp.Msg
-		}
-		w.taskLog(task.TaskId, LevelError, "[%s] %s", task.TaskId, msg)
-		w.reportReverifyResult(ctx, task, taskConfig, model.ReverifyConclusionUnreachable, msg)
+	if err != nil || resp == nil || !resp.Success || len(resp.Templates) == 0 {
+		w.reportReverifyResult(ctx, task, taskConfig, reverifyFailure(scanner.ReasonTemplateUnavailable))
 		return
 	}
 
@@ -289,34 +275,71 @@ func (w *Worker) executeVulnReverifyTask(ctx context.Context, task *scheduler.Ta
 		Targets: []string{target},
 		Options: nucleiOpts,
 	})
-	duration := time.Since(startTime).Seconds()
+	w.taskLog(task.TaskId, LevelInfo, "[%s] 复验耗时 %.2fs", task.TaskId, time.Since(startTime).Seconds())
+	w.reportReverifyResult(ctx, task, taskConfig, reverifyEvidence(result, err))
+}
 
-	if err != nil {
-		msg := fmt.Sprintf("复测扫描失败: %v", err)
-		w.taskLog(task.TaskId, LevelError, "[%s] %s", task.TaskId, msg)
-		w.reportReverifyResult(ctx, task, taskConfig, model.ReverifyConclusionUnreachable, msg)
-		return
+func reverifyFailure(reason string) *model.TaskPhaseSummary {
+	return &model.TaskPhaseSummary{Phase: "poc", Status: model.TaskPhaseFailed, ReasonCodes: []string{reason}}
+}
+
+func reverifyEvidence(result *scanner.ScanResult, err error) *model.TaskPhaseSummary {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return reverifyFailure(scanner.ReasonTimeout)
+	case errors.Is(err, context.Canceled):
+		return reverifyFailure(scanner.ReasonCanceled)
+	case err != nil:
+		return reverifyFailure(scanner.ReasonExecutionError)
 	}
-
-	w.taskLog(task.TaskId, LevelInfo, "[%s] Reverify scan completed, duration: %.2fs", task.TaskId, duration)
-
-	if result != nil && len(result.Vulnerabilities) > 0 {
-		w.taskLog(task.TaskId, LevelInfo, "[%s] 复验结论: 漏洞仍然存在(still_vuln)", task.TaskId)
-		w.reportReverifyResult(ctx, task, taskConfig, model.ReverifyConclusionStillVuln, "复测仍命中漏洞，漏洞未修复")
-	} else {
-		w.taskLog(task.TaskId, LevelInfo, "[%s] 复验结论: 漏洞已修复(fixed)", task.TaskId)
-		w.reportReverifyResult(ctx, task, taskConfig, model.ReverifyConclusionFixed, "复测未命中漏洞，漏洞已修复")
+	if result == nil || result.Diagnostic == nil {
+		return nil
 	}
+	d := result.Diagnostic
+	summary := PhaseResultFromDiagnostic(d.Phase, d, 0).TaskSummary("")
+	summary.ReasonCodes = knownReasonCodes(d.WarningCodes)
+	if len(summary.ReasonCodes) != len(d.WarningCodes) || d.Coverage.ZeroUpdate != 0 ||
+		len(d.Targets)+len(result.SkippedHosts)+len(result.DNSFailedHosts) != 0 {
+		summary.ReasonCodes = append(summary.ReasonCodes, scanner.ReasonUnconfirmed)
+	}
+	summary.Vulnerabilities = len(result.Vulnerabilities)
+	summary.VulnerabilityConclusion = model.VulnerabilityConclusionNotEvaluated
+	for _, v := range result.Vulnerabilities {
+		if v == nil {
+			return reverifyFailure(scanner.ReasonParseError)
+		}
+	}
+	if model.CompleteReverifyEvidence(&summary) {
+		summary.VulnerabilityConclusion = model.VulnerabilityConclusionNoFindings
+		if summary.Vulnerabilities > 0 {
+			summary.VulnerabilityConclusion = model.VulnerabilityConclusionFindings
+		}
+	}
+	return &summary
 }
 
 // reportReverifyResult 将复验结论上报给 API 服务
-func (w *Worker) reportReverifyResult(ctx context.Context, task *scheduler.TaskInfo, taskConfig map[string]interface{}, conclusion, message string) {
+func (w *Worker) reportReverifyResult(ctx context.Context, task *scheduler.TaskInfo, taskConfig map[string]interface{}, evidence *model.TaskPhaseSummary) {
 	vulnId, _ := taskConfig["vulnId"].(string)
 	reviewer, _ := taskConfig["reviewer"].(string)
+	// 取消后也要限时回传待确认状态，不能把此前的结果当成最终结论。
+	if ctx.Err() == context.DeadlineExceeded {
+		evidence = reverifyFailure(scanner.ReasonTimeout)
+	} else if ctx.Err() != nil {
+		evidence = reverifyFailure(scanner.ReasonCanceled)
+	}
+	conclusion, message := model.ReverifyOutcome(evidence)
+	if conclusion == model.ReverifyConclusionInconclusive {
+		w.taskLog(task.TaskId, LevelError, "[%s] %s", task.TaskId, message)
+	}
 
-	resp, err := w.httpClient.SaveVulReverify(ctx, &VulReverifyReq{
+	reportCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	resp, err := w.httpClient.SaveVulReverify(reportCtx, &VulReverifyReq{
+		TaskID:     task.TaskId,
 		VulnId:     vulnId,
 		Conclusion: conclusion,
+		Evidence:   evidence,
 		Reviewer:   reviewer,
 		Message:    message,
 		ReverifyAt: time.Now().Format(time.RFC3339),
@@ -410,7 +433,7 @@ func (w *Worker) executePocBatchValidateTask(ctx context.Context, task *schedule
 		CustomTemplates: templates,
 		CustomPocOnly:   true,
 		OnVulnerabilityFound: func(vul *scanner.Vulnerability) {
-			w.taskLog(task.TaskId, LevelInfo, "[%s] Vulnerability found! %s → %s", task.TaskId, vul.PocFile, vul.Url)
+			w.taskLog(task.TaskId, LevelInfo, "[%s] Vulnerability found! %s → %s", task.TaskId, vul.PocFile, logprivacy.URL(vul.Url))
 			w.saveVulResultWithFallback(ctx, task.MainTaskId, []*scanner.Vulnerability{vul})
 		},
 	}
@@ -457,7 +480,20 @@ func (w *Worker) executePocBatchValidateTask(ctx context.Context, task *schedule
 		}
 	}
 
-	w.savePocValidationResult(ctx, task, "", validationResults, "")
+	w.savePocValidationResult(ctx, task, "", validationResults, batchValidationError(batchCtx.Err(), err, vulCount, timeout))
+}
+
+// batchValidationError describes an unfinished batch: the matches found so far are kept,
+// but the remaining targets were never verified and the batch must not read as complete.
+func batchValidationError(ctxErr, scanErr error, matched int, timeout float64) string {
+	switch {
+	case scanErr == nil:
+		return ""
+	case errors.Is(ctxErr, context.DeadlineExceeded) || errors.Is(scanErr, context.DeadlineExceeded):
+		return fmt.Sprintf("批量验证超时（%d 秒），已确认 %d 个匹配，其余目标未验证", int(timeout), matched)
+	default:
+		return fmt.Sprintf("批量扫描出错，已确认 %d 个匹配，其余目标未验证: %v", matched, scanErr)
+	}
 }
 
 // PocValidationResult POC验证结果

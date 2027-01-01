@@ -2,8 +2,11 @@ package worker
 
 import (
 	"context"
+	"errors"
 	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"cscan/internal/scheduler"
@@ -111,6 +114,112 @@ func TestTaskQueueManagerStats(t *testing.T) {
 	assert.Equal(t, 1, stats.QueueSizes["normal"])
 }
 
+// Every path that removes a queued task without executing it must hand the
+// exact task back, and the callback must run outside the queue lock.
+func TestTaskQueueManagerReportsDroppedTasks(t *testing.T) {
+	type dropped struct {
+		task   *scheduler.TaskInfo
+		reason string
+	}
+	var mu sync.Mutex
+	var got []dropped
+	var m *TaskQueueManager
+	record := func(task *scheduler.TaskInfo, reason string) {
+		// Takes the queue lock: deadlocks if the callback ran while holding it.
+		_ = m.GetStats()
+		mu.Lock()
+		got = append(got, dropped{task, reason})
+		mu.Unlock()
+	}
+	m = NewTaskQueueManager(2, 20*time.Millisecond)
+	m.SetLogger(func(string, string, ...interface{}) {})
+	m.SetOnDropped(record)
+
+	// eviction: queue full, an urgent arrival pushes out the newest low task
+	m.Enqueue(&scheduler.TaskInfo{TaskId: "low-1"}, PriorityLow)
+	m.Enqueue(&scheduler.TaskInfo{TaskId: "low-2"}, PriorityLow)
+	if !m.Enqueue(&scheduler.TaskInfo{TaskId: "urgent"}, PriorityUrgent) {
+		t.Fatal("urgent arrival should evict a low task and be accepted")
+	}
+	for task, _ := m.Dequeue(); task != nil; task, _ = m.Dequeue() {
+	}
+
+	// rejection: only urgent tasks are queued, nothing may be evicted
+	m.Enqueue(&scheduler.TaskInfo{TaskId: "urgent-a"}, PriorityUrgent)
+	m.Enqueue(&scheduler.TaskInfo{TaskId: "urgent-b"}, PriorityUrgent)
+	if m.Enqueue(&scheduler.TaskInfo{TaskId: "urgent-c"}, PriorityUrgent) {
+		t.Fatal("queue of urgent tasks must reject instead of evicting")
+	}
+	// expiry: both remaining items outlive maxWaitTime
+	time.Sleep(40 * time.Millisecond)
+	m.cleanupExpiredTasks()
+	// stop: whatever is still queued comes back
+	m.Enqueue(&scheduler.TaskInfo{TaskId: "late"}, PriorityNormal)
+	m.Stop()
+
+	mu.Lock()
+	defer mu.Unlock()
+	want := []dropped{
+		{&scheduler.TaskInfo{TaskId: "low-2"}, "evicted"},
+		{&scheduler.TaskInfo{TaskId: "urgent-a"}, "expired"},
+		{&scheduler.TaskInfo{TaskId: "urgent-b"}, "expired"},
+		{&scheduler.TaskInfo{TaskId: "late"}, "stopped"},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("dropped = %+v, want %+v", got, want)
+	}
+	for i := range want {
+		if got[i].task.TaskId != want[i].task.TaskId || got[i].reason != want[i].reason {
+			t.Fatalf("dropped[%d] = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+	if m.Size() != 0 {
+		t.Fatalf("stopped queue must be empty, size %d", m.Size())
+	}
+}
+
+// requeueDroppedTask is the worker-side sink of the queue callback: an exact
+// requeue releases local ownership, a failed one keeps it for lease recovery.
+func TestWorkerRequeueDroppedTask(t *testing.T) {
+	newWorker := func(requeueErr error) (*Worker, *int) {
+		calls := 0
+		w := &Worker{logger: NewWorkerLoggerLocal("fixture"), schedClient: &SchedulerClient{}}
+		w.requeueLeasedTask = func(_ context.Context, got *scheduler.TaskInfo) error {
+			calls++
+			if got.TaskId != "t-1" || got.LeaseToken != "lease-1" {
+				t.Errorf("requeue must carry the exact leased task, got %+v", got)
+			}
+			return requeueErr
+		}
+		return w, &calls
+	}
+	newTask := func() *scheduler.TaskInfo {
+		return &scheduler.TaskInfo{TaskId: "t-1", MainTaskId: "m-1", DispatchGeneration: "g-1", LeaseToken: "lease-1"}
+	}
+
+	w, calls := newWorker(nil)
+	task := newTask()
+	w.registerOwnedTask(task)
+	w.requeueDroppedTask(task, "evicted")
+	if *calls != 1 || w.ownsExactTask(task) {
+		t.Fatalf("successful requeue: calls=%d owned=%v", *calls, w.ownsExactTask(task))
+	}
+
+	w, calls = newWorker(errors.New("scheduler unavailable"))
+	task = newTask()
+	w.registerOwnedTask(task)
+	w.requeueDroppedTask(task, "stopped")
+	if *calls != 1 || !w.ownsExactTask(task) {
+		t.Fatalf("failed requeue must keep local ownership: calls=%d owned=%v", *calls, w.ownsExactTask(task))
+	}
+
+	w, calls = newWorker(nil)
+	w.requeueDroppedTask(nil, "evicted")
+	if *calls != 0 {
+		t.Fatal("nil task must not reach the scheduler")
+	}
+}
+
 // TestWorkerSubmitTaskWithQueueEnabled 验证启用 taskQueue 时 SubmitTask 走优先级入队
 func TestWorkerSubmitTaskWithQueueEnabled(t *testing.T) {
 	w := &Worker{
@@ -162,35 +271,66 @@ func TestWorkerSubmitTaskWithChannelFallback(t *testing.T) {
 	}
 }
 
-// TestWorkerPullTaskSlotCheckWithQueue 验证启用 taskQueue 时 pendingCount 槽位检查
+// Observe the actual admission decision. Recomputing capacity here missed
+// the case where a consumer had taken a task but had not finished it.
 func TestWorkerPullTaskSlotCheckWithQueue(t *testing.T) {
-	w := &Worker{
-		config: WorkerConfig{
-			Name:                   "test",
-			Concurrency:            2,
-			EnableTaskQueueManager: true,
-		},
-		logger:    NewWorkerLoggerLocal("test"),
-		taskChan:  make(chan *scheduler.TaskInfo, 2),
-		stopChan:  make(chan struct{}),
-		taskQueue: NewTaskQueueManager(10, 5*time.Minute),
+	for _, mode := range []string{"channel", "queue"} {
+		exercise := func(t *testing.T) {
+			rt := &failingTransport{}
+			client := NewWorkerHTTPClient("http://worker.invalid", "", "fixture")
+			client.httpClient.Transport = rt
+			w := &Worker{
+				ctx:          t.Context(),
+				config:       WorkerConfig{Concurrency: 2},
+				logger:       NewWorkerLoggerLocal("fixture"),
+				httpClient:   client,
+				taskChan:     make(chan *scheduler.TaskInfo, 2),
+				taskStarted:  3,
+				taskExecuted: 2,
+			}
+			task := &scheduler.TaskInfo{TaskId: "queued"}
+			if mode == "queue" {
+				w.taskQueue = NewTaskQueueManager(10, 5*time.Minute)
+				w.taskQueue.Enqueue(task, PriorityNormal)
+			} else {
+				w.taskChan <- task
+			}
+			if w.pullTask() || rt.calls != 0 {
+				t.Fatal("polled while one task was running and another was queued")
+			}
+			w.taskExecuted++
+			if w.pullTask() || rt.calls == 0 {
+				t.Fatal("did not reach the fake transport after capacity was released")
+			}
+		}
+		t.Run(mode, func(t *testing.T) { synctest.Test(t, exercise) })
 	}
+}
 
-	// 填满 taskQueue（达到 Concurrency 上限）
-	w.taskQueue.Enqueue(&scheduler.TaskInfo{TaskId: "t1"}, PriorityNormal)
-	w.taskQueue.Enqueue(&scheduler.TaskInfo{TaskId: "t2"}, PriorityNormal)
-
-	// 此时 pendingCount=2，应达到上限
-	pendingCount := len(w.taskChan) + w.taskQueue.Size()
-	assert.Equal(t, 2, pendingCount)
-	assert.True(t, pendingCount >= w.config.Concurrency)
-
-	// 出队一个后应有余量
-	w.taskQueue.Dequeue()
-	pendingCount = len(w.taskChan) + w.taskQueue.Size()
-
-	assert.Equal(t, 1, pendingCount)
-	assert.False(t, pendingCount >= w.config.Concurrency)
+func TestWorkerPullTaskSlotDuringResize(t *testing.T) {
+	// Keep all slots occupied. This exercises the concurrency read without
+	// starting executors, opening a socket or relying on retry timing.
+	w := &Worker{
+		config:   WorkerConfig{Concurrency: 1},
+		taskChan: make(chan *scheduler.TaskInfo, 2),
+	}
+	w.taskChan <- &scheduler.TaskInfo{}
+	w.taskChan <- &scheduler.TaskInfo{}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := range 128 {
+			w.mu.Lock()
+			w.config.Concurrency = 1 + i%2
+			w.mu.Unlock()
+		}
+	}()
+	for range 128 {
+		if w.pullTask() {
+			t.Error("accepted work while all slots were occupied")
+		}
+	}
+	<-done
 }
 
 // TestWorkerTaskSourceLabel 验证 taskSource 返回正确的来源标签

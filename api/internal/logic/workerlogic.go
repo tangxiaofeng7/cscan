@@ -4,18 +4,30 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
 	"cscan/api/internal/svc"
 	"cscan/api/internal/types"
+	"cscan/internal/workerkey"
 
+	"github.com/redis/go-redis/v9"
 	"github.com/zeromicro/go-zero/core/logx"
 )
 
 const (
 	workerOnlineThreshold = 45 * time.Second
 )
+
+// 直连 Redis 的 Worker 可能与 API 不在同一时区，旧心跳只提供本地时间。
+func workerSampleTime(sampledAt, updateTime string) time.Time {
+	if sampled, err := time.Parse(time.RFC3339, sampledAt); err == nil {
+		return sampled
+	}
+	sampled, _ := time.ParseInLocation(time.DateTime, updateTime, time.Local)
+	return sampled
+}
 
 type WorkerListLogic struct {
 	logx.Logger
@@ -41,6 +53,7 @@ type WorkerStatus struct {
 	Concurrency        int             `json:"concurrency"`
 	RunningTasks       int             `json:"runningTasks"`
 	UpdateTime         string          `json:"updateTime"`
+	SampledAt          string          `json:"sampledAt"`
 	Tools              map[string]bool `json:"tools"`
 }
 
@@ -49,7 +62,12 @@ func (l *WorkerListLogic) WorkerList() (resp *types.WorkerListResp, err error) {
 
 	// 异步通知所有Worker上报最新状态（fire-and-forget，不阻塞响应）
 	go rdb.Publish(context.Background(), "cscan:worker:query", "refresh")
+	return l.StoredWorkerList()
+}
 
+// StoredWorkerList reads cached status without publishing a worker refresh.
+func (l *WorkerListLogic) StoredWorkerList() (*types.WorkerListResp, error) {
+	rdb := l.svcCtx.RedisClient
 	// 直接从Redis获取Worker状态（使用 SCAN 避免 KEYS 阻塞 Redis 单线程）
 	var keys []string
 	var cursor uint64
@@ -67,11 +85,7 @@ func (l *WorkerListLogic) WorkerList() (resp *types.WorkerListResp, err error) {
 
 	list := make([]types.Worker, 0, len(keys))
 	for _, key := range keys {
-		// 跳过非Worker状态的键（如 cscan:worker:control:*, cscan:worker:install_key 等）
-		if key == "cscan:worker:install_key" ||
-			strings.Contains(key, ":instance:") ||
-			strings.Contains(key, ":control:") ||
-			strings.Contains(key, ":register:") {
+		if !workerkey.ValidName(strings.TrimPrefix(key, "cscan:worker:")) {
 			continue
 		}
 
@@ -85,28 +99,27 @@ func (l *WorkerListLogic) WorkerList() (resp *types.WorkerListResp, err error) {
 			continue
 		}
 
-		// 如果 WorkerName 为空，跳过
-		if status.WorkerName == "" {
+		// 名称也用于选择记录，私密名称不能用脱敏占位符替换后交给页面。
+		if !workerkey.ValidName(status.WorkerName) || !publicSettingText(status.WorkerName) {
 			continue
+		}
+		if !publicSettingText(status.IP) {
+			status.IP = ""
+		}
+		if !publicSettingText(status.UpdateTime) {
+			status.UpdateTime = ""
+		}
+		for name := range status.Tools {
+			if !publicSettingText(name) {
+				delete(status.Tools, name)
+			}
 		}
 
 		// 根据最后更新时间判断在线状态
 		// 心跳间隔30秒，如果45秒内有更新则认为在线
 		workerStatus := "offline"
-		if status.UpdateTime != "" {
-			loc := time.Local
-			updateTime, err := time.ParseInLocation("2006-01-02 15:04:05", status.UpdateTime, loc)
-			if err == nil {
-				elapsed := time.Since(updateTime)
-				l.Logger.Infof("Worker %s: updateTime=%s, elapsed=%v", status.WorkerName, status.UpdateTime, elapsed)
-				if elapsed < workerOnlineThreshold {
-					workerStatus = "running"
-				}
-			} else {
-				l.Logger.Errorf("Parse time error for worker %s: %v, updateTime=%s", status.WorkerName, err, status.UpdateTime)
-			}
-		} else {
-			l.Logger.Infof("Worker %s has empty updateTime", status.WorkerName)
+		if time.Since(workerSampleTime(status.SampledAt, status.UpdateTime)) < workerOnlineThreshold {
+			workerStatus = "running"
 		}
 
 		// 计算正在执行的任务数
@@ -138,6 +151,7 @@ func (l *WorkerListLogic) WorkerList() (resp *types.WorkerListResp, err error) {
 		})
 	}
 
+	sort.Slice(list, func(i, j int) bool { return list[i].Name < list[j].Name })
 	return &types.WorkerListResp{
 		Code: 0,
 		Msg:  "success",
@@ -192,8 +206,8 @@ func NewWorkerRestartLogic(ctx context.Context, svcCtx *svc.ServiceContext) *Wor
 }
 
 func (l *WorkerRestartLogic) WorkerRestart(req *types.WorkerRestartReq) (resp *types.WorkerRestartResp, err error) {
-	if req.Name == "" {
-		return &types.WorkerRestartResp{Code: 400, Msg: "Worker名称不能为空"}, nil
+	if !workerkey.ValidName(req.Name) {
+		return &types.WorkerRestartResp{Code: 400, Msg: "节点名称无效"}, nil
 	}
 
 	rdb := l.svcCtx.RedisClient
@@ -201,6 +215,9 @@ func (l *WorkerRestartLogic) WorkerRestart(req *types.WorkerRestartReq) (resp *t
 	// 检查Worker是否存在
 	workerKey := fmt.Sprintf("cscan:worker:%s", req.Name)
 	_, err = rdb.Get(l.ctx, workerKey).Result()
+	if err != nil && err != redis.Nil {
+		return &types.WorkerRestartResp{Code: 503, Msg: "无法读取节点状态"}, nil
+	}
 	if err != nil {
 		return &types.WorkerRestartResp{Code: 404, Msg: "Worker不存在或已离线"}, nil
 	}
@@ -239,8 +256,8 @@ func NewWorkerSetConcurrencyLogic(ctx context.Context, svcCtx *svc.ServiceContex
 }
 
 func (l *WorkerSetConcurrencyLogic) WorkerSetConcurrency(req *types.WorkerSetConcurrencyReq) (resp *types.WorkerSetConcurrencyResp, err error) {
-	if req.Name == "" {
-		return &types.WorkerSetConcurrencyResp{Code: 400, Msg: "Worker名称不能为空"}, nil
+	if !workerkey.ValidName(req.Name) {
+		return &types.WorkerSetConcurrencyResp{Code: 400, Msg: "节点名称无效"}, nil
 	}
 
 	if req.Concurrency < 1 || req.Concurrency > 100 {
@@ -252,6 +269,9 @@ func (l *WorkerSetConcurrencyLogic) WorkerSetConcurrency(req *types.WorkerSetCon
 	// 检查Worker是否存在
 	workerKey := fmt.Sprintf("cscan:worker:%s", req.Name)
 	_, err = rdb.Get(l.ctx, workerKey).Result()
+	if err != nil && err != redis.Nil {
+		return &types.WorkerSetConcurrencyResp{Code: 503, Msg: "无法读取节点状态"}, nil
+	}
 	if err != nil {
 		return &types.WorkerSetConcurrencyResp{Code: 404, Msg: "Worker不存在或已离线"}, nil
 	}

@@ -24,7 +24,7 @@ func (w *Worker) saveAssetResultWithFallback(ctx context.Context, mainTaskID, or
 		kind:       asyncWriteAssets,
 		mainTaskID: mainTaskID,
 		orgID:      orgID,
-		assets:     assets,
+		assets:     cloneAssets(assets),
 	}) {
 		return nil
 	}

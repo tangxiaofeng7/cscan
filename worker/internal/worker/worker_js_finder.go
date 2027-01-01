@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -10,10 +11,13 @@ import (
 	"cscan/internal/scheduler"
 )
 
-func (w *Worker) executeJSFinder(ctx context.Context, task *scheduler.TaskInfo, assets []*scanner.Asset, config *scheduler.JSFinderConfig, orgId string) []*scanner.JSFinderResult {
+// executeJSFinder returns the findings so far and the phase error, if any. Findings are
+// streamed as targets finish, so a timeout still yields partial results.
+func (w *Worker) executeJSFinder(ctx context.Context, task *scheduler.TaskInfo, assets []*scanner.Asset, config *scheduler.JSFinderConfig, cfg *model.JSFinderConfig, orgId string) (found []*scanner.JSFinderResult, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			w.taskLog(task.TaskId, LevelError, "JSFinder panic recovered: %v, stack: %s", r, string(getStackTrace()))
+			found, err = nil, fmt.Errorf("js scan panic: %v", r)
 		}
 	}()
 
@@ -26,20 +30,7 @@ func (w *Worker) executeJSFinder(ctx context.Context, task *scheduler.TaskInfo, 
 
 	if len(httpAssets) == 0 {
 		w.taskLog(task.TaskId, LevelInfo, "JSFinder: skipped (no HTTP assets)")
-		return nil
-	}
-
-	// 读取 4 份清单（高危路由 / 鉴权关键词 / 敏感数据关键词 / 域名黑名单）。
-	// 直连 MongoDB 读取（与结果直写同架构），不走 HTTP：HTTP 路径受 install key
-	// 认证约束，dev 模式密钥未配置或密钥轮换后未同步都会导致 401 中断任务。
-	// 模型层在配置文档不存在时返回内置默认值；读取失败时同样兜底默认值，不阻断任务。
-	cfg := model.NewDefaultJSFinderConfig()
-	if w.mongoDB == nil {
-		w.taskLog(task.TaskId, LevelWarn, "JSFinder: mongo direct connection unavailable, using built-in config defaults")
-	} else if loaded, err := model.NewJSFinderConfigModel(w.mongoDB).Get(ctx); err != nil {
-		w.taskLog(task.TaskId, LevelWarn, "JSFinder: load config from MongoDB failed: %v, using built-in defaults", err)
-	} else {
-		cfg = loaded
+		return nil, nil
 	}
 
 	threads := config.Threads
@@ -61,7 +52,7 @@ func (w *Worker) executeJSFinder(ctx context.Context, task *scheduler.TaskInfo, 
 	jsScanner, ok := w.scanners["jsfinder"]
 	if !ok {
 		w.taskLog(task.TaskId, LevelError, "JSFinder: scanner not found")
-		return nil
+		return nil, errors.New("js scan: scanner not available")
 	}
 
 	opts := &scanner.JSFinderOptions{
@@ -120,23 +111,38 @@ func (w *Worker) executeJSFinder(ctx context.Context, task *scheduler.TaskInfo, 
 		OnProgress: w.makeOnProgress(task, "JSFinder扫描"),
 	})
 
-	if ctx.Err() != nil || jsCtx.Err() != nil || w.checkTaskControl(ctx, task) == "STOP" {
-		w.taskLog(task.TaskId, LevelInfo, "JSFinder: task stopped or timed out")
-		return nil
+	// 检查是否被停止
+	if ctx.Err() == context.Canceled || w.checkTaskControl(ctx, task) == "STOP" {
+		w.taskLog(task.TaskId, LevelInfo, "JSFinder: task stopped")
+		return nil, nil
+	}
+
+	partial := result != nil && len(result.JSFinderResults) > 0
+
+	// 检查是否超时：已流式保存的结果保留，剩余目标计入超时
+	if jsCtx.Err() == context.DeadlineExceeded {
+		w.taskLog(task.TaskId, LevelWarn, "JSFinder: timed out after %ds, using partial results", jsTotalTimeout)
+		if partial {
+			return result.JSFinderResults, jsCtx.Err()
+		}
+		return nil, jsCtx.Err()
 	}
 
 	if err != nil {
 		w.taskLog(task.TaskId, LevelError, "JSFinder error: %v", err)
-		return nil
+		if partial {
+			return result.JSFinderResults, err
+		}
+		return nil, err
 	}
 
-	if result == nil || len(result.JSFinderResults) == 0 {
+	if !partial {
 		w.taskLog(task.TaskId, LevelInfo, "JSFinder: no findings")
-		return nil
+		return nil, nil
 	}
 
 	w.taskLog(task.TaskId, LevelInfo, "JSFinder: completed, found %d findings", len(result.JSFinderResults))
-	return result.JSFinderResults
+	return result.JSFinderResults, nil
 }
 
 // parseStatusCode 解析状态码字符串为整数

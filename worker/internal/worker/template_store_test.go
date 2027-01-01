@@ -112,7 +112,7 @@ func TestTemplateStoreCleanupOrphansAndIndexRoundtrip(t *testing.T) {
 	}
 
 	// 索引落盘 + 重启加载 roundtrip
-	s.persistIndex(TemplateFingerprint{NucleiTotal: 3, NucleiEnabled: 2})
+	s.persistIndex(TemplateFingerprint{NucleiTotal: 3, NucleiEnabled: 2}, s.entries)
 	s2 := NewTemplateStore(s.baseDir, nil)
 	if !s2.loadedFromDisk || len(s2.entries) != 3 || s2.fp.NucleiTotal != 3 {
 		t.Fatalf("index roundtrip failed: loaded=%v entries=%d", s2.loadedFromDisk, len(s2.entries))

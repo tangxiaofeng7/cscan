@@ -7,28 +7,46 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 
 	"cscan/api/internal/logic"
 	"cscan/api/internal/svc"
 	"cscan/api/internal/types"
+	"cscan/pkg/response"
 
 	"github.com/zeromicro/go-zero/rest/httpx"
 )
 
 // WorkerInstallCommandHandler 获取Worker安装命令
 func WorkerInstallCommandHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
+	return installMetadataHandler(svcCtx, os.Stat)
+}
+
+func installMetadataHandler(svcCtx *svc.ServiceContext, stat func(string) (os.FileInfo, error)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.WorkerInstallCommandReq
 		if err := httpx.Parse(r, &req); err != nil {
-			httpx.ErrorCtx(r.Context(), w, err)
+			http.Error(w, "请求参数格式错误", http.StatusBadRequest)
 			return
 		}
 
 		l := logic.NewWorkerInstallLogic(r.Context(), svcCtx)
 		resp, err := l.GetInstallCommand(&req)
 		if err != nil {
-			httpx.ErrorCtx(r.Context(), w, err)
+			http.Error(w, "无法获取安装信息", http.StatusBadRequest)
 		} else {
+			// Legacy links omit the architecture. Use the download handler's
+			// lookup so an absent optional file is never advertised.
+			if resp.Code == 0 {
+				if _, path := workerDownloadFile("linux", runtime.GOARCH, stat); path == "" {
+					delete(resp.Commands, "linux")
+					delete(resp.Commands, "linux_daemon")
+				}
+				if _, path := workerDownloadFile("windows", runtime.GOARCH, stat); path == "" {
+					delete(resp.Commands, "windows")
+					delete(resp.Commands, "windows_cmd")
+				}
+			}
 			httpx.OkJsonCtx(r.Context(), w, resp)
 		}
 	}
@@ -40,7 +58,7 @@ func WorkerRefreshKeyHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 		l := logic.NewWorkerInstallLogic(r.Context(), svcCtx)
 		resp, err := l.RefreshInstallKey()
 		if err != nil {
-			httpx.ErrorCtx(r.Context(), w, err)
+			http.Error(w, "无法确认密钥刷新结果", http.StatusBadRequest)
 		} else {
 			httpx.OkJsonCtx(r.Context(), w, resp)
 		}
@@ -52,18 +70,49 @@ func WorkerValidateKeyHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.WorkerValidateKeyReq
 		if err := httpx.Parse(r, &req); err != nil {
-			httpx.ErrorCtx(r.Context(), w, err)
+			response.StatusError(w, http.StatusBadRequest, "节点验证参数格式错误")
 			return
 		}
 
 		l := logic.NewWorkerInstallLogic(r.Context(), svcCtx)
 		resp, err := l.ValidateInstallKey(&req)
 		if err != nil {
-			httpx.ErrorCtx(r.Context(), w, err)
+			http.Error(w, "无法验证密钥", http.StatusBadRequest)
 		} else {
 			httpx.OkJsonCtx(r.Context(), w, resp)
 		}
 	}
+}
+
+func workerDownloadFile(osType, arch string, stat func(string) (os.FileInfo, error)) (string, string) {
+	// Both values are platform names, never path components supplied by a client.
+	if !validPlatformName(osType) || !validPlatformName(arch) {
+		return "", ""
+	}
+	filename := "cscan-worker"
+	if osType == "windows" {
+		filename = "cscan-worker.exe"
+	}
+	for _, path := range []string{
+		filepath.Join("bin", osType+"_"+arch, filename),
+		filepath.Join("bin", filename),
+		filename,
+		filepath.Join("/app", filename),
+	} {
+		if info, err := stat(path); err == nil {
+			if info.Mode().IsRegular() {
+				return filename, path
+			}
+			break
+		}
+	}
+	return filename, ""
+}
+
+func validPlatformName(value string) bool {
+	return len(value) > 0 && len(value) <= 32 && strings.IndexFunc(value, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '_')
+	}) < 0
 }
 
 // WorkerDownloadHandler Worker二进制下载
@@ -81,49 +130,24 @@ func WorkerDownloadHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 			arch = runtime.GOARCH
 		}
 
-		// 构建文件名
-		filename := "cscan-worker"
-		if osType == "windows" {
-			filename = "cscan-worker.exe"
-		}
-
-		// 构建二进制文件路径
-		// 支持多种路径：
-		// 1. ./bin/{os}_{arch}/cscan-worker
-		// 2. ./cscan-worker (当前目录)
-		// 3. /app/cscan-worker (Docker环境)
-		var binaryPath string
-		possiblePaths := []string{
-			filepath.Join("bin", osType+"_"+arch, filename),
-			filepath.Join("bin", filename),
-			filename,
-			filepath.Join("/app", filename),
-		}
-
-		for _, p := range possiblePaths {
-			if _, err := os.Stat(p); err == nil {
-				binaryPath = p
-				break
-			}
-		}
-
+		filename, binaryPath := workerDownloadFile(osType, arch, os.Stat)
 		if binaryPath == "" {
-			http.Error(w, "Worker binary not found for "+osType+"_"+arch, http.StatusNotFound)
+			http.Error(w, "Worker binary not found", http.StatusNotFound)
 			return
 		}
 
 		// 打开文件
 		file, err := os.Open(binaryPath)
 		if err != nil {
-			http.Error(w, "Failed to open binary: "+err.Error(), http.StatusInternalServerError)
+			http.Error(w, "Failed to open binary", http.StatusInternalServerError)
 			return
 		}
 		defer file.Close()
 
 		// 获取文件信息
 		fileInfo, err := file.Stat()
-		if err != nil {
-			http.Error(w, "Failed to get file info: "+err.Error(), http.StatusInternalServerError)
+		if err != nil || !fileInfo.Mode().IsRegular() {
+			http.Error(w, "Failed to get binary metadata", http.StatusInternalServerError)
 			return
 		}
 

@@ -4,12 +4,16 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
 	"cscan/api/internal/svc"
 	"cscan/api/internal/types"
+	"cscan/internal/workerkey"
 
+	"github.com/redis/go-redis/v9"
 	"github.com/zeromicro/go-zero/core/logx"
 )
 
@@ -41,32 +45,48 @@ func generateInstallKey() string {
 	return hex.EncodeToString(bytes)[:16]
 }
 
-// GetInstallCommand 获取Worker安装命令
-// Worker 现在采用单端口通信架构，只需连接 API 服务端口
-func (l *WorkerInstallLogic) GetInstallCommand(req *types.WorkerInstallCommandReq) (*types.WorkerInstallCommandResp, error) {
-	rdb := l.svcCtx.RedisClient
+const workerInstallKey = "cscan:worker:install_key"
 
-	// 获取或生成安装密钥
-	installKeyKey := "cscan:worker:install_key"
-	installKey, err := rdb.Get(l.ctx, installKeyKey).Result()
+// 只有确认键不存在时允许首次创建。并发创建时读取首个写入的值，不能隐式轮换。
+func (l *WorkerInstallLogic) loadInstallKey() (string, error) {
+	rdb := l.svcCtx.RedisClient
+	key, err := rdb.Get(l.ctx, workerInstallKey).Result()
+	if !errors.Is(err, redis.Nil) {
+		return key, err
+	}
+	key = generateInstallKey()
+	created, err := rdb.SetNX(l.ctx, workerInstallKey, key, 0).Result()
+	if err != nil {
+		return "", err
+	}
+	if !created {
+		return rdb.Get(l.ctx, workerInstallKey).Result()
+	}
+	l.Logger.Info("[WorkerInstall] Generated new install key")
+	return key, nil
+}
+
+// GetInstallCommand 获取Worker安装命令
+func (l *WorkerInstallLogic) GetInstallCommand(req *types.WorkerInstallCommandReq) (*types.WorkerInstallCommandResp, error) {
+	installKey, err := l.loadInstallKey()
 	if err != nil || installKey == "" {
-		// 生成新的安装密钥
-		installKey = generateInstallKey()
-		// 保存到Redis，永不过期（可以通过重新生成来更新）
-		rdb.Set(l.ctx, installKeyKey, installKey, 0)
-		l.Logger.Infof("[WorkerInstall] Generated new install key: %s", installKey)
+		return &types.WorkerInstallCommandResp{Code: 503, Msg: "无法获取有效的安装密钥"}, nil
 	}
 
 	// 构建API服务地址
 	// 优先使用请求参数中的主机名，端口始终使用配置中的 API 端口
 	serverAddr := req.ServerAddr
-	// 移除 serverAddr 中的协议前缀，统一处理
+	// 移除 serverAddr 中的协议前缀，统一处理；https 入口经反代提供 TLS，下载地址沿用该协议
+	scheme := "http"
 	serverAddrClean := serverAddr
 	if len(serverAddrClean) > 8 && serverAddrClean[:8] == "https://" {
 		serverAddrClean = serverAddrClean[8:]
+		scheme = "https"
 	} else if len(serverAddrClean) > 7 && serverAddrClean[:7] == "http://" {
 		serverAddrClean = serverAddrClean[7:]
 	}
+	// Worker 默认拒绝明文传输安装密钥；非 TLS 地址必须随命令显式放行
+	allowPlaintext := scheme == "http"
 
 	// 从配置中获取 API 服务端口
 	apiPort := l.svcCtx.Config.Port
@@ -97,28 +117,34 @@ func (l *WorkerInstallLogic) GetInstallCommand(req *types.WorkerInstallCommandRe
 	// 生成各平台的安装命令（单端口通信，只需 -k 和 -s 参数）
 	commands := make(map[string]string)
 
+	// Worker 默认拒绝经明文连接传输安装密钥，命令须显式放行（与 worker.ResolveServerAddr 一致）
+	linuxEnv, psEnv, cmdEnv := "", "", ""
+	if allowPlaintext {
+		linuxEnv, psEnv, cmdEnv = "CSCAN_ALLOW_PLAINTEXT=1 ", `$env:CSCAN_ALLOW_PLAINTEXT="1"; `, "set CSCAN_ALLOW_PLAINTEXT=1 && "
+	}
+
 	// Linux安装命令
 	commands["linux"] = fmt.Sprintf(
-		`curl -fsSL http://%s/api/v1/worker/download?os=linux -o cscan-worker && chmod +x cscan-worker && ./cscan-worker -k %s -s %s`,
-		serverAddrClean, installKey, serverAddrClean,
+		`curl -fsSL %s://%s/api/v1/worker/download?os=linux -o cscan-worker && chmod +x cscan-worker && %s./cscan-worker -k %s -s %s`,
+		scheme, serverAddrClean, linuxEnv, installKey, serverAddrClean,
 	)
 
 	// Linux一键安装（后台运行）
 	commands["linux_daemon"] = fmt.Sprintf(
-		`curl -fsSL http://%s/api/v1/worker/download?os=linux -o cscan-worker && chmod +x cscan-worker && nohup ./cscan-worker -k %s -s %s > /dev/null 2>&1 &`,
-		serverAddrClean, installKey, serverAddrClean,
+		`curl -fsSL %s://%s/api/v1/worker/download?os=linux -o cscan-worker && chmod +x cscan-worker && %snohup ./cscan-worker -k %s -s %s > /dev/null 2>&1 &`,
+		scheme, serverAddrClean, linuxEnv, installKey, serverAddrClean,
 	)
 
 	// Windows安装命令（PowerShell）
 	commands["windows"] = fmt.Sprintf(
-		`Invoke-WebRequest -Uri "http://%s/api/v1/worker/download?os=windows" -OutFile cscan-worker.exe; .\cscan-worker.exe -k %s -s %s`,
-		serverAddrClean, installKey, serverAddrClean,
+		`Invoke-WebRequest -Uri "%s://%s/api/v1/worker/download?os=windows" -OutFile cscan-worker.exe; %s.\cscan-worker.exe -k %s -s %s`,
+		scheme, serverAddrClean, psEnv, installKey, serverAddrClean,
 	)
 
 	// Windows安装命令（CMD + certutil）
 	commands["windows_cmd"] = fmt.Sprintf(
-		`certutil -urlcache -split -f http://%s/api/v1/worker/download?os=windows cscan-worker.exe && cscan-worker.exe -k %s -s %s`,
-		serverAddrClean, installKey, serverAddrClean,
+		`certutil -urlcache -split -f %s://%s/api/v1/worker/download?os=windows cscan-worker.exe && %scscan-worker.exe -k %s -s %s`,
+		scheme, serverAddrClean, cmdEnv, installKey, serverAddrClean,
 	)
 
 	// // macOS安装命令
@@ -140,15 +166,16 @@ func (l *WorkerInstallLogic) GetInstallCommand(req *types.WorkerInstallCommandRe
 	}
 
 	return &types.WorkerInstallCommandResp{
-		Code:          0,
-		Msg:           "success",
-		InstallKey:    installKey,
-		ServerAddr:    serverAddrClean,
-		RpcAddr:       "", // 已废弃，Worker 不再直接连接 RPC
-		RedisAddr:     redisAddr,
-		RedisPassword: l.svcCtx.Config.Redis.Pass,
-		MongoUri:      mongoURI,
-		Commands:      commands,
+		Code:           0,
+		Msg:            "success",
+		InstallKey:     installKey,
+		ServerAddr:     serverAddrClean,
+		AllowPlaintext: allowPlaintext, // 前端据此在环境变量命令中补充 CSCAN_ALLOW_PLAINTEXT=1
+		RpcAddr:        "",             // 已废弃，Worker 不再直接连接 RPC
+		RedisAddr:      redisAddr,
+		RedisPassword:  l.svcCtx.Config.Redis.Pass,
+		MongoUri:       mongoURI,
+		Commands:       commands,
 	}, nil
 }
 
@@ -160,10 +187,11 @@ func (l *WorkerInstallLogic) RefreshInstallKey() (*types.WorkerRefreshKeyResp, e
 	newKey := generateInstallKey()
 
 	// 保存到Redis
-	installKeyKey := "cscan:worker:install_key"
-	rdb.Set(l.ctx, installKeyKey, newKey, 0)
+	if err := rdb.Set(l.ctx, workerInstallKey, newKey, 0).Err(); err != nil {
+		return &types.WorkerRefreshKeyResp{Code: 503, Msg: "安装密钥刷新失败"}, nil
+	}
 
-	l.Logger.Infof("[WorkerInstall] Refreshed install key: %s", newKey)
+	l.Logger.Info("[WorkerInstall] Refreshed install key")
 
 	return &types.WorkerRefreshKeyResp{
 		Code:       0,
@@ -185,7 +213,7 @@ func (l *WorkerInstallLogic) ValidateInstallKey(req *types.WorkerValidateKeyReq)
 		}, nil
 	}
 	if !valid {
-		l.Logger.Errorf("[WorkerInstall] Invalid install key attempt: %s", req.InstallKey)
+		l.Logger.Error("[WorkerInstall] Invalid install key attempt")
 		return &types.WorkerValidateKeyResp{
 			Code:  401,
 			Msg:   "安装密钥无效",
@@ -193,11 +221,19 @@ func (l *WorkerInstallLogic) ValidateInstallKey(req *types.WorkerValidateKeyReq)
 		}, nil
 	}
 
+	if !workerkey.ValidName(req.WorkerName) {
+		return &types.WorkerValidateKeyResp{Code: 400, Msg: "节点名称无效"}, nil
+	}
+
 	// 记录Worker注册信息
-	workerInfo := fmt.Sprintf(`{"ip":"%s","os":"%s","arch":"%s","registerTime":"%s"}`,
-		req.WorkerIP, req.WorkerOS, req.WorkerArch, time.Now().Format("2006-01-02 15:04:05"))
+	workerInfo, err := json.Marshal(map[string]string{
+		"ip": req.WorkerIP, "os": req.WorkerOS, "arch": req.WorkerArch,
+		"registerTime": time.Now().Format("2006-01-02 15:04:05"),
+	})
 	registerKey := fmt.Sprintf("cscan:worker:register:%s", req.WorkerName)
-	l.svcCtx.RedisClient.Set(l.ctx, registerKey, workerInfo, 24*time.Hour)
+	if err != nil || l.svcCtx.RedisClient.Set(l.ctx, registerKey, workerInfo, 24*time.Hour).Err() != nil {
+		return &types.WorkerValidateKeyResp{Code: 503, Msg: "节点注册信息保存失败"}, nil
+	}
 
 	l.Logger.Infof("[WorkerInstall] Worker registered: name=%s, ip=%s, os=%s, arch=%s",
 		req.WorkerName, req.WorkerIP, req.WorkerOS, req.WorkerArch)

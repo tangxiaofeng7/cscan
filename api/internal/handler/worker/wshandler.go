@@ -77,32 +77,50 @@ func (wc *WorkerConnection) GetWorkerName() string {
 	return wc.workerName
 }
 
-// SetWorkerName 设置Worker名称（并发安全），供 RenameConnection 等场景使用
-func (wc *WorkerConnection) SetWorkerName(name string) {
-	wc.mu.Lock()
-	wc.workerName = name
-	wc.mu.Unlock()
-}
-
 // Send 发送消息到Worker
 func (wc *WorkerConnection) Send(msg *WSMessage) error {
+	if wc.isClosed() {
+		return ErrConnectionClosed
+	}
 	data, err := json.Marshal(msg)
 	if err != nil {
 		return err
 	}
+	// Encoding can overlap shutdown. Serialize only the final check and
+	// non-blocking enqueue with Close, never a socket write.
+	wc.mu.RLock()
+	defer wc.mu.RUnlock()
+	return wc.enqueueLocked(data)
+}
+
+// Caller holds wc.mu for reading or writing.
+func (wc *WorkerConnection) enqueueLocked(data []byte) error {
+	if wc.isClosed() {
+		return ErrConnectionClosed
+	}
 	select {
 	case wc.sendChan <- data:
 		return nil
-	case <-wc.closeChan:
-		return ErrConnectionClosed
 	default:
 		return ErrSendBufferFull
 	}
 }
 
+func (wc *WorkerConnection) renameIfOpen(name string, notice []byte) bool {
+	wc.mu.Lock()
+	defer wc.mu.Unlock()
+	if wc.isClosed() || (notice != nil && wc.enqueueLocked(notice) != nil) {
+		return false
+	}
+	wc.workerName = name
+	return true
+}
+
 // Close 关闭连接
 func (wc *WorkerConnection) Close() {
 	wc.closeOnce.Do(func() {
+		wc.mu.Lock()
+		defer wc.mu.Unlock()
 		close(wc.closeChan)
 	})
 }
@@ -137,8 +155,11 @@ func (wc *WorkerConnection) GetLastPing() time.Time {
 
 // WorkerWSHandler WebSocket处理器
 type WorkerWSHandler struct {
-	svcCtx      *svc.ServiceContext
-	connections sync.Map // workerName -> *WorkerConnection
+	svcCtx *svc.ServiceContext
+
+	// Rename updates two keys and the connection name as a single operation.
+	connectionsMu sync.RWMutex
+	connections   map[string]*WorkerConnection
 }
 
 // 错误定义
@@ -147,6 +168,7 @@ var (
 	ErrSendBufferFull   = &WSError{Code: 1001, Message: "send buffer full"}
 	ErrAuthFailed       = &WSError{Code: 1002, Message: "authentication failed"}
 	ErrInvalidMessage   = &WSError{Code: 1003, Message: "invalid message"}
+	errAuthUnavailable  = &WSError{Code: 1004, Message: "认证服务暂时不可用"}
 )
 
 type WSError struct {
@@ -244,14 +266,15 @@ func (h *WorkerWSHandler) handleWorkerControlMessage(payloadStr string) {
 			"action": "WORKER_RESTART",
 		})
 	case "rename":
-		payload, _ = json.Marshal(map[string]interface{}{
+		rename, err := json.Marshal(map[string]string{
 			"action":  "WORKER_RENAME",
 			"newName": cmd.NewName,
 		})
-		// 同时更新服务端的连接映射
-		if cmd.NewName != "" && cmd.NewName != cmd.WorkerName {
-			h.RenameConnection(cmd.WorkerName, cmd.NewName)
+		if err != nil || !h.renameConnection(cmd.WorkerName, cmd.NewName, conn,
+			&WSMessage{Type: WSTypeControl, Payload: rename}) {
+			logx.Errorf("[WorkerWS] Unable to queue rename for %s", cmd.WorkerName)
 		}
+		return
 	case "setConcurrency":
 		payload, _ = json.Marshal(map[string]interface{}{
 			"action":      "WORKER_SET_CONCURRENCY",
@@ -294,31 +317,68 @@ func nextBackoff(cur, max time.Duration) time.Duration {
 
 // GetConnection 获取Worker连接
 func (h *WorkerWSHandler) GetConnection(workerName string) (*WorkerConnection, bool) {
-	if conn, ok := h.connections.Load(workerName); ok {
-		return conn.(*WorkerConnection), true
+	h.connectionsMu.RLock()
+	defer h.connectionsMu.RUnlock()
+	conn, ok := h.connections[workerName]
+	return conn, ok
+}
+
+func (h *WorkerWSHandler) registerConnection(wc *WorkerConnection) {
+	h.connectionsMu.Lock()
+	defer h.connectionsMu.Unlock()
+	if h.connections == nil {
+		h.connections = make(map[string]*WorkerConnection)
 	}
-	return nil, false
+	name := wc.GetWorkerName()
+	if old := h.connections[name]; old != nil && old != wc {
+		old.Close()
+	}
+	h.connections[name] = wc
+}
+
+func (h *WorkerWSHandler) unregisterConnection(wc *WorkerConnection) {
+	h.connectionsMu.Lock()
+	defer h.connectionsMu.Unlock()
+	// A deferred cleanup can run after a replacement or a rename.
+	name := wc.GetWorkerName()
+	if h.connections[name] == wc {
+		delete(h.connections, name)
+	}
+	wc.Close()
 }
 
 // RenameConnection 重命名Worker连接映射
 // 当Worker被重命名时，需要同步更新WebSocket连接映射的key
 func (h *WorkerWSHandler) RenameConnection(oldName, newName string) {
+	h.renameConnection(oldName, newName, nil, nil)
+}
+
+func (h *WorkerWSHandler) renameConnection(oldName, newName string, expected *WorkerConnection, notice *WSMessage) bool {
 	if oldName == newName || newName == "" {
-		return
+		return false
+	}
+	var data []byte
+	if notice != nil {
+		var err error
+		if data, err = json.Marshal(notice); err != nil {
+			return false
+		}
 	}
 
-	// 获取旧连接
-	if conn, ok := h.connections.Load(oldName); ok {
-		workerConn := conn.(*WorkerConnection)
-		// 更新连接的workerName（并发安全，可能正被 readPump/心跳/任务回调读取）
-		workerConn.SetWorkerName(newName)
-		// 存储到新key
-		h.connections.Store(newName, workerConn)
-		// 删除旧key
-		h.connections.Delete(oldName)
-
-		logx.Infof("[WorkerWS] Connection renamed: %s -> %s", oldName, newName)
+	h.connectionsMu.Lock()
+	conn := h.connections[oldName]
+	// Registry lock precedes the connection lock, as in registration and
+	// cleanup. Only move an entry that could accept its notification.
+	if conn == nil || (expected != nil && conn != expected) || h.connections[newName] != nil ||
+		!conn.renameIfOpen(newName, data) {
+		h.connectionsMu.Unlock()
+		return false
 	}
+	h.connections[newName] = conn
+	delete(h.connections, oldName)
+	h.connectionsMu.Unlock()
+	logx.Infof("[WorkerWS] Connection renamed: %s -> %s", oldName, newName)
+	return true
 }
 
 // ==================== HTTP Handler ====================
@@ -404,8 +464,8 @@ func handleWebSocketConnection(ctx context.Context, conn net.Conn, svcCtx *svc.S
 
 	workerName, err := waitForAuth(authCtx, conn, svcCtx)
 	if err != nil {
-		logx.Errorf("[WorkerWS] Authentication failed: %v", err)
-		sendAuthFail(conn, err.Error())
+		logx.Errorf("[WorkerWS] Authentication failed: %T", err)
+		sendAuthFail(conn, err)
 		return
 	}
 
@@ -416,19 +476,10 @@ func handleWebSocketConnection(ctx context.Context, conn net.Conn, svcCtx *svc.S
 	// 创建Worker连接
 	wc := NewWorkerConnection(conn, workerName, svcCtx)
 
-	// 检查是否已有同名连接，如果有则关闭旧连接
-	if oldConn, ok := wsHandler.connections.Load(workerName); ok {
-		if old, ok := oldConn.(*WorkerConnection); ok {
-			old.Close()
-		}
-	}
-
-	// 注册连接
-	wsHandler.connections.Store(workerName, wc)
+	wsHandler.registerConnection(wc)
 	defer func() {
-		wsHandler.connections.Delete(workerName)
-		wc.Close()
-		logx.Infof("[WorkerWS] Worker disconnected: %s", workerName)
+		wsHandler.unregisterConnection(wc)
+		logx.Infof("[WorkerWS] Worker disconnected: %s", wc.GetWorkerName())
 	}()
 
 	// 启动控制信号订阅
@@ -495,7 +546,7 @@ func validateInstallKey(ctx context.Context, svcCtx *svc.ServiceContext, install
 	valid, infraError := svcCtx.ValidateWorkerKey(ctx, installKey)
 	if infraError {
 		logx.Errorf("[WorkerWS] Auth service unavailable during key validation")
-		return &WSError{Code: 1004, Message: "认证服务暂时不可用"}
+		return errAuthUnavailable
 	}
 	if !valid {
 		logx.Errorf("[WorkerWS] Invalid install key attempt")
@@ -513,7 +564,13 @@ func sendAuthOK(conn io.Writer) {
 }
 
 // sendAuthFail 发送认证失败消息
-func sendAuthFail(conn io.Writer, reason string) {
+func sendAuthFail(conn io.Writer, err error) {
+	// Network errors may contain local addresses or private protocol details.
+	reason := ErrAuthFailed.Message
+	switch err {
+	case ErrInvalidMessage, errAuthUnavailable:
+		reason = err.Error()
+	}
 	payload, _ := json.Marshal(map[string]string{"reason": reason})
 	msg := &WSMessage{Type: WSTypeAuthFail, Payload: payload}
 	data, _ := json.Marshal(msg)
@@ -538,19 +595,15 @@ func readPump(ctx context.Context, conn net.Conn, wc *WorkerConnection, svcCtx *
 
 		data, _, err := wsutil.ReadClientData(conn)
 		if err != nil {
-			logx.Errorf("[WorkerWS] Read error for %s: %v", wc.GetWorkerName(), err)
+			// A WebSocket close reason may itself contain private peer data.
+			logx.Errorf("[WorkerWS] Read error for %s: %T", wc.GetWorkerName(), err)
 			return
 		}
 
 		var msg WSMessage
 		if err := json.Unmarshal(data, &msg); err != nil {
-			logx.Errorf("[WorkerWS] Invalid message from %s: %v, data: %s", wc.GetWorkerName(), err, string(data))
+			logx.Errorf("[WorkerWS] Invalid message from %s: %T (%d bytes)", wc.GetWorkerName(), err, len(data))
 			continue
-		}
-
-		// 仅对非心跳消息打印日志，避免 PING/PONG 刷屏
-		if msg.Type != WSTypePing && msg.Type != WSTypePong {
-			logx.Infof("[WorkerWS] Received message from %s: type=%s", wc.GetWorkerName(), msg.Type)
 		}
 
 		// 路由消息
@@ -618,7 +671,7 @@ func handleMessage(ctx context.Context, wc *WorkerConnection, svcCtx *svc.Servic
 	case WSTypePong:
 		handlePong(wc)
 	default:
-		logx.Infof("[WorkerWS] Unknown message type from %s: %s", wc.GetWorkerName(), msg.Type)
+		logx.Infof("[WorkerWS] Ignoring unknown message type from %s", wc.GetWorkerName())
 	}
 }
 

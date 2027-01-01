@@ -10,6 +10,8 @@ import (
 
 	"cscan/api/internal/logic"
 	"cscan/api/internal/svc"
+	"cscan/internal/sysresources"
+	"cscan/internal/workerkey"
 
 	"github.com/redis/go-redis/v9"
 	"github.com/zeromicro/go-zero/core/logx"
@@ -20,16 +22,17 @@ import (
 
 // WorkerHeartbeatReq 心跳请求
 type WorkerHeartbeatReq struct {
-	WorkerName         string  `json:"workerName"`
-	InstanceID         string  `json:"instanceId"`
-	TaskProtocol       int     `json:"taskProtocol"`
-	IP                 string  `json:"ip"`
-	CpuLoad            float64 `json:"cpuLoad"`
-	MemUsed            float64 `json:"memUsed"`
-	TaskStartedNumber  int32   `json:"taskStartedNumber"`
-	TaskExecutedNumber int32   `json:"taskExecutedNumber"`
-	Concurrency        int     `json:"concurrency"`
-	IsDaemon           bool    `json:"isDaemon"`
+	WorkerName         string                 `json:"workerName"`
+	InstanceID         string                 `json:"instanceId"`
+	TaskProtocol       int                    `json:"taskProtocol"`
+	IP                 string                 `json:"ip"`
+	CpuLoad            float64                `json:"cpuLoad"`
+	MemUsed            float64                `json:"memUsed"`
+	TaskStartedNumber  int32                  `json:"taskStartedNumber"`
+	TaskExecutedNumber int32                  `json:"taskExecutedNumber"`
+	Concurrency        int                    `json:"concurrency"`
+	IsDaemon           bool                   `json:"isDaemon"`
+	Resources          *sysresources.Snapshot `json:"resources,omitempty"`
 }
 
 // WorkerHeartbeatResp 心跳响应
@@ -56,8 +59,8 @@ func WorkerHeartbeatHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 			return
 		}
 
-		if req.WorkerName == "" {
-			httpx.OkJson(w, &WorkerHeartbeatResp{Code: 400, Msg: "workerName不能为空"})
+		if !workerkey.ValidName(req.WorkerName) {
+			httpx.OkJson(w, &WorkerHeartbeatResp{Code: 400, Msg: "节点名称无效"})
 			return
 		}
 		v1Identity := validWorkerTaskIdentity(req.InstanceID, req.TaskProtocol)
@@ -72,19 +75,17 @@ func WorkerHeartbeatHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 		// immutable instance key used for execution ownership/recovery.
 		workerKey := "cscan:worker:" + req.WorkerName
 		instanceKey := "cscan:worker:instance:" + req.InstanceID
-		workerData := map[string]interface{}{
-			"workerName":         req.WorkerName,
-			"instanceId":         req.InstanceID,
-			"taskProtocol":       req.TaskProtocol,
-			"ip":                 req.IP,
-			"cpuLoad":            req.CpuLoad,
-			"memUsed":            req.MemUsed,
-			"taskStartedNumber":  req.TaskStartedNumber,
-			"taskExecutedNumber": req.TaskExecutedNumber,
-			"concurrency":        req.Concurrency,
-			"isDaemon":           req.IsDaemon,
-			"updateTime":         time.Now().Format("2006-01-02 15:04:05"),
-			"status":             "online",
+		now := time.Now()
+		workerData := struct {
+			WorkerHeartbeatReq
+			UpdateTime string `json:"updateTime"`
+			SampledAt  string `json:"sampledAt"`
+			Status     string `json:"status"`
+		}{
+			WorkerHeartbeatReq: req,
+			UpdateTime:         now.Format(time.DateTime),
+			SampledAt:          now.UTC().Format(time.RFC3339),
+			Status:             "online",
 		}
 		workerJSON, err := json.Marshal(workerData)
 		if err != nil {
@@ -194,8 +195,8 @@ func WorkerOfflineHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 			return
 		}
 
-		if req.WorkerName == "" {
-			httpx.OkJson(w, &WorkerOfflineResp{Code: 400, Msg: "workerName不能为空"})
+		if !workerkey.ValidName(req.WorkerName) {
+			httpx.OkJson(w, &WorkerOfflineResp{Code: 400, Msg: "节点名称无效"})
 			return
 		}
 		if !validWorkerTaskIdentity(req.InstanceID, req.TaskProtocol) {

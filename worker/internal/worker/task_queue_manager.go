@@ -59,6 +59,9 @@ type TaskQueueManager struct {
 
 	// 日志回调
 	logger func(level, format string, args ...interface{})
+
+	// 已入队任务被淘汰、过期、清空或随队列停止时回调（锁外调用），调用方据此归还租约
+	onDropped func(task *scheduler.TaskInfo, reason string)
 }
 
 // NewTaskQueueManager 创建任务队列管理器
@@ -91,6 +94,21 @@ func (m *TaskQueueManager) SetLogger(logger func(level, format string, args ...i
 	m.logger = logger
 }
 
+// SetOnDropped 设置任务丢弃回调；须在 Start 之前调用
+func (m *TaskQueueManager) SetOnDropped(fn func(task *scheduler.TaskInfo, reason string)) {
+	m.onDropped = fn
+}
+
+// notifyDropped 在锁外逐个通知被丢弃的任务，回调里的网络往返不得阻塞队列
+func (m *TaskQueueManager) notifyDropped(reason string, dropped []*scheduler.TaskInfo) {
+	if m.onDropped == nil {
+		return
+	}
+	for _, task := range dropped {
+		m.onDropped(task, reason)
+	}
+}
+
 func (m *TaskQueueManager) log(level, format string, args ...interface{}) {
 	if m.logger != nil {
 		m.logger(level, format, args...)
@@ -106,13 +124,22 @@ func (m *TaskQueueManager) Start(ctx context.Context) {
 // 修复 C-11：原直接 close(stopChan)，重复调用会 panic（close of closed channel）
 // 现使用 sync.Once 保证只关闭一次
 // 修复 H5：Stop 同时 Broadcast cond,解除所有 DequeueWait 的阻塞,使其返回 nil 让 worker 退出
+// 队列中尚未执行的任务通过 onDropped 归还，而非随进程退出等待租约过期
 func (m *TaskQueueManager) Stop() {
 	m.stopOnce.Do(func() {
 		close(m.stopChan)
-		// 唤醒所有 DequeueWait 等待者,避免 worker 永久阻塞在 cond.Wait
+		var dropped []*scheduler.TaskInfo
 		m.mu.Lock()
 		m.cond.Broadcast()
+		for priority, queue := range m.queues {
+			for _, item := range queue {
+				dropped = append(dropped, item.Task)
+			}
+			m.queues[priority] = make([]*TaskQueueItem, 0)
+		}
+		atomic.StoreInt32(&m.currentSize, 0)
 		m.mu.Unlock()
+		m.notifyDropped("stopped", dropped)
 	})
 }
 
@@ -135,64 +162,78 @@ func (m *TaskQueueManager) cleanupLoop(ctx context.Context) {
 
 // cleanupExpiredTasks 清理过期任务
 func (m *TaskQueueManager) cleanupExpiredTasks() {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	var dropped []*scheduler.TaskInfo
+	func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
 
-	now := time.Now()
-	expiredCount := 0
+		now := time.Now()
+		expiredCount := 0
 
-	for priority, queue := range m.queues {
-		newQueue := make([]*TaskQueueItem, 0, len(queue))
-		for _, item := range queue {
-			if now.Sub(item.AddTime) > m.maxWaitTime {
-				expiredCount++
-				atomic.AddInt64(&m.totalExpired, 1)
-			} else {
-				newQueue = append(newQueue, item)
+		for priority, queue := range m.queues {
+			newQueue := make([]*TaskQueueItem, 0, len(queue))
+			for _, item := range queue {
+				if now.Sub(item.AddTime) > m.maxWaitTime {
+					expiredCount++
+					dropped = append(dropped, item.Task)
+					atomic.AddInt64(&m.totalExpired, 1)
+				} else {
+					newQueue = append(newQueue, item)
+				}
 			}
+			m.queues[priority] = newQueue
 		}
-		m.queues[priority] = newQueue
-	}
 
-	if expiredCount > 0 {
-		atomic.AddInt32(&m.currentSize, int32(-expiredCount))
-		m.log("INFO", "Cleaned up %d expired tasks from queue", expiredCount)
-	}
+		if expiredCount > 0 {
+			atomic.AddInt32(&m.currentSize, int32(-expiredCount))
+			m.log("INFO", "Cleaned up %d expired tasks from queue", expiredCount)
+		}
+	}()
+	m.notifyDropped("expired", dropped)
 }
 
-// Enqueue 入队任务
+// Enqueue 入队任务。返回 false 表示新任务本身被拒绝（队列已满且无可淘汰项），
+// 由调用方处理；被淘汰的旧任务通过 onDropped 归还
 func (m *TaskQueueManager) Enqueue(task *scheduler.TaskInfo, priority TaskPriority) bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	var evicted *scheduler.TaskInfo
+	ok := func() bool {
+		m.mu.Lock()
+		defer m.mu.Unlock()
 
-	// 检查队列是否已满
-	currentSize := int(atomic.LoadInt32(&m.currentSize))
-	if currentSize >= m.maxQueueSize {
-		// 队列已满，尝试丢弃低优先级任务
-		if !m.dropLowPriorityTaskLocked() {
-			atomic.AddInt64(&m.totalDropped, 1)
-			m.log("ERROR", "[CRITICAL] Task queue full (size=%d), DROPPING task %s - task will be LOST", currentSize, task.TaskId)
-			return false
+		// 检查队列是否已满
+		currentSize := int(atomic.LoadInt32(&m.currentSize))
+		if currentSize >= m.maxQueueSize {
+			// 队列已满，尝试丢弃低优先级任务
+			victim, found := m.dropLowPriorityTaskLocked()
+			if !found {
+				atomic.AddInt64(&m.totalDropped, 1)
+				m.log("ERROR", "[CRITICAL] Task queue full (size=%d), REJECTING task %s", currentSize, task.TaskId)
+				return false
+			}
+			evicted = victim
 		}
+
+		// 创建队列项
+		item := &TaskQueueItem{
+			Task:     task,
+			Priority: priority,
+			AddTime:  time.Now(),
+		}
+
+		// 添加到对应优先级队列
+		m.queues[priority] = append(m.queues[priority], item)
+
+		atomic.AddInt32(&m.currentSize, 1)
+		atomic.AddInt64(&m.totalEnqueued, 1)
+
+		// 修复 H5：唤醒一个等待 DequeueWait 的 worker,替代 worker 侧 50ms 空轮询
+		m.cond.Signal()
+		return true
+	}()
+	if evicted != nil {
+		m.notifyDropped("evicted", []*scheduler.TaskInfo{evicted})
 	}
-
-	// 创建队列项
-	item := &TaskQueueItem{
-		Task:     task,
-		Priority: priority,
-		AddTime:  time.Now(),
-	}
-
-	// 添加到对应优先级队列
-	m.queues[priority] = append(m.queues[priority], item)
-
-	atomic.AddInt32(&m.currentSize, 1)
-	atomic.AddInt64(&m.totalEnqueued, 1)
-
-	// 修复 H5：唤醒一个等待 DequeueWait 的 worker,替代 worker 侧 50ms 空轮询
-	m.cond.Signal()
-
-	return true
+	return ok
 }
 
 // Dequeue 出队任务（按优先级）
@@ -280,9 +321,9 @@ func (m *TaskQueueManager) DequeueWait(ctx context.Context) (*scheduler.TaskInfo
 	}
 }
 
-// dropLowPriorityTaskLocked 丢弃低优先级任务（需要持有锁）
+// dropLowPriorityTaskLocked 丢弃低优先级任务（需要持有锁），返回被淘汰的任务
 // 修复 #26：Urgent 任务永不丢弃，避免低优先级任务挤占 Urgent 槽位
-func (m *TaskQueueManager) dropLowPriorityTaskLocked() bool {
+func (m *TaskQueueManager) dropLowPriorityTaskLocked() (*scheduler.TaskInfo, bool) {
 	// 按优先级从低到高尝试丢弃，Urgent 除外
 	priorities := []TaskPriority{PriorityLow, PriorityNormal, PriorityHigh}
 
@@ -290,15 +331,16 @@ func (m *TaskQueueManager) dropLowPriorityTaskLocked() bool {
 		queue := m.queues[priority]
 		if len(queue) > 0 {
 			// 丢弃最后一个任务（最新的）
+			victim := queue[len(queue)-1]
 			m.queues[priority] = queue[:len(queue)-1]
 			atomic.AddInt32(&m.currentSize, -1)
 			atomic.AddInt64(&m.totalDropped, 1)
-			m.log("WARN", "Dropped low priority task to make room")
-			return true
+			m.log("WARN", "Evicted low priority task %s to make room", victim.Task.TaskId)
+			return victim.Task, true
 		}
 	}
 
-	return false
+	return nil, false
 }
 
 // Size 获取当前队列大小
@@ -363,15 +405,19 @@ type TaskQueueStats struct {
 
 // Clear 清空队列
 func (m *TaskQueueManager) Clear() {
+	var dropped []*scheduler.TaskInfo
 	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	for priority := range m.queues {
+	for priority, queue := range m.queues {
+		for _, item := range queue {
+			dropped = append(dropped, item.Task)
+		}
 		m.queues[priority] = make([]*TaskQueueItem, 0)
 	}
+	m.mu.Unlock()
 
 	atomic.StoreInt32(&m.currentSize, 0)
 	m.log("INFO", "Task queue cleared")
+	m.notifyDropped("cleared", dropped)
 }
 
 // GetTaskPriority 根据任务配置确定优先级

@@ -11,13 +11,15 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strconv"
-	"strings"
 	"syscall"
 	"time"
 
 	"cscan/internal/notification"
+	"cscan/internal/sysresources"
 	"cscan/worker/internal/worker"
 
 	"github.com/redis/go-redis/v9"
@@ -57,72 +59,37 @@ func getEnvIntOrDefault(key string, defaultVal int) int {
 	return defaultVal
 }
 
-// deriveConcurrencyFromMemory 在未显式设置 CSCAN_CONCURRENCY 时，依据容器 cgroup 内存上限
-// （读取失败则回退到宿主机物理内存）自动推导安全并发数：既能在高配机充分利用资源，
-// 又避免低配环境因 Chrome 标签数过多触发 OOM。详见 README「资源配置」。
-func deriveConcurrencyFromMemory() int {
+const (
+	defaultConcurrency = 5
+	// workerMemoryShare Worker 进程自身的内存软上限占比，其余留给外部工具与截图浏览器。
+	workerMemoryShare = 0.4
+)
+
+// memoryConcurrency 按内存上限推导节点可承受的任务并发，内存未知时返回 0。
+func memoryConcurrency(limit uint64) int {
 	const (
-		perTabMB   = 384 // headless Chrome 单标签 + 扫描器常驻开销经验值
-		utilFactor = 0.6 // 内存利用率上限，预留余量应对突发
-		minConc    = 1
-		maxConc    = 5
+		perTaskBytes = 384 << 20 // headless Chrome 单标签 + 扫描器常驻开销经验值
+		utilFactor   = 0.6       // 内存利用率上限，预留余量应对突发
 	)
-	limit := readCgroupMemoryLimitBytes()
 	if limit == 0 {
-		limit = hostMemoryTotalBytes() // cgroup 未限制时退回宿主机物理内存
-	}
-	if limit == 0 {
-		return 5 // 终极兜底
-	}
-	mb := float64(limit) / (1024 * 1024)
-	conc := int(mb * utilFactor / perTabMB)
-	if conc < minConc {
-		conc = minConc
-	}
-	if conc > maxConc {
-		conc = maxConc
-	}
-	return conc
-}
-
-// readCgroupMemoryLimitBytes 读取 cgroup 内存上限（cgroup v2 memory.max 或 v1
-// memory.limit_in_bytes）。返回 0 表示未限制或读取失败。
-func readCgroupMemoryLimitBytes() uint64 {
-	if data, err := os.ReadFile("/sys/fs/cgroup/memory.max"); err == nil {
-		s := strings.TrimSpace(string(data))
-		if s != "" && s != "max" {
-			if v, err := strconv.ParseUint(s, 10, 64); err == nil {
-				return v
-			}
-		}
 		return 0
 	}
-	if data, err := os.ReadFile("/sys/fs/cgroup/memory/memory.limit_in_bytes"); err == nil {
-		s := strings.TrimSpace(string(data))
-		if v, err := strconv.ParseUint(s, 10, 64); err == nil && v < ^uint64(0)/2 {
-			return v
-		}
-	}
-	return 0
+	return max(int(float64(limit)*utilFactor/perTaskBytes), 1)
 }
 
-// hostMemoryTotalBytes 读取宿主机物理内存总量（Linux /proc/meminfo）。
-func hostMemoryTotalBytes() uint64 {
-	data, err := os.ReadFile("/proc/meminfo")
-	if err != nil {
-		return 0
+// deriveConcurrencyFromMemory 返回未显式设置 CSCAN_CONCURRENCY 时的并发数
+func deriveConcurrencyFromMemory() int {
+	if limit := memoryConcurrency(sysresources.MemoryLimit()); limit > 0 {
+		return min(limit, defaultConcurrency)
 	}
-	for _, line := range strings.Split(string(data), "\n") {
-		if strings.HasPrefix(line, "MemTotal:") {
-			fields := strings.Fields(line)
-			if len(fields) >= 2 {
-				if kb, err := strconv.ParseUint(fields[1], 10, 64); err == nil {
-					return kb * 1024
-				}
-			}
-		}
+	return defaultConcurrency
+}
+
+// limitWorkerMemory 让 Worker 接近自己的份额时加紧回收，已设置 GOMEMLIMIT 时以其为准。
+func limitWorkerMemory() {
+	if limit := sysresources.MemoryLimit(); limit > 0 && os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(int64(float64(limit) * workerMemoryShare))
 	}
-	return 0
 }
 
 // validateInstallKey 验证安装密钥
@@ -219,11 +186,11 @@ func connectWorkerRedis() *redis.Client {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := client.Ping(ctx).Err(); err != nil {
-		logx.Errorf("[Worker][Redis] ping failed: %v", err)
+		logx.Error("[Worker][Redis] ping failed")
 		return nil
 	}
 
-	logx.Infof("[Worker][Redis] connected, addr=%s, db=%d", addr, db)
+	logx.Info("[Worker][Redis] connected")
 	return client
 }
 
@@ -240,11 +207,11 @@ func connectWorkerMongo(uri string) (*mongo.Client, *mongo.Database) {
 
 	client, err := mongo.Connect(ctx, clientOptions)
 	if err != nil {
-		logx.Errorf("[Worker][MongoDirect] connect failed: %v", err)
+		logx.Error("[Worker][MongoDirect] connect failed")
 		return nil, nil
 	}
 	if err := client.Ping(ctx, nil); err != nil {
-		logx.Errorf("[Worker][MongoDirect] ping failed: %v", err)
+		logx.Error("[Worker][MongoDirect] ping failed")
 		_ = client.Disconnect(context.Background())
 		return nil, nil
 	}
@@ -253,7 +220,7 @@ func connectWorkerMongo(uri string) (*mongo.Client, *mongo.Database) {
 	if cs, err := connstring.Parse(uri); err == nil && cs.Database != "" {
 		dbName = cs.Database
 	}
-	logx.Infof("[Worker][MongoDirect] connected, db=%s, pool=%d", dbName, 20)
+	logx.Info("[Worker][MongoDirect] connected")
 	return client, client.Database(dbName)
 }
 
@@ -274,11 +241,11 @@ func connectStatusMongo(uri string) (*mongo.Client, *mongo.Database) {
 
 	client, err := mongo.Connect(ctx, clientOptions)
 	if err != nil {
-		logx.Errorf("[Worker][MongoStatus] connect failed: %v (fall back to data pool for status writes)", err)
+		logx.Error("[Worker][MongoStatus] connect failed (fall back to data pool for status writes)")
 		return nil, nil
 	}
 	if err := client.Ping(ctx, nil); err != nil {
-		logx.Errorf("[Worker][MongoStatus] ping failed: %v (fall back to data pool for status writes)", err)
+		logx.Error("[Worker][MongoStatus] ping failed (fall back to data pool for status writes)")
 		_ = client.Disconnect(context.Background())
 		return nil, nil
 	}
@@ -287,12 +254,13 @@ func connectStatusMongo(uri string) (*mongo.Client, *mongo.Database) {
 	if cs, err := connstring.Parse(uri); err == nil && cs.Database != "" {
 		dbName = cs.Database
 	}
-	logx.Infof("[Worker][MongoStatus] connected, db=%s, pool=5 (independent status write pool)", dbName)
+	logx.Info("[Worker][MongoStatus] connected")
 	return client, client.Database(dbName)
 }
 
 func main() {
 	flag.Parse()
+	limitWorkerMemory()
 	// CSCAN_CONCURRENCY 未显式设置时，按内存上限自动推导并发，便于低配防 OOM、高配提吞吐
 	if os.Getenv("CSCAN_CONCURRENCY") == "" {
 		logx.Infof("🔧 CSCAN_CONCURRENCY 未设置，按容器内存上限自动推导并发数: %d", *concurrency)
@@ -302,8 +270,10 @@ func main() {
 		Mode:        "console",             // 开启控制台颜色
 		Encoding:    "plain",               // 纯文本格式
 		TimeFormat:  "2006-01-02 15:04:05", // 完整日期时间
-		Level:       "debug",               // 任务流水日志以 DEBUG 级别输出到控制台（前端默认隐藏）
-		Stat:        false,                 // 关闭资源统计
+		// 控制台级别默认 info：完整分级日志仍直写 MongoDB，控制台只保留 info 及以上，减少容器噪声。
+		// 需在控制台看任务流水时设 CSCAN_WORKER_LOG_LEVEL=debug。
+		Level: getEnvOrDefault("CSCAN_WORKER_LOG_LEVEL", "info"),
+		Stat:  false, // 关闭资源统计
 		// 6/29 OOM 修复：单条日志最大 4KB，截断超长内容（如完整 HTTP 响应体）；
 		// 可通过环境变量 CSCAN_WORKER_LOG_MAX_CONTENT_LENGTH 调整
 		MaxContentLength: uint32(getEnvIntOrDefault("CSCAN_WORKER_LOG_MAX_CONTENT_LENGTH", 4096)),
@@ -336,11 +306,11 @@ func main() {
 		os.Exit(1)
 	}
 
-	// 确定API服务器地址
-	apiServer := *serverAddr
-	// 确保地址有协议前缀
-	if !strings.HasPrefix(apiServer, "http://") && !strings.HasPrefix(apiServer, "https://") {
-		apiServer = "http://" + apiServer
+	// 确定API服务器地址（含明文传输策略：默认仅 https/wss）
+	apiServer, err := worker.ResolveServerAddr(*serverAddr)
+	if err != nil {
+		logx.Errorf("❌ Error: invalid server address: %v", err)
+		os.Exit(1)
 	}
 
 	fmt.Println("---------------------------------------------------------")
@@ -390,6 +360,23 @@ func main() {
 		InstallKey:  *installKey,
 		Concurrency: *concurrency,
 	}
+	if limit := memoryConcurrency(sysresources.MemoryLimit()); limit > 0 {
+		// 部署时显式指定的并发视为已确认，只限制此后从页面调高的值。
+		config.MaxConcurrency = max(limit, *concurrency)
+	}
+	// 尽早打开本进程独占的运行目录：日志先落盘再上传（突发/数据库中断不丢），
+	// 并捕获崩溃现场，下一个进程续传未传日志并记录上次异常退出。
+	runRoot := getEnvOrDefault("CSCAN_WORKER_RUN_DIR", filepath.Join("log", "run"))
+	runDir, err := worker.OpenRunDir(runRoot)
+	if err != nil {
+		runRoot = filepath.Join(os.TempDir(), "cscan-run")
+		if runDir, err = worker.OpenRunDir(runRoot); err != nil {
+			// 没有运行目录就没有 MongoDB 日志器；把控制台降到 debug，至少让任务流水在控制台可见。
+			logx.Errorf("⚠️  无法创建日志运行目录，日志仅输出控制台（已切到 debug）: %v", err)
+			logx.SetLevel(logx.DebugLevel)
+		}
+	}
+	config.RunDir = runDir
 
 	w, err := worker.NewWorker(config)
 	if err != nil {
@@ -443,6 +430,6 @@ func main() {
 
 	fmt.Println("\n---------------------------------------------------------")
 	logx.Info("🛑 Shutting down worker...")
-	w.Stop()
+	w.Shutdown()
 	logx.Info("👋 Bye!")
 }

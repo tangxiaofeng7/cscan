@@ -438,19 +438,15 @@ func WorkerConfigHttpServiceSettingsHandler(svcCtx *svc.ServiceContext) http.Han
 		// 获取端口配置
 		config, err := svcCtx.HttpServiceModel.GetConfig(ctx)
 		if err != nil {
-			logx.Errorf("[WorkerConfigHttpServiceSettings] GetConfig error: %v", err)
-			// 使用默认配置
-			config = &model.HttpServiceConfig{
-				HttpPorts:  []int{80, 8080, 8000, 8888, 8081, 8082, 8083, 8084, 8085, 8086, 8087, 8088, 8089, 8090, 9000, 9001, 9080, 3000, 3001, 5000, 5001, 8008, 8009, 8181, 8200, 8300, 8400, 8500, 8600, 8800, 8880, 8983, 9090, 9091, 9200, 9300, 10000},
-				HttpsPorts: []int{443, 8443, 9443, 4443, 10443},
-			}
+			httpx.OkJson(w, &WorkerHttpServiceSettingsResp{Code: 500, Msg: "读取配置失败"})
+			return
 		}
 
 		// 获取服务映射
 		mappingDocs, err := svcCtx.HttpServiceModel.GetEnabledMappings(ctx)
 		if err != nil {
-			logx.Errorf("[WorkerConfigHttpServiceSettings] GetEnabledMappings error: %v", err)
-			mappingDocs = []model.HttpServiceMapping{}
+			httpx.OkJson(w, &WorkerHttpServiceSettingsResp{Code: 500, Msg: "读取映射失败"})
+			return
 		}
 
 		// 转换映射数据
@@ -857,32 +853,45 @@ func WorkerConfigWeakpassDictHandler(svcCtx *svc.ServiceContext) http.HandlerFun
 		ctx := r.Context()
 		dictModel := model.NewWeakpassDictModel(svcCtx.MongoDB)
 
+		// 字典正文即明文凭据：必须按任务选择拉取，不允许无参数整库拉取
+		services := make([]string, 0, len(req.Services))
+		for _, svc := range req.Services {
+			if svc = strings.ToLower(strings.TrimSpace(svc)); svc != "" {
+				services = append(services, svc)
+			}
+		}
+		if len(req.DictIds) == 0 && len(services) == 0 {
+			httpx.OkJson(w, &WorkerWeakpassDictResp{Code: 400, Msg: "dictIds 与 services 不能同时为空"})
+			return
+		}
+
 		var dicts []model.WeakpassDict
 		var err error
 
 		if len(req.DictIds) > 0 {
-			// 优先按字典ID获取
-			dicts, err = dictModel.FindByIds(ctx, req.DictIds)
-		} else if len(req.Services) > 0 {
-			// 根据服务类型获取对应的字典
-			// 如果指定了服务，只返回匹配服务的字典和通用字典
+			// 优先按字典ID获取；已停用的字典不再下发给执行节点
+			var selected []model.WeakpassDict
+			selected, err = dictModel.FindByIds(ctx, req.DictIds)
+			for _, d := range selected {
+				if d.Enabled {
+					dicts = append(dicts, d)
+				}
+			}
+		} else {
+			// 根据服务类型获取对应的字典：只返回匹配服务的字典和通用字典
 			var allDicts []model.WeakpassDict
 			allDicts, err = dictModel.FindEnabled(ctx, "")
 			if err == nil {
-				// 过滤出匹配服务的字典
 				serviceSet := make(map[string]bool)
-				for _, svc := range req.Services {
+				for _, svc := range services {
 					serviceSet[svc] = true
 				}
 				for _, d := range allDicts {
-					if d.Service == "common" || serviceSet[d.Service] {
+					if d.Service == "common" || serviceSet[strings.ToLower(d.Service)] {
 						dicts = append(dicts, d)
 					}
 				}
 			}
-		} else {
-			// 没有指定字典ID和服务，返回所有启用的字典
-			dicts, err = dictModel.FindEnabled(ctx, "")
 		}
 
 		if err != nil {

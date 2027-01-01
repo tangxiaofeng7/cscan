@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -31,12 +32,14 @@ func buildDirScanOptions(paths []string, threads, timeout, rate int, config *sch
 	}
 }
 
-func (w *Worker) executeDirScan(ctx context.Context, task *scheduler.TaskInfo, assets []*scanner.Asset, config *scheduler.DirScanConfig, orgId string) []*scanner.Asset {
+// executeDirScan returns the paths found so far and the phase error, if any. Results are
+// streamed as targets finish, so a timeout still yields partial results.
+func (w *Worker) executeDirScan(ctx context.Context, task *scheduler.TaskInfo, assets []*scanner.Asset, config *scheduler.DirScanConfig, orgId string) (found []*scanner.Asset, err error) {
 	// 添加 panic 恢复机制
 	defer func() {
 		if r := recover(); r != nil {
 			w.taskLog(task.TaskId, LevelError, "Directory scan panic recovered: %v, stack: %s", r, string(getStackTrace()))
-			// panic 时返回 nil，让任务继续执行后续阶段
+			found, err = nil, fmt.Errorf("directory scan panic: %v", r)
 		}
 	}()
 
@@ -55,7 +58,7 @@ func (w *Worker) executeDirScan(ctx context.Context, task *scheduler.TaskInfo, a
 
 	if len(httpAssets) == 0 {
 		w.taskLog(task.TaskId, LevelInfo, "Dir scan: skipped (no HTTP assets)")
-		return nil
+		return nil, nil
 	}
 
 	w.taskLog(task.TaskId, LevelInfo, "Dir scan: %d HTTP assets, %d dicts", len(httpAssets), len(config.DictIds))
@@ -63,18 +66,18 @@ func (w *Worker) executeDirScan(ctx context.Context, task *scheduler.TaskInfo, a
 	// 获取字典内容
 	if len(config.DictIds) == 0 {
 		w.taskLog(task.TaskId, LevelWarn, "Dir scan: no dicts configured")
-		return nil
+		return nil, errors.New("directory scan: no dictionaries selected")
 	}
 
 	dictResp, err := w.loadDirScanDicts(ctx, config.DictIds)
 	if err != nil {
 		w.taskLog(task.TaskId, LevelError, "Dir scan: get dicts failed: %v", err)
-		return nil
+		return nil, fmt.Errorf("directory scan: load dictionaries: %w", err)
 	}
 
 	if len(dictResp.Dicts) == 0 {
 		w.taskLog(task.TaskId, LevelWarn, "Dir scan: no dicts found")
-		return nil
+		return nil, errors.New("directory scan: selected dictionaries are empty or missing")
 	}
 
 	// 合并所有字典的路径
@@ -92,7 +95,7 @@ func (w *Worker) executeDirScan(ctx context.Context, task *scheduler.TaskInfo, a
 
 	if len(allPaths) == 0 {
 		w.taskLog(task.TaskId, LevelWarn, "Dir scan: no paths in dicts")
-		return nil
+		return nil, errors.New("directory scan: selected dictionaries contain no paths")
 	}
 
 	w.taskLog(task.TaskId, LevelInfo, "Dir scan: total %d unique paths", len(allPaths))
@@ -111,7 +114,7 @@ func (w *Worker) executeDirScan(ctx context.Context, task *scheduler.TaskInfo, a
 	dirScanner, ok := w.scanners[scannerKey]
 	if !ok {
 		w.taskLog(task.TaskId, LevelError, "Dir scan: %s scanner not found", scannerKey)
-		return nil
+		return nil, fmt.Errorf("directory scan: %s scanner not available", scannerKey)
 	}
 	w.taskLog(task.TaskId, LevelInfo, "Dir scan: using %s scanner", scannerKey)
 
@@ -120,8 +123,8 @@ func (w *Worker) executeDirScan(ctx context.Context, task *scheduler.TaskInfo, a
 	if threads <= 0 {
 		threads = 50 // 默认50并发
 	}
-	if w.config.Concurrency > 0 && threads > w.config.Concurrency {
-		threads = w.config.Concurrency // 不超过Worker并发上限，避免压垮单Worker
+	if workerConcurrency := w.workerConcurrency(); threads > workerConcurrency {
+		threads = workerConcurrency // 不超过Worker并发上限，避免压垮单Worker
 	}
 	timeout := config.Timeout
 	if timeout <= 0 {
@@ -159,33 +162,39 @@ func (w *Worker) executeDirScan(ctx context.Context, task *scheduler.TaskInfo, a
 		},
 	})
 
-	// 检查是否超时
-	if dirCtx.Err() == context.DeadlineExceeded {
-		w.taskLog(task.TaskId, LevelWarn, "Dir scan timeout after %ds, using partial results", totalTimeout)
-	}
-
 	// 检查是否被停止
 	if ctx.Err() != nil || w.checkTaskControl(ctx, task) == "STOP" {
 		w.taskLog(task.TaskId, LevelInfo, "Task stopped")
-		return nil
+		return nil, nil
+	}
+
+	partial := result != nil && len(result.Assets) > 0
+
+	// 检查是否超时：已流式保存的结果保留，剩余目标计入超时
+	if dirCtx.Err() == context.DeadlineExceeded {
+		w.taskLog(task.TaskId, LevelWarn, "Dir scan timeout after %ds, using partial results", totalTimeout)
+		if partial {
+			return result.Assets, dirCtx.Err()
+		}
+		return nil, dirCtx.Err()
 	}
 
 	if err != nil {
 		// 目录扫描错误不应导致任务退出，只记录警告并继续
 		w.taskLog(task.TaskId, LevelWarn, "Dir scan error (continuing): %v", err)
 		// 结果已通过 OnTargetDone 流式保存，仅返回已有结果
-		if result != nil && len(result.Assets) > 0 {
-			return result.Assets
+		if partial {
+			return result.Assets, err
 		}
-		return nil
+		return nil, err
 	}
 
-	if result != nil && len(result.Assets) > 0 {
+	if partial {
 		w.taskLog(task.TaskId, LevelInfo, "Dir scan completed: found %d paths", len(result.Assets))
-		return result.Assets
+		return result.Assets, nil
 	}
 
-	return nil
+	return nil, nil
 }
 
 // saveDirScanResults 保存目录扫描结果到数据库

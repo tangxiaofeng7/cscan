@@ -198,7 +198,13 @@ func (w *AsyncResultWriter) run() {
 	defer w.wg.Done()
 	defer func() {
 		if r := recover(); r != nil {
-			w.log("ERROR", "async writer panic recovered: %v, best-effort flushing remaining batches", r)
+			w.log("ERROR", "async writer panic recovered: %v, flushing remaining batches and switching to synchronous writes", r)
+			// The consumer goroutine is gone: reject new requests so callers fall back
+			// to synchronous writes, and drain what is already queued.
+			w.mu.Lock()
+			w.stopped = true
+			w.mu.Unlock()
+			w.drainQueued(batches)
 			func() {
 				defer func() {
 					if r2 := recover(); r2 != nil {
@@ -244,6 +250,9 @@ func asyncBatchKey(mainTaskID, orgID string) string {
 
 // appendRequest 将请求累积进对应任务的批次
 func (w *AsyncResultWriter) appendRequest(batches map[string]*asyncPendingBatch, req *asyncWriteRequest) {
+	if req == nil {
+		return
+	}
 	key := asyncBatchKey(req.mainTaskID, req.orgID)
 	b, ok := batches[key]
 	if !ok {
@@ -252,7 +261,12 @@ func (w *AsyncResultWriter) appendRequest(batches map[string]*asyncPendingBatch,
 	}
 	switch req.kind {
 	case asyncWriteAssets:
-		b.assets = append(b.assets, req.assets...)
+		for _, asset := range req.assets {
+			// A nil asset panics inside the DTO conversion and would kill the consumer.
+			if asset != nil {
+				b.assets = append(b.assets, asset)
+			}
+		}
 	case asyncWriteCerts:
 		b.certs = append(b.certs, req.certs...)
 	case asyncWriteVuls:
@@ -261,6 +275,19 @@ func (w *AsyncResultWriter) appendRequest(batches map[string]*asyncPendingBatch,
 		b.jsResults = append(b.jsResults, req.jsResults...)
 	case asyncWriteDirScan:
 		b.dirResults = append(b.dirResults, req.dirResults...)
+	}
+}
+
+// drainQueued moves every request still in the channel into batches. Only called after the
+// consumer goroutine has stopped, so nothing else reads the channel.
+func (w *AsyncResultWriter) drainQueued(batches map[string]*asyncPendingBatch) {
+	for {
+		select {
+		case req := <-w.ch:
+			w.appendRequest(batches, req)
+		default:
+			return
+		}
 	}
 }
 

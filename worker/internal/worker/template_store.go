@@ -63,7 +63,8 @@ type TemplateStore struct {
 	baseDir string
 	logger  Logger
 
-	mu             sync.RWMutex
+	mu             sync.RWMutex              // 仅保护索引字段，持锁期间不做网络/磁盘 I/O
+	syncing        chan struct{}             // 非 nil 表示有协程正在全量同步；等待者可感知 ctx 取消
 	entries        map[string]*TemplateEntry // key: "n:"+templateId / "c:"+objectIdHex
 	fp             TemplateFingerprint
 	synced         bool // 已完成同步且指纹与库内容一致
@@ -90,39 +91,79 @@ func (s *TemplateStore) Ready() bool {
 	return s.synced
 }
 
-// EnsureSynced 指纹校验，变化时全量重同步；带节流避免密集任务下反复查询计数
+// EnsureSynced 指纹校验，变化时全量重同步；带节流避免密集任务下反复查询计数。
+// 全量拉取在 mu 之外进行，期间其他任务的 ID/标签解析不被阻塞，继续使用旧索引；
+// 同时到达的校验请求等待在途同步完成（可被 ctx 取消），然后直接复用其结果。
 func (s *TemplateStore) EnsureSynced(ctx context.Context, db *mongo.Database) error {
 	if db == nil {
 		return fmt.Errorf("mongo db unavailable")
 	}
 
-	s.mu.RLock()
-	synced, last := s.synced, s.lastCheck
-	s.mu.RUnlock()
-	if synced && time.Since(last) < templateStoreCheckPeriod {
-		return nil
-	}
+	var done chan struct{}
+	for {
+		s.mu.RLock()
+		synced, last := s.synced, s.lastCheck
+		s.mu.RUnlock()
+		if synced && time.Since(last) < templateStoreCheckPeriod {
+			return nil
+		}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.synced && time.Since(s.lastCheck) < templateStoreCheckPeriod {
-		return nil
+		s.mu.Lock()
+		if s.syncing == nil {
+			s.syncing = make(chan struct{})
+			done = s.syncing
+		}
+		inFlight := s.syncing
+		s.mu.Unlock()
+		if done != nil {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-inFlight:
+		}
 	}
+	defer func() {
+		s.mu.Lock()
+		s.syncing = nil
+		s.mu.Unlock()
+		close(done)
+	}()
 
 	fp, err := fetchTemplateFingerprint(ctx, db)
 	if err != nil {
 		return fmt.Errorf("fingerprint: %w", err)
 	}
+	s.mu.Lock()
 	s.lastCheck = time.Now()
 	// 磁盘加载的索引经指纹校验有效（库内容未变化），直接转为可用，免全量拉取
-	if (s.synced || s.loadedFromDisk) && s.fp.equal(fp) {
+	unchanged := (s.synced || s.loadedFromDisk) && s.fp.equal(fp)
+	if unchanged {
 		s.synced, s.loadedFromDisk = true, false
+	}
+	s.mu.Unlock()
+	if unchanged {
 		return nil
 	}
-	if err := s.sync(ctx, db, fp); err != nil {
+
+	newEntries, written, err := s.sync(ctx, db)
+	if err != nil {
 		return err
 	}
+
+	s.mu.Lock()
+	previous := s.entries
+	s.entries = newEntries
 	s.fp, s.synced, s.loadedFromDisk = fp, true, false
+	s.mu.Unlock()
+	orphans := s.cleanupOrphans(newEntries, previous)
+	s.persistIndex(fp, newEntries)
+
+	if s.logger != nil {
+		s.logger.Info("TemplateStore synced: %d entries (%d files written, %d orphans removed), dir=%s",
+			len(newEntries), written, orphans, s.baseDir)
+	}
 	return nil
 }
 
@@ -179,11 +220,11 @@ func fetchTemplateFingerprint(ctx context.Context, db *mongo.Database) (Template
 	return fp, nil
 }
 
-// sync 全量同步：拉取两集合全部文档内容，内容寻址写盘，重建索引并清理孤儿文件。
-// 调用方需持有 s.mu 写锁。
-func (s *TemplateStore) sync(ctx context.Context, db *mongo.Database, fp TemplateFingerprint) error {
+// sync 全量同步：拉取两集合全部文档内容，内容寻址写盘并构建新索引。
+// 不修改库内状态、不需要持锁；文件在索引切换前全部写完，半写文件不会被引用。
+func (s *TemplateStore) sync(ctx context.Context, db *mongo.Database) (map[string]*TemplateEntry, int, error) {
 	if err := os.MkdirAll(s.baseDir, 0755); err != nil {
-		return fmt.Errorf("mkdir store: %w", err)
+		return nil, 0, fmt.Errorf("mkdir store: %w", err)
 	}
 
 	newEntries := make(map[string]*TemplateEntry)
@@ -202,7 +243,7 @@ func (s *TemplateStore) sync(ctx context.Context, db *mongo.Database, fp Templat
 			"template_id": 1, "severity": 1, "tags": 1, "enabled": 1, "content": 1,
 		}).SetBatchSize(500))
 	if err != nil {
-		return fmt.Errorf("query nuclei templates: %w", err)
+		return nil, 0, fmt.Errorf("query nuclei templates: %w", err)
 	}
 	defer nCursor.Close(ctx)
 	for nCursor.Next(ctx) {
@@ -212,7 +253,7 @@ func (s *TemplateStore) sync(ctx context.Context, db *mongo.Database, fp Templat
 		}
 		ok, err := s.ensureFile(doc.Content, &written)
 		if err != nil {
-			return err
+			return nil, 0, err
 		}
 		if !ok {
 			continue
@@ -223,7 +264,7 @@ func (s *TemplateStore) sync(ctx context.Context, db *mongo.Database, fp Templat
 		}
 	}
 	if err := nCursor.Err(); err != nil {
-		return fmt.Errorf("iterate nuclei templates: %w", err)
+		return nil, 0, fmt.Errorf("iterate nuclei templates: %w", err)
 	}
 
 	// 自定义 POC
@@ -239,7 +280,7 @@ func (s *TemplateStore) sync(ctx context.Context, db *mongo.Database, fp Templat
 			"severity": 1, "tags": 1, "enabled": 1, "content": 1,
 		}).SetBatchSize(500))
 	if err != nil {
-		return fmt.Errorf("query custom pocs: %w", err)
+		return nil, 0, fmt.Errorf("query custom pocs: %w", err)
 	}
 	defer cCursor.Close(ctx)
 	for cCursor.Next(ctx) {
@@ -249,7 +290,7 @@ func (s *TemplateStore) sync(ctx context.Context, db *mongo.Database, fp Templat
 		}
 		ok, err := s.ensureFile(doc.Content, &written)
 		if err != nil {
-			return err
+			return nil, 0, err
 		}
 		if !ok {
 			continue
@@ -260,18 +301,9 @@ func (s *TemplateStore) sync(ctx context.Context, db *mongo.Database, fp Templat
 		}
 	}
 	if err := cCursor.Err(); err != nil {
-		return fmt.Errorf("iterate custom pocs: %w", err)
+		return nil, 0, fmt.Errorf("iterate custom pocs: %w", err)
 	}
-
-	orphans := s.cleanupOrphans(newEntries)
-	s.entries = newEntries
-	s.persistIndex(fp)
-
-	if s.logger != nil {
-		s.logger.Info("TemplateStore synced: %d entries (%d files written, %d orphans removed), dir=%s",
-			len(newEntries), written, orphans, s.baseDir)
-	}
-	return nil
+	return newEntries, written, nil
 }
 
 // ensureFile 内容寻址写盘：文件已存在（内容未变）则跳过；返回 false 表示内容为空
@@ -290,11 +322,14 @@ func (s *TemplateStore) ensureFile(content string, written *int) (bool, error) {
 	return true, nil
 }
 
-// cleanupOrphans 删除新索引未引用的库文件；硬链接语义保证不影响运行中的扫描
-func (s *TemplateStore) cleanupOrphans(entries map[string]*TemplateEntry) int {
-	referenced := make(map[string]bool, len(entries))
-	for _, e := range entries {
-		referenced[fileNameOfHash(e.Hash)] = true
+// cleanupOrphans 删除所有给定索引都未引用的库文件。切换索引时同时传入新旧索引：
+// 读锁外仍持有旧路径的任务不会被清库影响；旧索引独有文件在下一次同步时清理。
+func (s *TemplateStore) cleanupOrphans(indexSets ...map[string]*TemplateEntry) int {
+	referenced := make(map[string]bool)
+	for _, entries := range indexSets {
+		for _, e := range entries {
+			referenced[fileNameOfHash(e.Hash)] = true
+		}
 	}
 	dirents, err := os.ReadDir(s.baseDir)
 	if err != nil {
@@ -316,11 +351,11 @@ func (s *TemplateStore) cleanupOrphans(entries map[string]*TemplateEntry) int {
 }
 
 // persistIndex 索引落盘（临时文件 + 原子改名），供重启后免拉取复用
-func (s *TemplateStore) persistIndex(fp TemplateFingerprint) {
+func (s *TemplateStore) persistIndex(fp TemplateFingerprint, entries map[string]*TemplateEntry) {
 	data, err := json.Marshal(struct {
 		Fingerprint TemplateFingerprint       `json:"fingerprint"`
 		Entries     map[string]*TemplateEntry `json:"entries"`
-	}{Fingerprint: fp, Entries: s.entries})
+	}{Fingerprint: fp, Entries: entries})
 	if err != nil {
 		return
 	}
@@ -545,7 +580,7 @@ func appendBoundedMissingID(ids []string, id string) []string {
 }
 
 // entryPath 返回库文件绝对路径；文件缺失（异常状态）返回空串由调用方按未命中处理。
-// 读锁内 Stat 是安全的：孤儿清理持写锁执行，不会并发删除。
+// 索引切换后的清理保留新旧索引引用的文件，返回的路径在当次任务内保持有效。
 func (s *TemplateStore) entryPath(e *TemplateEntry) string {
 	if len(e.Hash) < 16 {
 		return ""

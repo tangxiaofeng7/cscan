@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -110,27 +111,32 @@ func (w *Worker) loadHttpServiceMappings() (httpPorts, httpsPorts, nonHTTPPorts,
 	return len(resp.Config.HttpPorts), len(resp.Config.HttpsPorts), len(resp.Config.NonHttpPorts), len(resp.Mappings)
 }
 
-// getBlacklistMatcher 获取黑名单匹配器
-func (w *Worker) getBlacklistMatcher(ctx context.Context, taskId string) *utils.BlacklistMatcher {
-	// 直连 MongoDB 获取黑名单规则
-	resp, err := w.loadBlacklistRules(ctx)
-	if err != nil {
-		w.taskLog(taskId, LevelWarn, "Failed to get blacklist rules: %v", err)
-		return nil
+// phaseCoverage turns a phase helper outcome into coverage for the phase report. A nil
+// error means every input succeeded; a deadline means the phase was cut short (partial
+// when it already produced results); any other error means the inputs were not covered.
+func phaseCoverage(input int, err error, produced bool) scanner.Coverage {
+	cov := scanner.Coverage{Input: input, Attempted: input}
+	switch {
+	case err == nil:
+		cov.Succeeded = input
+	case errors.Is(err, context.DeadlineExceeded):
+		if produced && input > 1 {
+			cov.Succeeded = input - 1
+			cov.TimedOut = 1
+		} else {
+			cov.TimedOut = input
+		}
+	default:
+		switch {
+		case produced && input > 1:
+			cov.Succeeded, cov.Failed = input-1, 1
+		case produced:
+			cov.Succeeded, cov.Failed = 1, 1
+		default:
+			cov.Failed = input
+		}
 	}
-
-	if resp.Code != 0 {
-		w.taskLog(taskId, LevelWarn, "Get blacklist rules failed: %s", resp.Msg)
-		return nil
-	}
-
-	if len(resp.Rules) == 0 {
-		return nil
-	}
-
-	matcher := utils.NewBlacklistMatcher(resp.Rules)
-	w.taskLog(taskId, LevelDebug, "Loaded %d blacklist rules", matcher.RuleCount())
-	return matcher
+	return cov
 }
 
 // filterAssetsByBlacklist 使用黑名单过滤资产
@@ -150,14 +156,7 @@ func (w *Worker) filterAssetsByBlacklist(assets []*scanner.Asset, matcher *utils
 		}
 
 		// 检查IP地址
-		isBlacklisted := false
-		for _, ipInfo := range asset.IPV4 {
-			if matcher.IsIPBlacklisted(ipInfo.IP) {
-				isBlacklisted = true
-				break
-			}
-		}
-		if isBlacklisted {
+		if assetIPBlacklisted(asset, matcher) {
 			skippedCount++
 			continue
 		}
@@ -178,6 +177,49 @@ func (w *Worker) filterAssetsByBlacklist(assets []*scanner.Asset, matcher *utils
 	return filtered
 }
 
+// assetIPBlacklisted reports whether any IPv4 or IPv6 address of the asset is blacklisted.
+func assetIPBlacklisted(asset *scanner.Asset, matcher *utils.BlacklistMatcher) bool {
+	for _, ips := range [][]scanner.IPInfo{asset.IPV4, asset.IPV6} {
+		for _, ipInfo := range ips {
+			if matcher.IsIPBlacklisted(ipInfo.IP) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// filterValidationTargets applies the global blacklist to the operator-supplied targets of
+// validation and reverify tasks. A dropped single target is cleared so the task reports its
+// existing missing-target failure; batch URL lists are filtered in place. It returns the
+// number of dropped targets.
+func (w *Worker) filterValidationTargets(taskConfig map[string]interface{}, matcher *utils.BlacklistMatcher) int {
+	if matcher == nil || matcher.IsEmpty() {
+		return 0
+	}
+	dropped := 0
+	for _, key := range []string{"url", "authority", "host"} {
+		if v, _ := taskConfig[key].(string); v != "" && matcher.IsBlacklisted(v) {
+			taskConfig[key] = ""
+			dropped++
+		}
+	}
+	if urls, ok := taskConfig["urls"].([]interface{}); ok {
+		kept := make([]interface{}, 0, len(urls))
+		for _, item := range urls {
+			if u, _ := item.(string); u != "" && matcher.IsBlacklisted(u) {
+				dropped++
+				continue
+			}
+			kept = append(kept, item)
+		}
+		if dropped > 0 {
+			taskConfig["urls"] = kept
+		}
+	}
+	return dropped
+}
+
 // filterAssetsByExcludeHosts 使用排除目标过滤资产（检查解析的IP）
 // 与黑名单过滤类似，但专门用于端口扫描的排除目标配置
 func (w *Worker) filterAssetsByExcludeHosts(assets []*scanner.Asset, matcher *utils.BlacklistMatcher, taskId string) []*scanner.Asset {
@@ -195,12 +237,17 @@ func (w *Worker) filterAssetsByExcludeHosts(assets []*scanner.Asset, matcher *ut
 			continue
 		}
 
-		// 检查该资产解析出的所有IPv4地址
+		// 检查该资产解析出的所有IPv4/IPv6地址
 		isExcluded := false
-		for _, ipInfo := range asset.IPV4 {
-			if matcher.IsIPBlacklisted(ipInfo.IP) {
-				isExcluded = true
-				skippedHosts = append(skippedHosts, fmt.Sprintf("%s(%s)", asset.Host, ipInfo.IP))
+		for _, ips := range [][]scanner.IPInfo{asset.IPV4, asset.IPV6} {
+			for _, ipInfo := range ips {
+				if matcher.IsIPBlacklisted(ipInfo.IP) {
+					isExcluded = true
+					skippedHosts = append(skippedHosts, fmt.Sprintf("%s(%s)", asset.Host, ipInfo.IP))
+					break
+				}
+			}
+			if isExcluded {
 				break
 			}
 		}

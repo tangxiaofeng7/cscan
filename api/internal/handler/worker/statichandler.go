@@ -31,6 +31,10 @@ func DockerComposeWorkerHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 # 环境变量:
 #   CSCAN_SERVER: API 服务器地址 (必填)
 #   CSCAN_KEY: 安装密钥 (必填，从管理后台获取)
+#   CSCAN_ALLOW_PLAINTEXT: CSCAN_SERVER 为明文 http 地址时设为 1，否则 Worker 拒绝连接
+#   CSCAN_REDIS_ADDR: 中心 Redis 地址
+#   CSCAN_REDIS_PASSWORD: 中心 Redis 访问密码，供 API 和 Worker 派生节点密码加密密钥
+#   CSCAN_PROXY_KEY: 仅在升级时用于读取旧版节点密码（可选）
 #   CSCAN_NAME: Worker 名称 (可选，默认自动生成)
 #   CSCAN_WORKER_NAME: 容器名 (可选，同机多 Worker 时用于避免冲突，默认 cscan-worker)
 #   CSCAN_CONCURRENCY: 并发数 (可选，留空则 Worker 按自身 cgroup 内存自动推导)
@@ -56,6 +60,10 @@ services:
     environment:
       - CSCAN_SERVER=${CSCAN_SERVER}
       - CSCAN_KEY=${CSCAN_KEY}
+      - CSCAN_ALLOW_PLAINTEXT=${CSCAN_ALLOW_PLAINTEXT:-}
+      - CSCAN_REDIS_ADDR=${CSCAN_REDIS_ADDR:-}
+      - CSCAN_REDIS_PASSWORD=${CSCAN_REDIS_PASSWORD:-}
+      - CSCAN_PROXY_KEY=${CSCAN_PROXY_KEY:-}
       - CSCAN_NAME=${CSCAN_NAME:-}
       - CSCAN_CONCURRENCY=${CSCAN_CONCURRENCY:-}
 `
@@ -154,6 +162,7 @@ services:
     environment:
       - CSCAN_SERVER=${CSCAN_SERVER}
       - CSCAN_KEY=${CSCAN_KEY}
+      - CSCAN_ALLOW_PLAINTEXT=${CSCAN_ALLOW_PLAINTEXT:-}
       - CSCAN_NAME=${CSCAN_NAME:-}
       - CSCAN_CONCURRENCY=${CSCAN_CONCURRENCY:-}
 EOF
@@ -207,7 +216,7 @@ foreach ($a in $args) {
   if ($a -eq '--colocated') { $Mode = 'colocated' }
   elseif ($a -eq '--standalone') { $Mode = 'standalone' }
   elseif ($a -eq '-h' -or $a -eq '--help') { Write-Host '用法: $env:CSCAN_SERVER=... $env:CSCAN_KEY=... powershell -File worker-tune.ps1 [--standalone|--colocated]'; exit 0 }
-  else { Write-Error "未知参数: $a"; exit 1 }
+  else { Write-Error 'Unrecognized argument.'; exit 1 }
 }
 
 if (-not $env:CSCAN_SERVER) { Write-Error '请设置 CSCAN_SERVER（API 服务器地址）'; exit 1 }
@@ -217,8 +226,8 @@ $Base = 'docker-compose-worker.yaml'
 $Override = 'docker-compose.worker.override.yml'
 
 if (-not (Test-Path $Base)) {
-  Write-Host "[worker-tune] 未找到 $Base，正在从 $env:CSCAN_SERVER 下载..."
-  try { Invoke-WebRequest -Uri "$env:CSCAN_SERVER/static/docker-compose-worker.yaml" -OutFile $Base } catch { Write-Error "下载失败，请先手动下载: $env:CSCAN_SERVER/static/docker-compose-worker.yaml"; exit 1 }
+  Write-Host '[worker-tune] Downloading missing configuration...'
+  try { Invoke-WebRequest -Uri "$env:CSCAN_SERVER/static/docker-compose-worker.yaml" -OutFile $Base } catch { Write-Error 'Configuration download failed.'; exit 1 }
 }
 
 try { $HostMb = [int]((Get-CimInstance Win32_PhysicalMemory | Measure-Object Capacity -Sum).Sum / 1MB) } catch { $HostMb = 4096 }
@@ -258,6 +267,7 @@ services:
     environment:
       - CSCAN_SERVER=$server
       - CSCAN_KEY=$key
+      - CSCAN_ALLOW_PLAINTEXT=$env:CSCAN_ALLOW_PLAINTEXT
       - CSCAN_NAME=$name
       - CSCAN_CONCURRENCY=$conc
 "@
@@ -266,10 +276,15 @@ Set-Content -Path $Override -Value $overrideContent -Encoding utf8
 $cmd = Get-ComposeCmd
 Write-Host '[worker-tune] 正在启动 Worker（应用 override）...'
 Invoke-Expression "$cmd -f $Base -f $Override up -d"
-Write-Host "[worker-tune] 完成。查看: $cmd -f $Base -f $Override ps"
+if (-not $? -or $LASTEXITCODE -ne 0) {
+  [Console]::Error.WriteLine('[worker-tune] Command failed.')
+  exit 1
+}
+Write-Host '[worker-tune] Command returned zero. Worker status is unverified.'
 `
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.Header().Set("Content-Disposition", "attachment; filename=worker-tune.ps1")
-		w.Write([]byte(content))
+		// Windows PowerShell 5.1 requires a BOM to recognize UTF-8.
+		w.Write([]byte("\uFEFF" + content))
 	}
 }

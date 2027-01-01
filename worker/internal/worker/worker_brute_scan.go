@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -10,11 +11,15 @@ import (
 	"cscan/internal/scheduler"
 )
 
-func (w *Worker) executeBruteScan(ctx context.Context, task *scheduler.TaskInfo, assets []*scanner.Asset, config *scheduler.BruteScanConfig, orgId string) []*scanner.Vulnerability {
+// executeBruteScan returns the weak passwords found and the phase error, if any. The
+// error feeds the phase coverage so a missing dictionary or plugin is not reported
+// as a clean scan.
+func (w *Worker) executeBruteScan(ctx context.Context, task *scheduler.TaskInfo, assets []*scanner.Asset, config *scheduler.BruteScanConfig, orgId string) (vulns []*scanner.Vulnerability, err error) {
 	// 添加 panic 恢复机制
 	defer func() {
 		if r := recover(); r != nil {
 			w.taskLog(task.TaskId, LevelError, "Brute scan panic recovered: %v, stack: %s", r, string(getStackTrace()))
+			vulns, err = nil, fmt.Errorf("brute scan panic: %v", r)
 		}
 	}()
 
@@ -43,7 +48,7 @@ func (w *Worker) executeBruteScan(ctx context.Context, task *scheduler.TaskInfo,
 
 	if len(bruteAssets) == 0 {
 		w.taskLog(task.TaskId, LevelInfo, "Brute scan: skipped (no service assets)")
-		return nil
+		return nil, nil
 	}
 
 	// 预检查：是否有资产匹配到暴力破解插件
@@ -57,7 +62,7 @@ func (w *Worker) executeBruteScan(ctx context.Context, task *scheduler.TaskInfo,
 	}
 	if !hasPlugin {
 		w.taskLog(task.TaskId, LevelInfo, "Brute scan: skipped (no matching brute-force plugin for detected services)")
-		return nil
+		return nil, nil
 	}
 
 	w.taskLog(task.TaskId, LevelInfo, "Brute scan: %d target assets, services=%v", len(bruteAssets), config.Services)
@@ -79,7 +84,7 @@ func (w *Worker) executeBruteScan(ctx context.Context, task *scheduler.TaskInfo,
 	dictResp, err := w.loadWeakpassDicts(ctx, dictIds, targetServices)
 	if err != nil {
 		w.taskLog(task.TaskId, LevelError, "Brute scan: get dicts failed: %v", err)
-		return nil
+		return nil, fmt.Errorf("brute scan: load dictionaries: %w", err)
 	}
 
 	if len(dictResp.Dicts) > 0 {
@@ -158,13 +163,13 @@ func (w *Worker) executeBruteScan(ctx context.Context, task *scheduler.TaskInfo,
 	// 如果没有获取到字典内容且没有启用默认字典，跳过
 	if usernameDict == "" && passwordDict == "" && len(serviceDicts) == 0 && !config.UseDefaultDict {
 		w.taskLog(task.TaskId, LevelWarn, "Brute scan: no dicts configured")
-		return nil
+		return nil, errors.New("brute scan: no weak-password dictionaries configured")
 	}
 
 	// 构建扫描配置 - 使用 Worker 的并发数
 	bruteScanConfig := &scanner.BruteScanConfig{
 		Services:       config.Services,
-		Threads:        w.config.Concurrency, // 使用 Worker 并发数
+		Threads:        w.workerConcurrency(), // 使用 Worker 并发数
 		Timeout:        config.Timeout,
 		DelayMs:        config.DelayMs,
 		UseDefaultDict: config.UseDefaultDict,
@@ -194,17 +199,17 @@ func (w *Worker) executeBruteScan(ctx context.Context, task *scheduler.TaskInfo,
 	bruteScanner, ok := w.scanners["brutescan"]
 	if !ok {
 		w.taskLog(task.TaskId, LevelError, "Brute scan: brutescan scanner not found")
-		return nil
+		return nil, errors.New("brute scan: scanner not available")
 	}
 
 	// 执行扫描
 	result, err := bruteScanner.Scan(ctx, scanConfig)
 	if err != nil {
 		w.taskLog(task.TaskId, LevelError, "Brute scan error: %v", err)
-		return nil
+		return nil, fmt.Errorf("brute scan: %w", err)
 	}
 
-	return result.Vulnerabilities
+	return result.Vulnerabilities, nil
 }
 
 // executeDirScan 执行目录扫描阶段

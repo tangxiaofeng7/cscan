@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"cscan/internal/scheduler"
+	"cscan/internal/sysresources"
 )
 
 func (w *Worker) keepAliveLoop() {
@@ -16,7 +17,7 @@ func (w *Worker) keepAliveLoop() {
 
 	const (
 		normalInterval   = 30 * time.Second // 正常心跳间隔
-		circuitInterval  = 60 * time.Second // 熔断期间心跳间隔
+		circuitInterval  = 45 * time.Second // 熔断期间心跳间隔，须小于服务端心跳 TTL（60s），避免熔断期间被判离线
 		circuitThreshold = 5                // 连续失败多少次进入熔断
 	)
 
@@ -73,27 +74,33 @@ func (w *Worker) sendHeartbeatWithRetry() error {
 	return lastErr
 }
 
+func (w *Worker) heartbeatRequest() *HeartbeatReq {
+	resources := sysresources.Collect()
+	w.mu.RLock()
+	req := &HeartbeatReq{
+		IP:                 w.config.IP,
+		Resources:          &resources,
+		TaskStartedNumber:  int32(w.taskStarted),
+		TaskExecutedNumber: int32(w.taskExecuted),
+		Concurrency:        w.config.Concurrency,
+	}
+	w.mu.RUnlock()
+	// 保留旧版心跳的负载字段，采集失败时仍按 0 上报。
+	if resources.CPUPercent != nil {
+		req.CpuLoad = *resources.CPUPercent
+	}
+	if resources.MemoryPercent != nil {
+		req.MemUsed = *resources.MemoryPercent
+	}
+	return req
+}
+
 // doSendHeartbeat 执行心跳发送
 func (w *Worker) doSendHeartbeat(ctx context.Context) error {
-	cpuLoad := GetCPULoad()
-	memUsed := GetMemoryUsage()
-
-	if cpuLoad < 0 || cpuLoad > 100 {
-		cpuLoad = 0.0
-	}
-	if memUsed < 0 || memUsed > 100 {
-		memUsed = 0.0
-	}
-
-	// 修复 #27：读取 concurrency 时加 RLock，避免与 applyConcurrency 写入竞争
-	w.mu.RLock()
-	concurrency := w.config.Concurrency
-	w.mu.RUnlock()
-
+	req := w.heartbeatRequest()
 	// 优先使用 Redis 直连
 	if w.schedClient != nil {
-		resp, err := w.schedClient.KeepAliveWithResponse(ctx, cpuLoad, memUsed,
-			w.taskStarted, w.taskExecuted, concurrency)
+		resp, err := w.schedClient.KeepAliveWithResponse(ctx, req)
 		if err != nil {
 			return err
 		}
@@ -117,18 +124,7 @@ func (w *Worker) doSendHeartbeat(ctx context.Context) error {
 	}
 
 	// 回退到 HTTP
-	resp, err := w.httpClient.Heartbeat(ctx, &HeartbeatReq{
-		WorkerName:         w.workerName,
-		InstanceID:         w.instanceID,
-		TaskProtocol:       w.taskProtocol,
-		IP:                 w.config.IP,
-		CpuLoad:            cpuLoad,
-		MemUsed:            memUsed,
-		TaskStartedNumber:  int32(w.taskStarted),
-		TaskExecutedNumber: int32(w.taskExecuted),
-		IsDaemon:           false,
-		Concurrency:        concurrency,
-	})
+	resp, err := w.httpClient.Heartbeat(ctx, req)
 	if err != nil {
 		return err
 	}
@@ -166,35 +162,12 @@ func (w *Worker) maintainDrainHeartbeat(stop <-chan struct{}) {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 
-		cpuLoad := GetCPULoad()
-		memUsed := GetMemoryUsage()
-		if cpuLoad < 0 || cpuLoad > 100 {
-			cpuLoad = 0
-		}
-		if memUsed < 0 || memUsed > 100 {
-			memUsed = 0
-		}
-		w.mu.RLock()
-		concurrency := w.config.Concurrency
-		taskStarted := w.taskStarted
-		taskExecuted := w.taskExecuted
-		w.mu.RUnlock()
-
+		req := w.heartbeatRequest()
 		var err error
 		if w.schedClient != nil {
-			err = w.schedClient.KeepAlive(ctx, cpuLoad, memUsed, taskStarted, taskExecuted, concurrency)
+			err = w.schedClient.KeepAlive(ctx, req)
 		} else if w.httpClient != nil {
-			_, err = w.httpClient.Heartbeat(ctx, &HeartbeatReq{
-				WorkerName:         w.workerName,
-				InstanceID:         w.instanceID,
-				TaskProtocol:       w.taskProtocol,
-				IP:                 w.config.IP,
-				CpuLoad:            cpuLoad,
-				MemUsed:            memUsed,
-				TaskStartedNumber:  int32(taskStarted),
-				TaskExecutedNumber: int32(taskExecuted),
-				Concurrency:        concurrency,
-			})
+			_, err = w.httpClient.Heartbeat(ctx, req)
 		}
 		if err != nil {
 			w.logger.Warn("drain heartbeat failed: %v", err)

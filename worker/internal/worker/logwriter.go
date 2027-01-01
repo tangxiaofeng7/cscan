@@ -186,8 +186,13 @@ func (l *TaskLoggerWS) Event(level, msg, event, phase, outcome string, fields ma
 var globalMongoLogger *MongoLogger
 
 // InitGlobalMongoLogger 初始化全局 MongoDB 日志写入器
-func InitGlobalMongoLogger(db *mongo.Database, workerName string) {
-	globalMongoLogger = NewMongoLogger(db, workerName)
+func InitGlobalMongoLogger(db *mongo.Database, workerName string, run *RunDir) error {
+	logger, err := NewMongoLogger(db, workerName, run)
+	if err != nil {
+		return err
+	}
+	globalMongoLogger = logger
+	return nil
 }
 
 // UpdateGlobalMongoLoggerWorkerName 更新全局日志器的 worker 名称（rename 后调用）

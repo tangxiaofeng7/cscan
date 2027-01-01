@@ -2,8 +2,32 @@ package worker
 
 import (
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 )
+
+func TestUnownedReceiptRejected(t *testing.T) {
+	for _, body := range []string{
+		`{"taskId":"child","mainTaskId":"parent"}`,
+		`{"taskId":"child","mainTaskId":"parent","leaseToken":""}`,
+		`{"taskId":"child","mainTaskId":"parent","leaseToken":null}`,
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+		response := httptest.NewRecorder()
+		// This validation must finish before reading or mutating shared state.
+		WorkerSubTaskDoneHandler(nil).ServeHTTP(response, req)
+		var receipt WorkerSubTaskDoneResp
+		if err := json.Unmarshal(response.Body.Bytes(), &receipt); err != nil {
+			t.Fatal(err)
+		}
+		if receipt.Code != http.StatusBadRequest || receipt.Success || receipt.Recorded || receipt.Finalized {
+			t.Errorf("missing lease returned code %d, success=%t, recorded=%t, finalized=%t",
+				receipt.Code, receipt.Success, receipt.Recorded, receipt.Finalized)
+		}
+	}
+}
 
 // Validates: Requirements 3.15.
 func TestWorkerSubTaskDoneReqAcceptsLegacyPayloadWithoutSummary(t *testing.T) {

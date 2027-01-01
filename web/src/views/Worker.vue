@@ -1,35 +1,52 @@
 <template>
   <div class="worker-page">
-    <el-card class="action-card">
-      <el-button type="primary" @click="loadData" :loading="loading">
-        <el-icon><Refresh /></el-icon>{{ $t('worker.refreshStatus') }}
-      </el-button>
-      <el-button type="success" @click="openInstallDialog">
+    <PageHeading :title="$t('navigation.workerNodes')">
+      <el-button type="primary" @click="openInstallDialog">
         <el-icon><Download /></el-icon>{{ $t('worker.installWorker') }}
       </el-button>
-      <span v-if="loading" class="loading-hint">{{ $t('worker.queryingStatus') }}</span>
-      <el-switch 
-        v-model="autoRefresh" 
-        :active-text="$t('worker.autoRefresh')" 
-        style="margin-left: 15px"
-        @change="toggleAutoRefresh"
-      />
-    </el-card>
+    </PageHeading>
 
-    <el-card style="margin-bottom: 20px">
-      <el-table :data="tableData" v-loading="loading" stripe max-height="500">
-        <el-table-column prop="name" :label="$t('worker.workerName')" min-width="160">
+    <el-card class="worker-table">
+      <div class="table-toolbar">
+        <el-switch
+          v-model="autoRefresh"
+          :aria-label="$t('worker.autoRefresh')"
+          :active-text="$t('worker.autoRefresh')"
+          @change="toggleAutoRefresh"
+        />
+        <span v-if="loading" class="loading-hint">{{ $t('worker.queryingStatus') }}</span>
+      </div>
+      <el-alert v-if="logAccessDenied" type="warning" :title="$t('auth.accessChanged')" :closable="false" show-icon />
+      <ReadFailure v-if="failed" @retry="loadData" />
+      <el-table v-else :data="tableData" v-loading="loading" v-fit-table max-height="var(--list-height, 55dvh)">
+        <el-table-column prop="name" :label="$t('worker.workerName')" :min-width="compact ? 192 : 160">
           <template #default="{ row }">
-            <span 
-              class="editable-name" 
-              @click="openRenameDialog(row)"
-              :title="$t('worker.clickToEditName')"
-            >
-              {{ row.name }}
-              <el-icon class="edit-icon"><Edit /></el-icon>
-            </span>
+            <span class="worker-name">{{ row.name }}</span>
+            <div v-if="compact" class="worker-summary">
+              <span>{{ row.status === 'running' ? $t('worker.running') : $t('worker.offline') }}</span>
+              <strong v-if="row.status === 'running' && row.healthStatus">{{ getHealthStatusText(row.healthStatus) }}</strong>
+              <small>{{ $t('worker.lastResponse') }} · {{ row.updateTime || '—' }}</small>
+            </div>
           </template>
         </el-table-column>
+        <el-table-column v-if="!compact" prop="status" :label="$t('worker.status')" width="120">
+          <template #default="{ row }">
+            <div>
+              <el-tag :type="row.status === 'running' ? 'success' : 'danger'">
+                {{ row.status === 'running' ? $t('worker.running') : $t('worker.offline') }}
+              </el-tag>
+              <el-tag
+                v-if="row.healthStatus && row.healthStatus !== 'healthy' && row.status === 'running'"
+                :type="getHealthStatusType(row.healthStatus)"
+                size="small"
+                style="margin-left: 4px"
+              >
+                {{ getHealthStatusText(row.healthStatus) }}
+              </el-tag>
+            </div>
+          </template>
+        </el-table-column>
+        <el-table-column v-if="!compact" prop="updateTime" :label="$t('worker.lastResponse')" width="176" />
         <el-table-column prop="ip" :label="$t('worker.ipAddress')" width="130">
           <template #default="{ row }">
             {{ row.ip || '-' }}
@@ -37,12 +54,14 @@
         </el-table-column>
         <el-table-column prop="cpuLoad" :label="$t('worker.cpuLoad')" width="110">
           <template #default="{ row }">
-            <el-progress :percentage="Math.round(row.cpuLoad)" :stroke-width="10" :color="getLoadColor(row.cpuLoad)" />
+            <el-progress v-if="validLoad(row.cpuLoad)" :percentage="Math.round(row.cpuLoad)" :stroke-width="10" :color="getLoadColor(row.cpuLoad)" />
+            <span v-else>—</span>
           </template>
         </el-table-column>
         <el-table-column prop="memUsed" :label="$t('worker.memUsage')" width="110">
           <template #default="{ row }">
-            <el-progress :percentage="Math.round(row.memUsed)" :stroke-width="10" :color="getLoadColor(row.memUsed)" />
+            <el-progress v-if="validLoad(row.memUsed)" :percentage="Math.round(row.memUsed)" :stroke-width="10" :color="getLoadColor(row.memUsed)" />
+            <span v-else>—</span>
           </template>
         </el-table-column>
         <el-table-column prop="taskCount" :label="$t('worker.executedTasks')" width="95" />
@@ -54,48 +73,34 @@
             <span v-else>0</span>
           </template>
         </el-table-column>
-        <el-table-column prop="concurrency" :label="$t('worker.concurrency')" width="110">
+        <el-table-column prop="concurrency" :label="$t('worker.concurrency')" :width="locale === 'en-US' ? 142 : 110">
           <template #default="{ row }">
             <div class="concurrency-cell">
-              <span
+              <button type="button"
                 class="editable-name"
+                :disabled="row.status !== 'running'"
+                :aria-label="$t('worker.clickToEditConcurrency') + ' ' + row.name + ' ' + (row.concurrency || 5)"
                 @click="openConcurrencyDialog(row)"
                 :title="$t('worker.clickToEditConcurrency')"
               >
                 {{ row.concurrency || 5 }}
                 <el-icon class="edit-icon"><Edit /></el-icon>
-              </span>
+              </button>
             </div>
           </template>
         </el-table-column>
-        <el-table-column prop="status" :label="$t('worker.status')" width="120">
-          <template #default="{ row }">
-            <div>
-              <el-tag :type="row.status === 'running' ? 'success' : 'danger'">
-                {{ row.status === 'running' ? $t('worker.running') : $t('worker.offline') }}
-              </el-tag>
-              <el-tag 
-                v-if="row.healthStatus && row.healthStatus !== 'healthy' && row.status === 'running'" 
-                :type="getHealthStatusType(row.healthStatus)"
-                size="small"
-                style="margin-left: 4px"
-              >
-                {{ getHealthStatusText(row.healthStatus) }}
-              </el-tag>
-            </div>
-          </template>
-        </el-table-column>
-        <el-table-column prop="updateTime" :label="$t('worker.lastResponse')" width="165" />
-        <el-table-column :label="$t('common.operation')" width="260" fixed="right">
+        <el-table-column :label="$t('common.operation')" width="156" :fixed="compact || locale === 'en-US' ? false : 'right'">
           <template #default="{ row }">
             <el-button
+              v-if="canReadLogs"
               link
               size="small"
-              type="info"
-              @click="toggleLogPanel(row.name)"
+              type="primary"
+              aria-haspopup="dialog"
+              @click="logDrawer.open(row.name, $event.currentTarget)"
             >{{ $t('worker.logs') }}</el-button>
             <el-popconfirm
-              :title="$t('worker.confirmRestart')"
+              :title="restartWarning(row.runningCount)"
               :confirm-button-text="$t('common.confirm')"
               :cancel-button-text="$t('common.cancel')"
               @confirm="restartWorker(row.name)"
@@ -105,36 +110,20 @@
                   link
                   size="small"
                   type="warning"
-                  :disabled="row.status !== 'running'"
+                  :disabled="row.status !== 'running' || restarting.has(row.name)"
                 >{{ $t('worker.restart') }}</el-button>
               </template>
             </el-popconfirm>
           </template>
         </el-table-column>
+        <template #empty>
+          <el-empty v-if="!loading" :image-size="76" :description="$t('worker.noWorkerNodes')" />
+        </template>
       </el-table>
-
-      <el-empty v-if="!loading && tableData.length === 0" :description="$t('worker.noWorkerNodes')" />
     </el-card>
 
-    <!-- 重命名对话框 -->
-    <el-dialog v-model="renameDialogVisible" :title="$t('worker.modifyWorkerName')" width="400px">
-      <el-form :model="renameForm" label-width="80px">
-        <el-form-item :label="$t('worker.originalName')">
-          <el-input v-model="renameForm.oldName" disabled />
-        </el-form-item>
-        <el-form-item :label="$t('worker.newName')">
-          <el-input v-model="renameForm.newName" :placeholder="$t('worker.enterNewWorkerName')" />
-        </el-form-item>
-      </el-form>
-      <template #footer>
-        <el-button @click="renameDialogVisible = false">{{ $t('common.cancel') }}</el-button>
-        <el-button type="primary" @click="submitRename" :loading="renameLoading">{{ $t('common.confirm') }}</el-button>
-      </template>
-    </el-dialog>
-
-    <!-- 并发数编辑对话框 -->
-    <el-dialog v-model="concurrencyDialogVisible" :title="$t('worker.modifyConcurrency')" width="400px">
-      <el-form :model="concurrencyForm" label-width="80px">
+    <AppDrawer v-model="concurrencyDialogVisible" :title="$t('worker.modifyConcurrency')" size="440px" :locked="concurrencyLoading">
+      <el-form :model="concurrencyForm" :label-position="compact ? 'top' : 'right'" label-width="auto">
         <el-form-item label="Worker">
           <el-input v-model="concurrencyForm.name" disabled />
         </el-form-item>
@@ -151,37 +140,37 @@
         </el-form-item>
       </el-form>
       <template #footer>
-        <el-button @click="concurrencyDialogVisible = false">{{ $t('common.cancel') }}</el-button>
+        <el-button :disabled="concurrencyLoading" @click="concurrencyDialogVisible = false">{{ $t('common.cancel') }}</el-button>
         <el-button
           type="primary"
           @click="submitConcurrency"
           :loading="concurrencyLoading"
         >{{ $t('common.confirm') }}</el-button>
       </template>
-    </el-dialog>
+    </AppDrawer>
 
-    <!-- Worker安装对话框 -->
-    <el-dialog v-model="installDialogVisible" :title="$t('worker.installWorkerProbe')" width="860px">
-      <div class="install-dialog">
-        <el-alert type="success" :closable="false" style="margin-bottom: 20px">
+    <AppDrawer v-model="installDialogVisible" :title="$t('worker.installWorkerProbe')" size="860px" read-only>
+      <ReadFailure v-if="installFailed" :message="$t(installError)" @retry="loadInstallCommand()" />
+      <div v-else-if="!installReady" v-loading="installLoading" style="min-height: 80px" />
+      <div v-else class="install-dialog">
+        <el-alert type="warning" :closable="false" style="margin-bottom: 20px">
           <template #title>
             {{ $t('worker.dockerDeployNote') }}
           </template>
         </el-alert>
 
-        <el-form label-width="100px" v-if="installInfo.installKey">
+        <el-form label-width="100px">
           <el-form-item :label="$t('worker.installKey')">
             <div class="key-display">
               <code>{{ installInfo.installKey }}</code>
               <el-button
                 size="small"
-                @click="copyToClipboard(installInfo.installKey)"
-              >{{ $t('common.copy') }}</el-button>
+                @click="copyToClipboard(installInfo.installKey, 'installKey')"
+              >{{ t(clipboard.has('installKey') ? 'feedback.copied' : 'common.copy') }}</el-button>
               <el-button
                 size="small"
                 type="warning"
                 @click="refreshInstallKey"
-                :loading="refreshKeyLoading"
               >{{ $t('common.refreshKey') }}</el-button>
             </div>
           </el-form-item>
@@ -194,14 +183,14 @@
           </el-form-item>
 
           <el-form-item :label="$t('worker.mongoAddress')">
-            <code class="server-addr-code">{{ installInfo.mongoUri || 'localhost:27017/cscan' }}</code>
+            <code class="server-addr-code">{{ installInfo.mongoUri }}</code>
             <span
               style="margin-left: 10px; color: var(--el-text-color-secondary); font-size: 12px;"
             >（{{ $t('worker.mongoConnectAddress') }}）</span>
           </el-form-item>
 
           <el-form-item :label="$t('worker.redisAddress')">
-            <code class="server-addr-code">{{ installInfo.redisAddr || 'localhost:6379' }}</code>
+            <code class="server-addr-code">{{ installInfo.redisAddr }}</code>
             <span
               style="margin-left: 10px; color: var(--el-text-color-secondary); font-size: 12px;"
             >（{{ $t('worker.redisConnectAddress') }}）</span>
@@ -210,6 +199,13 @@
 
         <el-divider content-position="left">{{ $t('worker.dockerDeployCommand') }}</el-divider>
 
+        <el-alert
+          v-if="installOsTab === 'windows' || installOsTab === 'cmd'"
+          class="windows-risk"
+          type="warning"
+          :closable="false"
+          :title="$t('worker.windowsResultWarning')"
+        />
         <el-tabs v-model="installOsTab" type="border-card">
           <el-tab-pane label="Linux / macOS" name="linux">
             <div class="command-section">
@@ -218,8 +214,8 @@
                 <code>curl -O {{ installInfo.downloadUrl }}/static/worker-tune.sh</code>
                 <el-button
                   size="small"
-                  @click="copyToClipboard(linuxDownloadCmd)"
-                >{{ $t('common.copy') }}</el-button>
+                  @click="copyToClipboard(linuxDownloadCmd, 'linuxDownload')"
+                >{{ t(clipboard.has('linuxDownload') ? 'feedback.copied' : 'common.copy') }}</el-button>
               </div>
 
               <p class="command-title" style="margin-top: 15px">2. {{ $t('worker.startProbe') }}</p>
@@ -227,8 +223,8 @@
                 <code>{{ linuxStartCmd }}</code>
                 <el-button
                   size="small"
-                  @click="copyToClipboard(linuxStartCmd)"
-                >{{ $t('common.copy') }}</el-button>
+                  @click="copyToClipboard(linuxStartCmd, 'linuxStart')"
+                >{{ t(clipboard.has('linuxStart') ? 'feedback.copied' : 'common.copy') }}</el-button>
               </div>
 
               <p class="command-title" style="margin-top: 15px">{{ $t('worker.oneKeyExecute') }}</p>
@@ -236,8 +232,8 @@
                 <code>{{ linuxOneKeyCmd }}</code>
                 <el-button
                   size="small"
-                  @click="copyToClipboard(linuxOneKeyCmd)"
-                >{{ $t('common.copy') }}</el-button>
+                  @click="copyToClipboard(linuxOneKeyCmd, 'linuxSetup')"
+                >{{ t(clipboard.has('linuxSetup') ? 'feedback.copied' : 'common.copy') }}</el-button>
               </div>
             </div>
           </el-tab-pane>
@@ -247,19 +243,19 @@
               <p class="command-title">1. {{ $t('worker.downloadConfig') }}</p>
               <div class="command-box">
                 <code>{{ psDownloadCmd }}</code>
-                <el-button size="small" @click="copyToClipboard(psDownloadCmd)">{{ $t('common.copy') }}</el-button>
+                <el-button size="small" @click="copyToClipboard(psDownloadCmd, 'psDownload')">{{ t(clipboard.has('psDownload') ? 'feedback.copied' : 'common.copy') }}</el-button>
               </div>
 
               <p class="command-title" style="margin-top: 15px">2. {{ $t('worker.startProbe') }}</p>
               <div class="command-box">
                 <code>{{ psStartCmd }}</code>
-                <el-button size="small" @click="copyToClipboard(psStartCmd)">{{ $t('common.copy') }}</el-button>
+                <el-button size="small" @click="copyToClipboard(psStartCmd, 'psStart')">{{ t(clipboard.has('psStart') ? 'feedback.copied' : 'common.copy') }}</el-button>
               </div>
 
               <p class="command-title" style="margin-top: 15px">{{ $t('worker.oneKeyExecute') }}</p>
               <div class="command-box">
                 <code>{{ psOneKeyCmd }}</code>
-                <el-button size="small" @click="copyToClipboard(psOneKeyCmd)">{{ $t('common.copy') }}</el-button>
+                <el-button size="small" @click="copyToClipboard(psOneKeyCmd, 'psSetup')">{{ t(clipboard.has('psSetup') ? 'feedback.copied' : 'common.copy') }}</el-button>
               </div>
             </div>
           </el-tab-pane>
@@ -271,8 +267,8 @@
                 <code>curl -O {{ installInfo.downloadUrl }}/static/worker-tune.ps1</code>
                 <el-button
                   size="small"
-                  @click="copyToClipboard(cmdDownloadCmd)"
-                >{{ $t('common.copy') }}</el-button>
+                  @click="copyToClipboard(cmdDownloadCmd, 'cmdDownload')"
+                >{{ t(clipboard.has('cmdDownload') ? 'feedback.copied' : 'common.copy') }}</el-button>
               </div>
 
               <p class="command-title" style="margin-top: 15px">2. {{ $t('worker.setEnvAndStart') }}</p>
@@ -280,8 +276,8 @@
                 <code>{{ cmdStartCmd }}</code>
                 <el-button
                   size="small"
-                  @click="copyToClipboard(cmdStartCmd)"
-                >{{ $t('common.copy') }}</el-button>
+                  @click="copyToClipboard(cmdStartCmd, 'cmdStart')"
+                >{{ t(clipboard.has('cmdStart') ? 'feedback.copied' : 'common.copy') }}</el-button>
               </div>
             </div>
           </el-tab-pane>
@@ -290,15 +286,15 @@
         <el-divider content-position="left">{{ $t('worker.commonOperations') }}</el-divider>
 
         <div class="command-section">
-          <el-row :gutter="20">
+          <el-row>
             <el-col :span="12">
               <p class="command-title">{{ $t('worker.viewLogs') }}</p>
               <div class="command-box small">
                 <code>docker compose -f docker-compose-worker.yaml logs -f</code>
                 <el-button
                   size="small"
-                  @click="copyToClipboard('docker compose -f docker-compose-worker.yaml logs -f')"
-                >{{ $t('common.copy') }}</el-button>
+                  @click="copyToClipboard('docker compose -f docker-compose-worker.yaml logs -f', 'logs')"
+                >{{ t(clipboard.has('logs') ? 'feedback.copied' : 'common.copy') }}</el-button>
               </div>
             </el-col>
             <el-col :span="12">
@@ -307,31 +303,25 @@
                 <code>docker compose -f docker-compose-worker.yaml down</code>
                 <el-button
                   size="small"
-                  @click="copyToClipboard('docker compose -f docker-compose-worker.yaml down')"
-                >{{ $t('common.copy') }}</el-button>
+                  @click="copyToClipboard('docker compose -f docker-compose-worker.yaml down', 'down')"
+                >{{ t(clipboard.has('down') ? 'feedback.copied' : 'common.copy') }}</el-button>
               </div>
             </el-col>
           </el-row>
-          <el-row :gutter="20" style="margin-top: 10px">
+          <el-row style="margin-top: 10px">
             <el-col :span="12">
               <p class="command-title">{{ $t('worker.restartProbe') }}</p>
               <div class="command-box small">
                 <code>docker compose -f docker-compose-worker.yaml restart</code>
                 <el-button
                   size="small"
-                  @click="copyToClipboard('docker compose -f docker-compose-worker.yaml restart')"
-                >{{ $t('common.copy') }}</el-button>
+                  @click="copyToClipboard('docker compose -f docker-compose-worker.yaml restart', 'restart')"
+                >{{ t(clipboard.has('restart') ? 'feedback.copied' : 'common.copy') }}</el-button>
               </div>
             </el-col>
             <el-col :span="12">
               <p class="command-title">{{ $t('worker.updateProbe') }}</p>
-              <div class="command-box small">
-                <code>{{ updateProbeCmd }}</code>
-                <el-button
-                  size="small"
-                  @click="copyToClipboard(updateProbeCmd)"
-                >{{ $t('common.copy') }}</el-button>
-              </div>
+              <el-alert class="update-risk" type="warning" :closable="false" :title="$t('worker.updateRisk')" />
             </el-col>
           </el-row>
         </div>
@@ -347,14 +337,14 @@
           <p class="command-title">{{ $t('worker.dockerComposeTitle') }}</p>
           <div class="command-box small">
             <code>{{ dockerComposeCmd }}</code>
-            <el-button size="small" @click="copyToClipboard(dockerComposeCmd)">{{ $t('common.copy') }}</el-button>
+            <el-button size="small" @click="copyToClipboard(dockerComposeCmd, 'compose')">{{ t(clipboard.has('compose') ? 'feedback.copied' : 'common.copy') }}</el-button>
           </div>
-          <el-row :gutter="20" style="margin-top: 15px">
+          <el-row style="margin-top: 15px">
             <el-col :span="12">
               <p class="command-title">{{ $t('worker.distributedDockerTitle') }}</p>
               <div class="command-box small">
                 <code>{{ dockerRunCmd }}</code>
-                <el-button size="small" @click="copyToClipboard(dockerRunCmd)">{{ $t('common.copy') }}</el-button>
+                <el-button size="small" @click="copyToClipboard(dockerRunCmd, 'dockerRun')">{{ t(clipboard.has('dockerRun') ? 'feedback.copied' : 'common.copy') }}</el-button>
               </div>
             </el-col>
             <el-col :span="12">
@@ -364,17 +354,17 @@
                   installInfo.serverAddr
                 }}<br>CSCAN_KEY={{
                   installInfo.installKey
-                }}<br>CSCAN_MONGO_URI={{
-                  installInfo.mongoUri || 'mongodb://localhost:27017/cscan'
+                }}<br><template v-if="installInfo.allowPlaintext">CSCAN_ALLOW_PLAINTEXT=1<br></template>CSCAN_MONGO_URI={{
+                  installInfo.mongoUri
                 }}<br>CSCAN_REDIS_ADDR={{
-                  installInfo.redisAddr || 'localhost:6379'
+                  installInfo.redisAddr
                 }}<br>CSCAN_REDIS_PASSWORD={{
                   installInfo.redisPassword || '(' + $t('common.none') + ')'
                 }}</code>
                 <el-button
                   size="small"
-                  @click="copyToClipboard(distributedEnvText)"
-                >{{ $t('common.copy') }}</el-button>
+                  @click="copyToClipboard(distributedEnvText, 'env')"
+                >{{ t(clipboard.has('env') ? 'feedback.copied' : 'common.copy') }}</el-button>
               </div>
             </el-col>
           </el-row>
@@ -394,117 +384,95 @@
       <template #footer>
         <el-button @click="installDialogVisible = false">{{ $t('common.close') }}</el-button>
       </template>
-    </el-dialog>
+    </AppDrawer>
 
-    <transition name="el-zoom-in-top">
-      <el-card v-if="workerLogPanelVisible" class="log-panel-card">
-        <div class="log-panel-header">
-          <div class="log-panel-title">
-            <el-icon><Document /></el-icon>
-            <span>{{ $t('worker.logs') }} - {{ logDialogWorker }}</span>
-          </div>
-          <div class="log-panel-actions">
-            <el-input
-              v-model="logSearch"
-              :placeholder="$t('container.searchLogs')"
-              clearable
-              size="small"
-              style="width: 200px"
-            >
-              <template #prefix><el-icon><Search /></el-icon></template>
-            </el-input>
-            <el-select
-              v-model="logLevelFilter"
-              size="small"
-              style="width: 110px"
-              :placeholder="$t('container.allLevels')"
-              @change="fetchWorkerLogs"
-            >
-              <el-option :label="$t('container.allLevels')" value="all" />
-              <el-option label="ERROR" value="ERROR" />
-              <el-option label="WARN" value="WARN" />
-              <el-option label="INFO" value="INFO" />
-              <el-option label="DEBUG" value="DEBUG" />
-            </el-select>
-            <el-checkbox v-model="logIncludeDebug" size="small" @change="fetchWorkerLogs">{{ $t('common.includeDebug') }}</el-checkbox>
-            <el-button type="primary" size="small" :loading="logLoading" @click="fetchWorkerLogs">
-              <el-icon style="margin-right: 4px"><Refresh /></el-icon>{{ $t('common.refresh') }}
-            </el-button>
-            <el-button size="small" @click="closeLogPanel">{{ $t('worker.closeLogPanel') }}</el-button>
-          </div>
-        </div>
-        <div class="worker-log-container" ref="workerLogBox" :class="{ 'is-dark': isLogDark }">
-          <div v-if="!filteredLogLines.length && !logLoading" class="log-empty-state">
-            <el-icon :size="40" style="color: var(--el-text-color-disabled)"><Document /></el-icon>
-            <span>{{ $t('container.noLogs') }}</span>
-          </div>
-          <div
-            v-for="(l, idx) in filteredLogLines"
-            :key="idx"
-            class="wlog-line"
-            :class="{
-              'wlog-error': l.level === 'ERROR' || l.level === 'FATAL',
-              'wlog-warn': l.level === 'WARN' || l.level === 'SLOW',
-              'wlog-debug': l.level === 'DEBUG'
-            }"
-          >
-            <span class="wlog-ln">{{ idx + 1 }}</span>
-            <span class="wlog-level" :class="'wlevel-' + (l.level || 'log').toLowerCase()">{{ l.level || 'LOG' }}</span>
-            <span v-if="l.time" class="wlog-time">{{ l.time }}</span>
-            <span v-if="l.taskId" class="wlog-task" :title="l.taskId">[..{{ l.taskId.slice(-4) }}]</span>
-            <span class="wlog-body">{{ l.body }}</span>
-          </div>
-        </div>
-        <div class="log-panel-footer">
-          <span class="log-count-badge">{{ filteredLogLines.length }} / {{ logLines.length }}</span>
-        </div>
-      </el-card>
-    </transition>
-
-    <!-- 重命名对话框 -->
+    <WorkerLogDrawer v-if="canReadLogs" ref="logDrawer" :workers="tableData" @denied="logAccessDenied = true">
+      <el-button link type="primary" @click="$router.push('/worker-logs')">
+        {{ $t('worker.dockerLogs') }}<ArrowRight :size="14" aria-hidden="true" />
+      </el-button>
+    </WorkerLogDrawer>
   </div>
 </template>
 
 <script setup>
-import { ref, onMounted, onUnmounted, reactive, computed, nextTick } from 'vue'
-import { Refresh, Edit, RefreshRight, Download, Monitor, Document, Search } from '@element-plus/icons-vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import AppDrawer from '@/components/common/AppDrawer.vue'
+import { useCopyFeedback } from '@/composables/useCopyFeedback'
+import { vFitTable } from '@/directives/fitTable'
+import ReadFailure from '@/components/common/ReadFailure.vue'
+import { useReadState, useTableRead } from '@/composables/useReadState'
+import { usePageRefresh } from '@/composables/usePageRefresh'
+import PageHeading from '@/components/common/PageHeading.vue'
+import WorkerLogDrawer from '@/components/logs/WorkerLogDrawer.vue'
+import { useUserStore } from '@/stores/user'
+import { ref, onMounted, onUnmounted, reactive, computed, watch } from 'vue'
+import { Edit, Download } from '@element-plus/icons-vue'
+import { ArrowRight } from 'lucide-vue-next'
+import { ElMessageBox } from 'element-plus'
+import { feedback } from '@/utils/feedback'
 import request from '@/api/request'
 import { useI18n } from 'vue-i18n'
-import { useThemeStore } from '@/stores/theme'
+import { showSaveError } from '@/views/settings/saveFeedback'
 
-const { t } = useI18n()
-const themeStore = useThemeStore()
-const isLogDark = computed(() => themeStore.isDark)
-const loading = ref(false)
+const clipboard = useCopyFeedback({ legacy: true })
+const { t, locale } = useI18n()
+const user = useUserStore()
+const logAccessDenied = ref(false)
+const canReadLogs = computed(() => !logAccessDenied.value && user.canAccess('/worker-logs', true))
+const logDrawer = ref(null)
 const tableData = ref([])
+const { loading, failed, load } = useTableRead(tableData)
+const compactScreen = window.matchMedia('(max-width: 900px)')
+const compact = ref(compactScreen.matches)
+function updateCompact(event) {
+  compact.value = event.matches
+}
 const autoRefresh = ref(true)
 let workerRefreshTimer = null
 
 // Worker安装相关
 const installDialogVisible = ref(false)
 const installOsTab = ref('linux')
-const refreshKeyLoading = ref(false)
-const installInfo = reactive({
-  installKey: '',
-  serverAddr: '',    // API 服务地址（Worker 连接用）
-  downloadUrl: '',   // 下载地址（当前浏览器地址）
-  mongoUri: '',      // MongoDB 地址（分布式 Worker 直连用）
-  redisAddr: '',     // Redis 地址（Worker 直连调度层）
-  redisPassword: '', // Redis 密码
-  commands: {}
-})
+const { ready: installReady, failed: installFailed, loading: installLoading,
+  run: readInstall, invalidate: invalidateInstall } = useReadState()
+const installError = ref('worker.getInstallCommandFailed')
+const installInfo = reactive({})
+let installSession = 0
+
+function clearInstallInfo() {
+  clipboard.reset()
+  ++installSession
+  invalidateInstall()
+  for (const key of Object.keys(installInfo)) delete installInfo[key]
+}
+
+watch(installDialogVisible, visible => {
+  if (!visible) clearInstallInfo()
+}, { flush: 'sync' })
 
 // 参数说明表格数据
 const paramTableData = computed(() => [
-  { param: 'CSCAN_SERVER', desc: t('worker.serverAddressRequired'), default: t('common.no') },
-  { param: 'CSCAN_KEY', desc: t('worker.installKeyRequired'), default: t('common.no') },
-  { param: 'CSCAN_NAME', desc: t('worker.workerNameDesc'), default: 'cscan-probe' },
-  { param: 'CSCAN_MONGO_URI', desc: t('worker.mongoUriDesc'), default: t('common.no') },
-  { param: 'CSCAN_REDIS_ADDR', desc: t('worker.redisAddrDesc'), default: t('common.no') },
+  { param: 'CSCAN_SERVER', desc: t('worker.serverAddressRequired'), default: t('common.none') },
+  { param: 'CSCAN_KEY', desc: t('worker.installKeyRequired'), default: t('common.none') },
+  ...(installInfo.allowPlaintext ? [{ param: 'CSCAN_ALLOW_PLAINTEXT', desc: t('worker.allowPlaintextDesc'), default: '1' }] : []),
+  { param: 'CSCAN_NAME', desc: t('worker.workerNameDesc'), default: t('worker.generatedName') },
+  { param: 'CSCAN_MONGO_URI', desc: t('worker.mongoUriDesc'), default: t('common.none') },
+  { param: 'CSCAN_REDIS_ADDR', desc: t('worker.redisAddrDesc'), default: t('common.none') },
   { param: 'CSCAN_REDIS_PASSWORD', desc: t('worker.redisPasswordDesc'), default: t('common.none') },
   { param: 'CSCAN_CONCURRENCY', desc: t('worker.concurrencyDesc'), default: t('worker.autoDerive') }
 ])
+
+// Worker 默认拒绝经明文 http 传输安装密钥；API 地址非 TLS 时，每个启动命令都必须显式放行
+function plaintextOptIn(shell) {
+  if (!installInfo.allowPlaintext) return ''
+  return {
+    sh: 'CSCAN_ALLOW_PLAINTEXT=1 ',
+    powershell: '$env:CSCAN_ALLOW_PLAINTEXT="1"; ',
+    cmd: 'set "CSCAN_ALLOW_PLAINTEXT=1" && ',
+    docker: ' -e CSCAN_ALLOW_PLAINTEXT=1',
+    env: 'CSCAN_ALLOW_PLAINTEXT=1\n',
+    compose: 'CSCAN_ALLOW_PLAINTEXT=1 '
+  }[shell] || ''
+}
 
 // PowerShell 命令计算属性
 const psDownloadCmd = computed(() => {
@@ -514,6 +482,7 @@ const psDownloadCmd = computed(() => {
 const psStartCmd = computed(() => {
   return `$env:CSCAN_SERVER="${installInfo.serverAddr}"; `
     + `$env:CSCAN_KEY="${installInfo.installKey}"; `
+    + plaintextOptIn('powershell')
     + 'powershell -NoProfile -ExecutionPolicy Bypass -File worker-tune.ps1'
 })
 
@@ -528,7 +497,9 @@ const linuxDownloadCmd = computed(() => {
 
 const linuxStartCmd = computed(() => {
   return `CSCAN_SERVER=${installInfo.serverAddr} `
-    + `CSCAN_KEY=${installInfo.installKey} bash worker-tune.sh`
+    + `CSCAN_KEY=${installInfo.installKey} `
+    + plaintextOptIn('sh')
+    + 'bash worker-tune.sh'
 })
 
 const linuxOneKeyCmd = computed(() => {
@@ -541,21 +512,18 @@ const cmdDownloadCmd = computed(() => {
 })
 
 const cmdStartCmd = computed(() => {
-  return `set CSCAN_SERVER=${installInfo.serverAddr} && `
-    + `set CSCAN_KEY=${installInfo.installKey} && `
+  return `set "CSCAN_SERVER=${installInfo.serverAddr}" && `
+    + `set "CSCAN_KEY=${installInfo.installKey}" && `
+    + plaintextOptIn('cmd')
     + 'powershell -NoProfile -ExecutionPolicy Bypass -File worker-tune.ps1'
 })
 
-// 更新探针命令（docker compose pull + up）
-const updateProbeCmd = 'docker compose -f docker-compose-worker.yaml pull '
-  + '&& docker compose -f docker-compose-worker.yaml up -d'
-
 // 分布式部署环境变量文本（复制到剪贴板用）
 const distributedEnvText = computed(() => {
-  const mongo = installInfo.mongoUri || 'mongodb://localhost:27017/cscan'
-  const redisAddr = installInfo.redisAddr || 'localhost:6379'
+  const { mongoUri: mongo, redisAddr } = installInfo
   let text = `CSCAN_SERVER=${installInfo.serverAddr}\n`
     + `CSCAN_KEY=${installInfo.installKey}\n`
+    + plaintextOptIn('env')
     + `CSCAN_MONGO_URI=${mongo}\n`
     + `CSCAN_REDIS_ADDR=${redisAddr}`
   if (installInfo.redisPassword) {
@@ -566,10 +534,10 @@ const distributedEnvText = computed(() => {
 
 // Docker Compose 部署命令（与 docker-compose-worker.yaml 对齐）
 const dockerComposeCmd = computed(() => {
-  const mongo = installInfo.mongoUri || 'mongodb://localhost:27017/cscan'
-  const redisAddr = installInfo.redisAddr || 'localhost:6379'
+  const { mongoUri: mongo, redisAddr } = installInfo
   let cmd = `CSCAN_SERVER=${installInfo.serverAddr} `
     + `CSCAN_KEY=${installInfo.installKey} `
+    + plaintextOptIn('compose')
     + `CSCAN_MONGO_URI=${mongo} `
     + `CSCAN_REDIS_ADDR=${redisAddr}`
   if (installInfo.redisPassword) {
@@ -583,10 +551,15 @@ const dockerComposeCmd = computed(() => {
 const dockerRunCmd = computed(() => {
   const server = installInfo.serverAddr
   const key = installInfo.installKey
-  const mongo = installInfo.mongoUri || 'mongodb://localhost:27017/cscan'
-  const redisAddr = installInfo.redisAddr || 'localhost:6379'
+  const { mongoUri: mongo, redisAddr } = installInfo
+  // 重启、日志轮转、内存上限和数据卷与 docker-compose-worker.yaml 保持一致。
+  // 固定节点名称，容器重启后仍是同一个节点，未完成的任务可以立即恢复。
   let cmd = `docker run -d --name cscan-worker --network host \
--e CSCAN_SERVER=${server} -e CSCAN_KEY=${key} \
+--restart unless-stopped --init --stop-timeout 90 --memory 4g \
+--log-opt max-size=50m --log-opt max-file=3 \
+-v cscan_worker_logs:/app/log -v cscan_worker_templates:/app/data/template-store \
+-e CSCAN_NAME=cscan-$(hostname) \
+-e CSCAN_SERVER=${server} -e CSCAN_KEY=${key}${plaintextOptIn('docker')} \
 -e CSCAN_MONGO_URI=${mongo} \
 -e CSCAN_REDIS_ADDR=${redisAddr}`
   if (installInfo.redisPassword) {
@@ -594,14 +567,6 @@ const dockerRunCmd = computed(() => {
   }
   cmd += ` \\\nregistry.cn-hangzhou.aliyuncs.com/txf7/cscan-worker:latest`
   return cmd
-})
-
-// 重命名相关
-const renameDialogVisible = ref(false)
-const renameLoading = ref(false)
-const renameForm = reactive({
-  oldName: '',
-  newName: ''
 })
 
 // 并发数编辑相关
@@ -612,35 +577,27 @@ const concurrencyForm = reactive({
   concurrency: 5
 })
 
-let isComponentAlive = false
-
 onMounted(() => {
-  isComponentAlive = true
+  compactScreen.addEventListener('change', updateCompact)
   loadData()
   startWorkerRefresh()
 })
 
 onUnmounted(() => {
-  isComponentAlive = false
+  clearInstallInfo()
+  compactScreen.removeEventListener('change', updateCompact)
   stopWorkerRefresh()
 })
 
-async function loadData() {
-  loading.value = true
-  try {
-    const res = await request.post('/worker/list')
-    if (!isComponentAlive) return
-    if (res.code === 0) tableData.value = res.list || []
-  } finally {
-    if (isComponentAlive) loading.value = false
-  }
+function loadData() {
+  return load(() => request.post('/worker/list'))
 }
 
 function startWorkerRefresh() {
   if (workerRefreshTimer) return
   // 每10秒自动刷新Worker列表（因为每次查询需要约1.5秒等待Worker响应）
   workerRefreshTimer = setInterval(() => {
-    if (autoRefresh.value && !loading.value) {
+    if (autoRefresh.value && !loading.value && !document.hidden && !logDrawer.value?.visible) {
       loadData()
     }
   }, 10000)
@@ -659,6 +616,10 @@ function toggleAutoRefresh(val) {
   } else {
     stopWorkerRefresh()
   }
+}
+
+function validLoad(value) {
+  return Number.isFinite(value) && value >= 0 && value <= 100
 }
 
 function getLoadColor(value) {
@@ -687,36 +648,51 @@ function getHealthStatusText(status) {
   return texts[status] || status
 }
 
+function restartWarning(count) {
+  const running = Number.isSafeInteger(count) && count >= 0
+    ? t('worker.restartRunningCount', count)
+    : t('worker.restartRunningUnknown')
+  return t('worker.confirmRestart', { running })
+}
+
+const restarting = reactive(new Set())
+const isRunning = name => tableData.value.some(row => row.name === name && row.status === 'running')
+
+// A list refresh can revoke an action while the confirmation is still open.
+watch(() => isRunning(concurrencyForm.name), available => {
+  if (!available) concurrencyDialogVisible.value = false
+})
+
 async function restartWorker(workerName) {
+  if (restarting.has(workerName) || !isRunning(workerName)) return
+  restarting.add(workerName)
   try {
-    const res = await request.post('/worker/restart', { name: workerName })
+    const res = await request.post('/worker/restart', { name: workerName }, { silentError: true })
     if (res.code === 0) {
-      ElMessage.success(t('worker.restartCommandSent'))
+      feedback.success(t('worker.restartCommandSent'))
       // 延迟刷新，等待Worker重启
       setTimeout(() => loadData(), 3000)
     } else {
-      ElMessage.error(res.msg || t('worker.restartFailed'))
+      showSaveError(t, res, { fallback: 'worker.restartFailed' })
     }
   } catch (e) {
-    ElMessage.error(t('worker.restartFailed') + ': ' + e.message)
+    showSaveError(t, e, { fallback: 'worker.restartFailed' })
+  } finally {
+    restarting.delete(workerName)
   }
 }
 
-function openRenameDialog(row) {
-  renameForm.oldName = row.name
-  renameForm.newName = row.name
-  renameDialogVisible.value = true
-}
-
 function openConcurrencyDialog(row) {
+  if (!isRunning(row.name)) return
   concurrencyForm.name = row.name
   concurrencyForm.concurrency = row.concurrency || 5
   concurrencyDialogVisible.value = true
 }
 
 async function submitConcurrency() {
+  if (!concurrencyDialogVisible.value || concurrencyLoading.value || !isRunning(concurrencyForm.name)) return
   if (concurrencyForm.concurrency < 1 || concurrencyForm.concurrency > 100) {
-    ElMessage.warning(t('worker.concurrencyMustBe'))
+    feedback.warning(t('worker.concurrencyMustBe'))
     return
   }
 
@@ -725,49 +701,19 @@ async function submitConcurrency() {
     const res = await request.post('/worker/concurrency', {
       name: concurrencyForm.name,
       concurrency: concurrencyForm.concurrency
-    })
+    }, { silentError: true })
     if (res.code === 0) {
-      ElMessage.success(t('worker.concurrencyCommandSent'))
+      feedback.success(t('worker.concurrencyCommandSent'))
       concurrencyDialogVisible.value = false
       // 延迟刷新，等待Worker更新状态
       setTimeout(() => loadData(), 500)
     } else {
-      ElMessage.error(res.msg || t('worker.setFailed'))
+      showSaveError(t, res, { fallback: 'worker.setFailed' })
     }
   } catch (e) {
-    ElMessage.error(t('worker.setFailed') + ': ' + e.message)
+    showSaveError(t, e, { fallback: 'worker.setFailed' })
   } finally {
     concurrencyLoading.value = false
-  }
-}
-
-async function submitRename() {
-  if (!renameForm.newName.trim()) {
-    ElMessage.warning(t('worker.enterNewWorkerName'))
-    return
-  }
-  if (renameForm.newName === renameForm.oldName) {
-    renameDialogVisible.value = false
-    return
-  }
-
-  renameLoading.value = true
-  try {
-    const res = await request.post('/worker/rename', {
-      oldName: renameForm.oldName,
-      newName: renameForm.newName.trim()
-    })
-    if (res.code === 0) {
-      ElMessage.success(t('worker.renameSuccess'))
-      renameDialogVisible.value = false
-      loadData()
-    } else {
-      ElMessage.error(res.msg || t('worker.renameFailed'))
-    }
-  } catch (e) {
-    ElMessage.error(t('worker.renameFailed') + ': ' + e.message)
-  } finally {
-    renameLoading.value = false
   }
 }
 
@@ -777,31 +723,36 @@ async function openInstallDialog() {
   await loadInstallCommand()
 }
 
-async function loadInstallCommand() {
-  try {
-    // 只传主机名，让后端决定端口
-    const hostname = window.location.hostname
+const nonBlank = value => typeof value === 'string' && value.trim().length > 0
 
-    const res = await request.post('/worker/install/command', { serverAddr: hostname })
-    if (res.code === 0) {
-      installInfo.installKey = res.installKey
-      // 使用后端返回的完整地址
-      const apiUrl = `http://${res.serverAddr}`
-      installInfo.downloadUrl = apiUrl
-      installInfo.serverAddr = apiUrl
-      installInfo.mongoUri = res.mongoUri || ''
-      installInfo.redisAddr = res.redisAddr || ''
-      installInfo.redisPassword = res.redisPassword || ''
-      installInfo.commands = res.commands || {}
-    } else {
-      ElMessage.error(res.msg || t('worker.getInstallCommandFailed'))
+async function loadInstallCommand(rotate = false) {
+  if (!installDialogVisible.value) return
+  clearInstallInfo()
+  const session = installSession
+  installError.value = rotate ? 'worker.refreshFailed' : 'worker.getInstallCommandFailed'
+  let expectedKey
+  const ready = await readInstall(async () => {
+    if (rotate) {
+      const saved = await request.post('/worker/install/refresh', {}, { silentError: true })
+      if (session !== installSession || saved?.code !== 0 || !nonBlank(saved.installKey)) return null
+      expectedKey = saved.installKey
     }
-  } catch (e) {
-    ElMessage.error(t('worker.getInstallCommandFailed') + ': ' + e.message)
-  }
+    return request.post('/worker/install/command', { serverAddr: window.location.hostname }, { silentError: true })
+  }, res => {
+    const { serverAddr, installKey, mongoUri, redisAddr, redisPassword = '' } = res
+    if (![serverAddr, installKey, mongoUri, redisAddr].every(nonBlank) || typeof redisPassword !== 'string' ||
+      (rotate && expectedKey !== installKey)) throw new Error('Invalid worker configuration')
+    // 旧版 API 不返回该字段；此处地址固定为 http，按明文处理
+    const allowPlaintext = res.allowPlaintext ?? true
+    const apiUrl = `http://${serverAddr}`
+    Object.assign(installInfo, { installKey, serverAddr: apiUrl, downloadUrl: apiUrl, mongoUri, redisAddr, redisPassword, allowPlaintext })
+  })
+  if (ready && rotate && session === installSession) feedback.success(t('worker.installKeyRefreshed'))
 }
 
 async function refreshInstallKey() {
+  if (!installReady.value) return
+  const session = installSession
   const workerCount = tableData.value.length
   try {
     await ElMessageBox.confirm(
@@ -812,166 +763,65 @@ async function refreshInstallKey() {
   } catch (e) {
     return
   }
-  refreshKeyLoading.value = true
-  try {
-    const res = await request.post('/worker/install/refresh')
-    if (res.code === 0) {
-      installInfo.installKey = res.installKey
-      ElMessage.success(t('worker.installKeyRefreshed'))
-      // 重新加载安装命令
-      await loadInstallCommand()
-    } else {
-      ElMessage.error(res.msg || t('worker.refreshFailed'))
-    }
-  } catch (e) {
-    ElMessage.error(t('worker.refreshFailed') + ': ' + e.message)
-  } finally {
-    refreshKeyLoading.value = false
-  }
+  if (session === installSession) await loadInstallCommand(true)
 }
 
-function copyToClipboard(text) {
-  if (!text) {
-    ElMessage.warning(t('worker.contentEmpty'))
-    return
-  }
-  
-  // 检查 Clipboard API 是否可用
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-    navigator.clipboard.writeText(text).then(() => {
-      ElMessage.success(t('worker.copiedToClipboard'))
-    }).catch(() => {
-      // 降级方案
-      fallbackCopyToClipboard(text)
-    })
-  } else {
-    // 直接使用降级方案
-    fallbackCopyToClipboard(text)
-  }
+function copyToClipboard(text, id) {
+  if (!installDialogVisible.value || !installReady.value) return
+  if (!text) return feedback.warning(t('worker.contentEmpty'))
+  return clipboard.copy(text, id)
 }
 
-function fallbackCopyToClipboard(text) {
-  try {
-    const textarea = document.createElement('textarea')
-    textarea.value = text
-    textarea.style.position = 'fixed'
-    textarea.style.left = '-999999px'
-    textarea.style.top = '-999999px'
-    document.body.appendChild(textarea)
-    textarea.focus()
-    textarea.select()
-    const successful = document.execCommand('copy')
-    document.body.removeChild(textarea)
-    
-    if (successful) {
-      ElMessage.success(t('worker.copiedToClipboard'))
-    } else {
-      ElMessage.error(t('worker.copyFailed'))
-    }
-  } catch (err) {
-    console.error('复制失败:', err)
-    ElMessage.error(t('worker.copyFailed'))
-  }
-}
-
-// ==================== Worker 日志内联面板 ====================
-const workerLogPanelVisible = ref(false)
-const logDialogWorker = ref('')
-const logLines = ref([])
-const workerLogBox = ref(null)
-const logSearch = ref('')
-const logLevelFilter = ref('all')
-const logIncludeDebug = ref(false)
-const logLoading = ref(false)
-
-const filteredLogLines = computed(() => {
-  const kw = logSearch.value.trim().toLowerCase()
-  const lf = logLevelFilter.value
-  return logLines.value.filter(l => {
-    if (lf !== 'all' && l.level !== lf) return false
-    if (kw && !(l.body || '').toLowerCase().includes(kw) && !(l.taskId || '').toLowerCase().includes(kw)) return false
-    return true
-  })
-})
-
-async function fetchWorkerLogs() {
-  const workerName = logDialogWorker.value
-  if (!workerName) return
-  logLoading.value = true
-  try {
-    const res = await request.post('/worker/logs/history', {
-      worker: workerName,
-      limit: 500,
-      includeDebug: logIncludeDebug.value || logLevelFilter.value === 'DEBUG'
-    })
-    if (res.code === 0) {
-      const list = res.list || []
-      logLines.value = list.map(item => ({
-        level: (item.level || '').toUpperCase(),
-        time: formatLogTime(item.ts || ''),
-        taskId: item.taskId || '',
-        body: item.msg || ''
-      }))
-      nextTick(() => {
-        const el = workerLogBox.value
-        if (el) el.scrollTop = el.scrollHeight
-      })
-    } else if (res.msg) {
-      ElMessage.error(res.msg)
-    }
-  } catch (e) {
-    // ignore
-  } finally {
-    logLoading.value = false
-  }
-}
-
-function formatLogTime(ts) {
-  if (!ts) return ''
-  // Handle ISO 8601 format: 2026-07-30T17:43:03.439+08:00
-  if (ts.includes('T')) {
-    const parts = ts.split('T')
-    if (parts.length > 1) {
-      return parts[1].split('.')[0] || parts[1]
-    }
-  }
-  const parts = ts.split(' ')
-  return parts.length > 1 ? parts[1] : ts
-}
-
-function toggleLogPanel(workerName) {
-  // 如果点击的是同一个 Worker，切换关闭
-  if (workerLogPanelVisible.value && logDialogWorker.value === workerName) {
-    closeLogPanel()
-    return
-  }
-  logDialogWorker.value = workerName
-  workerLogPanelVisible.value = true
-  logLines.value = []
-  logSearch.value = ''
-  logLevelFilter.value = 'all'
-  logIncludeDebug.value = false
-  fetchWorkerLogs()
-}
-
-function closeLogPanel() {
-  workerLogPanelVisible.value = false
-  logDialogWorker.value = ''
-  logLines.value = []
-}
+usePageRefresh(loadData)
 </script>
 
 <style lang="scss" scoped>
 .worker-page {
-  .action-card { margin-bottom: 20px; }
+  .worker-summary {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 2px 8px;
+    font-size: 13px;
+    overflow-wrap: anywhere;
+
+    small { flex-basis: 100%; color: var(--ui-muted); }
+  }
+
+  .worker-table {
+    margin-bottom: var(--ui-gap);
+  }
+
+  .table-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-bottom: var(--ui-gap);
+  }
+
+
+  .table-toolbar :deep(.el-switch__label) {
+    font-weight: 400;
+    color: var(--ui-muted);
+  }
+
+  .worker-name { overflow-wrap: anywhere; }
 
   .editable-name {
+    font: inherit;
+    color: inherit;
+    background: none;
+    border: 0;
+    padding: 0;
+    max-width: 100%;
+    overflow-wrap: anywhere;
     cursor: pointer;
     display: inline-flex;
     align-items: center;
     gap: 4px;
     
-    &:hover {
+    &:hover, &:focus-visible {
       color: var(--el-color-primary);
       
       .edit-icon {
@@ -980,7 +830,7 @@ function closeLogPanel() {
     }
     
     .edit-icon {
-      opacity: 0;
+      opacity: .8;
       font-size: 14px;
       transition: opacity 0.2s;
     }
@@ -1000,7 +850,7 @@ function closeLogPanel() {
   }
 
   .loading-hint {
-    margin-left: 15px;
+    margin-left: auto;
     color: var(--el-text-color-secondary);
     font-size: 13px;
   }
@@ -1008,9 +858,21 @@ function closeLogPanel() {
 
 // Worker安装对话框样式
 .install-dialog {
+  overflow-wrap: anywhere;
+
+  .command-section .el-row {
+    gap: 12px;
+
+    .el-col-12 {
+      flex: 1 1 296px;
+      max-width: 100%;
+    }
+  }
+
   .key-display {
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
     gap: 10px;
     
     code {
@@ -1073,159 +935,4 @@ function closeLogPanel() {
   }
 }
 
-/* ========== Worker 日志内联面板 ========== */
-.log-panel-card {
-  transition: all 0.3s ease;
-  border-top: 2px solid var(--el-color-primary) !important;
-  margin-bottom: 20px;
-}
-.log-panel-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-  margin-bottom: 8px;
-}
-.log-panel-title {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 15px;
-  font-weight: 600;
-  color: var(--el-text-color-primary);
-}
-.log-panel-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-.log-panel-footer {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  padding-top: 8px;
-  border-top: 1px solid var(--el-border-color-lighter);
-  margin-top: 8px;
-}
-.log-count-badge {
-  font-size: 12px;
-  color: var(--el-text-color-secondary);
-  white-space: nowrap;
-}
-
-/* 日志内容区 (复用 WorkerLogs 视觉) */
-.worker-log-container {
-  height: 500px;
-  overflow-y: auto;
-  border-radius: 6px;
-  padding: 8px 0;
-  font-family: 'Cascadia Code', 'JetBrains Mono', 'Consolas', 'Menlo', monospace;
-  font-size: 13px;
-  line-height: 1.7;
-  /* Light mode (default) */
-  background: #f8f9fc;
-}
-.worker-log-container.is-dark {
-  background: #1a1b26;
-}
-.log-empty-state {
-  height: 100%;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 12px;
-  color: var(--el-text-color-secondary);
-  font-size: 14px;
-}
-.wlog-line {
-  display: flex;
-  align-items: baseline;
-  gap: 0;
-  padding: 2px 12px 2px 0;
-  transition: background 0.1s;
-  &:nth-child(odd) { background: rgba(0, 0, 0, 0.02); }
-  &:hover { background: rgba(0, 0, 0, 0.05); }
-}
-.worker-log-container.is-dark .wlog-line {
-  &:nth-child(odd) { background: rgba(255, 255, 255, 0.02); }
-  &:hover { background: rgba(255, 255, 255, 0.06); }
-}
-.wlog-ln {
-  display: inline-block;
-  width: 48px;
-  min-width: 48px;
-  text-align: right;
-  padding-right: 10px;
-  font-size: 11px;
-  user-select: none;
-  flex-shrink: 0;
-  color: #9aa0b8;
-}
-.worker-log-container.is-dark .wlog-ln { color: #565f89; }
-.wlog-level {
-  display: inline-block;
-  min-width: 48px;
-  padding: 0 6px;
-  margin-right: 6px;
-  text-align: center;
-  font-size: 10px;
-  font-weight: 600;
-  border-radius: 3px;
-  flex-shrink: 0;
-  letter-spacing: 0.5px;
-}
-/* Light level badges */
-.wlevel-error, .wlevel-fatal { color: #fff; background: #f56c6c; }
-.wlevel-warn, .wlevel-slow { color: #fff; background: #e6a23c; }
-.wlevel-info { color: #2d7d2d; background: rgba(103, 194, 58, 0.15); }
-.wlevel-debug { color: #606266; background: rgba(144, 147, 153, 0.12); }
-.wlevel-log { color: #3b6ff5; background: rgba(59, 111, 245, 0.08); }
-/* Dark level badges */
-.worker-log-container.is-dark .wlevel-error,
-.worker-log-container.is-dark .wlevel-fatal { color: #fff; background: rgba(247, 118, 142, 0.8); }
-.worker-log-container.is-dark .wlevel-warn,
-.worker-log-container.is-dark .wlevel-slow { color: #1a1b26; background: rgba(224, 175, 104, 0.85); }
-.worker-log-container.is-dark .wlevel-info { color: #9ece6a; background: rgba(158, 206, 106, 0.12); }
-.worker-log-container.is-dark .wlevel-debug { color: #565f89; background: rgba(86, 95, 137, 0.15); }
-.worker-log-container.is-dark .wlevel-log { color: #7aa2f7; background: rgba(122, 162, 247, 0.1); }
-.wlog-time {
-  font-size: 12px;
-  margin-right: 8px;
-  white-space: nowrap;
-  flex-shrink: 0;
-  min-width: 110px;
-  color: #9699a3;
-}
-.worker-log-container.is-dark .wlog-time { color: #565f89; }
-.wlog-task {
-  display: inline-block;
-  padding: 0 5px;
-  margin-right: 6px;
-  font-size: 11px;
-  color: #3b6ff5;
-  background: rgba(59, 111, 245, 0.08);
-  border-radius: 3px;
-  flex-shrink: 0;
-}
-.worker-log-container.is-dark .wlog-task {
-  color: #7aa2f7;
-  background: rgba(122, 162, 247, 0.1);
-}
-.wlog-body {
-  color: #343b58;
-  word-break: break-all;
-  white-space: pre-wrap;
-  flex: 1;
-  min-width: 0;
-}
-.worker-log-container.is-dark .wlog-body { color: #c0caf5; }
-.worker-log-container.is-dark .wlog-error .wlog-body { color: #f7768e; }
-.worker-log-container.is-dark .wlog-warn .wlog-body { color: #e0af68; }
-.worker-log-container.is-dark .wlog-debug .wlog-body { color: #565f89; }
-.wlog-error .wlog-body { color: #c64343; }
-.wlog-warn .wlog-body { color: #8f5e15; }
-.wlog-debug .wlog-body { color: #9699a3; }
 </style>

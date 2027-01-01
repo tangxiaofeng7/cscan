@@ -10,6 +10,7 @@ import (
 	"cscan/internal/model"
 	"cscan/internal/notification"
 	"cscan/internal/scheduler"
+	"cscan/internal/workerkey"
 
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
@@ -88,6 +89,8 @@ type CheckTaskResponse struct {
 	Config             string
 	LeaseToken         string
 	DispatchGeneration string
+	Priority           int      // 保留原始优先级，退回队列时不丢失
+	Workers            []string // 保留指定节点，退回队列时不丢失节点绑定
 }
 
 // CheckTask pulls only a generation accepted by the durable parent. A popped
@@ -122,6 +125,8 @@ func checkTaskResponse(task *scheduler.TaskInfo) *CheckTaskResponse {
 		Config:             task.Config,
 		LeaseToken:         task.LeaseToken,
 		DispatchGeneration: task.DispatchGeneration,
+		Priority:           task.Priority,
+		Workers:            task.Workers,
 	}
 }
 
@@ -350,20 +355,28 @@ func (c *SchedulerClient) RenewTaskLease(ctx context.Context, taskID, leaseToken
 
 // KeepAlive writes both the logical-name heartbeat retained for UI
 // compatibility and the immutable per-instance liveness key used by recovery.
-func (c *SchedulerClient) KeepAlive(ctx context.Context, cpuLoad, memUsed float64, taskStarted, taskExecuted int, concurrency int) error {
-	workerData := map[string]interface{}{
-		"workerName":         c.workerName,
-		"instanceId":         c.instanceID,
-		"taskProtocol":       c.taskProtocol,
-		"cpuLoad":            cpuLoad,
-		"memUsed":            memUsed,
-		"taskStartedNumber":  taskStarted,
-		"taskExecutedNumber": taskExecuted,
-		"isDaemon":           false,
-		"concurrency":        concurrency,
-		"updateTime":         time.Now().Format("2006-01-02 15:04:05"),
-		"status":             "online",
+func (c *SchedulerClient) KeepAlive(ctx context.Context, req *HeartbeatReq) error {
+	if req == nil {
+		return fmt.Errorf("heartbeat request is required")
 	}
+	if !workerkey.ValidName(c.workerName) {
+		return errors.New("invalid worker name")
+	}
+	now := time.Now()
+	workerData := struct {
+		HeartbeatReq
+		UpdateTime string `json:"updateTime"`
+		SampledAt  string `json:"sampledAt"`
+		Status     string `json:"status"`
+	}{
+		HeartbeatReq: *req,
+		UpdateTime:   now.Format(time.DateTime),
+		SampledAt:    now.UTC().Format(time.RFC3339),
+		Status:       "online",
+	}
+	workerData.WorkerName = c.workerName
+	workerData.InstanceID = c.instanceID
+	workerData.TaskProtocol = c.taskProtocol
 	workerJSON, err := json.Marshal(workerData)
 	if err != nil {
 		return fmt.Errorf("marshal worker heartbeat: %w", err)
@@ -387,8 +400,8 @@ type KeepAliveResponse struct {
 }
 
 // KeepAliveWithResponse 心跳并返回控制命令
-func (c *SchedulerClient) KeepAliveWithResponse(ctx context.Context, cpuLoad, memUsed float64, taskStarted, taskExecuted int, concurrency int) (*KeepAliveResponse, error) {
-	if err := c.KeepAlive(ctx, cpuLoad, memUsed, taskStarted, taskExecuted, concurrency); err != nil {
+func (c *SchedulerClient) KeepAliveWithResponse(ctx context.Context, req *HeartbeatReq) (*KeepAliveResponse, error) {
+	if err := c.KeepAlive(ctx, req); err != nil {
 		return nil, err
 	}
 
@@ -531,7 +544,7 @@ func (c *SchedulerClient) IncrSubTaskDone(ctx context.Context, mainTaskID, subTa
 	}
 	phaseSummary := phaseResult.TaskSummary(subTaskID)
 	phaseSummary.Weight = incrAmount
-	phaseSummary.LeaseGeneration = scheduler.LeaseGenerationHash(leaseToken)
+	phaseSummary.LeaseGeneration = scheduler.LeaseGenerationHash(operation.LeaseToken)
 	reportIdentity := canonicalPhase
 	if isCompleted {
 		reportIdentity = "complete"
@@ -540,7 +553,7 @@ func (c *SchedulerClient) IncrSubTaskDone(ctx context.Context, mainTaskID, subTa
 		reportIdentity = "complete-intermediate"
 	}
 	reportKey := model.TaskPhaseReportKey(subTaskID, reportIdentity)
-	task, recorded, err := taskModel.RecordPhaseSummaryForDispatch(reportCtx, mainTaskID,
+	task, recorded, err := taskModel.RecordLeasedPhaseSummaryForDispatch(reportCtx, mainTaskID,
 		leasedTask.DispatchGeneration, reportKey, phaseSummary, incrAmount)
 	if err != nil {
 		if errors.Is(err, model.ErrTaskDispatchConflict) || errors.Is(err, model.ErrTaskParentFenced) {
@@ -550,7 +563,7 @@ func (c *SchedulerClient) IncrSubTaskDone(ctx context.Context, mainTaskID, subTa
 			}
 			return nil, directDispatchStateError(current, leasedTask.DispatchGeneration)
 		}
-		return nil, fmt.Errorf("RecordPhaseSummaryForDispatch: %w", err)
+		return nil, fmt.Errorf("RecordLeasedPhaseSummaryForDispatch: %w", err)
 	}
 	if !recorded {
 		logx.Infof("[SchedulerClient] duplicate phase report accepted without payload overwrite, mainTaskId=%s taskId=%s phase=%s",
@@ -698,6 +711,9 @@ var notifyWorkerOfflineScript = redis.NewScript(`
 // NotifyOffline compare-and-deletes only this process instance. It never
 // removes a same-name heartbeat written by another process generation.
 func (c *SchedulerClient) NotifyOffline(ctx context.Context) error {
+	if !workerkey.ValidName(c.workerName) {
+		return errors.New("invalid worker name")
+	}
 	_, err := notifyWorkerOfflineScript.Run(ctx, c.rdb, []string{
 		"cscan:worker:instance:" + c.instanceID,
 		"cscan:worker:" + c.workerName,

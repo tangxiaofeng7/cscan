@@ -404,11 +404,11 @@ func (c *WorkerWSClient) readPump(ctx context.Context) {
 			return
 		}
 
-		// 使用读锁保护整个读取操作，防止竞态条�?
+		// 读取会一直阻塞到收到消息，期间不能持锁，否则关闭与重连要等到读超时
 		c.connMu.RLock()
 		conn := c.conn
+		c.connMu.RUnlock()
 		if conn == nil {
-			c.connMu.RUnlock()
 			// 连接断开，等待重�?
 			time.Sleep(100 * time.Millisecond)
 			continue
@@ -416,7 +416,6 @@ func (c *WorkerWSClient) readPump(ctx context.Context) {
 
 		// 设置读取超时
 		if err := conn.SetReadDeadline(time.Now().Add(c.config.ReadTimeout)); err != nil {
-			c.connMu.RUnlock()
 			// 连接可能已关闭，触发重连
 			if !c.handleReadError(ctx, err) {
 				return
@@ -425,8 +424,6 @@ func (c *WorkerWSClient) readPump(ctx context.Context) {
 		}
 
 		data, _, err := wsutil.ReadServerData(conn)
-		c.connMu.RUnlock()
-
 		if err != nil {
 			if !c.handleReadError(ctx, err) {
 				return

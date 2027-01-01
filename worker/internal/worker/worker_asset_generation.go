@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"cscan/internal/egress"
 	"cscan/internal/scanner"
 	"cscan/internal/scheduler"
 )
@@ -29,8 +30,8 @@ func buildAuthority(host string, port int) string {
 // - 域名: example.com
 // - 带端口: 192.168.1.1:8080 或 example.com:443
 // - URL: http://example.com:8080
-// 域名无法解析到有效IPv4/IPv6地址时，该目标会被跳过
-func (w *Worker) generateAssetsFromTarget(target string, portConfig *scheduler.PortScanConfig) []*scanner.Asset {
+// 域名无法解析到有效IPv4/IPv6地址时，该目标会被跳过；解析经 ctx 携带的任务出口发出
+func (w *Worker) generateAssetsFromTarget(ctx context.Context, target string, portConfig *scheduler.PortScanConfig) []*scanner.Asset {
 	var assets []*scanner.Asset
 
 	// 默认端口列表（当不进行端口扫描时，默认只探测常见的 Web 端口）
@@ -52,7 +53,7 @@ func (w *Worker) generateAssetsFromTarget(target string, portConfig *scheduler.P
 		// 处理URL格式
 		if strings.HasPrefix(t, "http://") || strings.HasPrefix(t, "https://") {
 			asset := w.parseURLToAsset(t)
-			if asset != nil && w.isDomainResolvable(asset.Host) {
+			if asset != nil && w.isDomainResolvable(ctx, asset.Host) {
 				assets = append(assets, asset)
 			} else if asset != nil {
 				w.logger.Info("Skipping target %s: domain cannot be resolved to valid IP", asset.Host)
@@ -69,7 +70,7 @@ func (w *Worker) generateAssetsFromTarget(target string, portConfig *scheduler.P
 				if p, err := strconv.Atoi(parts[1]); err == nil {
 					port = p
 				}
-				if !w.isDomainResolvable(host) {
+				if !w.isDomainResolvable(ctx, host) {
 					w.logger.Info("Skipping target %s: domain cannot be resolved to valid IP", host)
 					continue
 				}
@@ -98,7 +99,7 @@ func (w *Worker) generateAssetsFromTarget(target string, portConfig *scheduler.P
 
 		// 单个主机（IP或域名），使用默认端口
 		// 域名目标需先验证DNS解析
-		if !w.isDomainResolvable(t) {
+		if !w.isDomainResolvable(ctx, t) {
 			w.logger.Info("Skipping target %s: domain cannot be resolved to valid IP", t)
 			continue
 		}
@@ -116,9 +117,9 @@ func (w *Worker) generateAssetsFromTarget(target string, portConfig *scheduler.P
 	return assets
 }
 
-// isDomainResolvable 检查域名目标是否可以解析到有效的IPv4/IPv6地址
+// isDomainResolvable 检查域名目标是否可以解析到有效的IPv4/IPv6地址；解析经 ctx 携带的任务出口发出
 // IP地址目标直接返回true
-func (w *Worker) isDomainResolvable(host string) bool {
+func (w *Worker) isDomainResolvable(ctx context.Context, host string) bool {
 	if host == "" {
 		return false
 	}
@@ -127,7 +128,7 @@ func (w *Worker) isDomainResolvable(host string) bool {
 		return true
 	}
 	// 域名：尝试DNS解析
-	ips, err := net.LookupIP(host)
+	ips, err := egress.LookupIP(ctx, host)
 	if err != nil || len(ips) == 0 {
 		return false
 	}
@@ -215,6 +216,7 @@ func (w *Worker) filterResolvableTargets(ctx context.Context, targets []string) 
 
 	sem := make(chan struct{}, maxConcurrency)
 	results := make([]result, len(targets))
+	resolver := egress.Resolver(ctx)
 	var wg sync.WaitGroup
 
 	for i, tgt := range targets {
@@ -234,8 +236,7 @@ func (w *Worker) filterResolvableTargets(ctx context.Context, targets []string) 
 			rctx, cancel := context.WithTimeout(ctx, perHostTimeout)
 			defer cancel()
 
-			var r net.Resolver
-			ipAddrs, err := r.LookupIPAddr(rctx, h)
+			ipAddrs, err := resolver.LookupIPAddr(rctx, h)
 			ok := false
 			var ips []net.IP
 			if err == nil {
