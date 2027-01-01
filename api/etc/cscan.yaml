@@ -1,6 +1,8 @@
 Name: cscan-api
 Host: 127.0.0.1
 Port: 8888
+DevServer:
+  Enabled: false
 MaxBytes: 104857600  # 100MB
 Timeout: 300000      # 5分钟超时 (毫秒)
 
@@ -26,6 +28,13 @@ Redis:
   Host: "localhost:6379"
   Pass: ""
   Type: node
+
+# Scope a single scan task may cover. Zero values fall back to the built-in defaults.
+ScanPolicy:
+  MaxTargets: 10000      # non-comment target lines per task
+  MinIPv4Prefix: 20      # rejects IPv4 CIDRs broader than /20 (4096 addresses = scanner expansion limit)
+  MinIPv6Prefix: 116     # rejects IPv6 CIDRs broader than /116 (same 4096-address limit)
+  MaxRangeSpan: 4096     # max addresses in an a.b.c.d-e.f.g.h range (clamped to the scanner limit)
 
 Docker:
   Host: ""

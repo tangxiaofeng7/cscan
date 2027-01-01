@@ -10,15 +10,28 @@ import (
 type Config struct {
 	rest.RestConf
 	Auth struct {
-		AccessSecret string
+		AccessSecret string `json:",optional"` // 可留空，由 CSCAN_JWT_SECRET 注入
 		AccessExpire int64
 	}
 	Mongo struct {
 		Uri    string
 		DbName string
 	}
-	Redis  redis.RedisConf
-	Docker DockerConfig `json:",optional"`
+	Redis        redis.RedisConf
+	Docker       DockerConfig     `json:",optional"`
+	ScanPolicy   ScanPolicyConfig `json:",optional"`
+	MCPPublicURL string           `json:",optional"`
+	AIConfigKey  string           `json:"-"`
+}
+
+// ScanPolicyConfig bounds the scope a single scan task may cover. Zero values keep the
+// defaults in common.DefaultTargetPolicy. Prefix and span bounds are clamped to the
+// scanner's per-range expansion limit so an accepted target is always fully scanned.
+type ScanPolicyConfig struct {
+	MaxTargets    int `json:",optional"` // non-comment target lines per task
+	MinIPv4Prefix int `json:",optional"` // rejects IPv4 CIDRs broader than this prefix (floor /20)
+	MinIPv6Prefix int `json:",optional"` // rejects IPv6 CIDRs broader than this prefix (floor /116)
+	MaxRangeSpan  int `json:",optional"` // max addresses in an a.b.c.d-e.f.g.h range (cap 4096)
 }
 
 // DockerConfig Docker 守护连接与容器发现配置
@@ -35,8 +48,17 @@ type DockerConfig struct {
 // 对齐 12-factor：容器部署时所有可变配置经环境变量注入，无需 envsubst 渲染模板，
 // 也避免密码中的特殊字符（@:/ 等）在模板替换时破坏连接串。
 func (c *Config) LoadSecretFromEnv() {
+	if v := os.Getenv("CSCAN_MCP_PUBLIC_URL"); v != "" {
+		c.MCPPublicURL = v
+	}
 	if v := os.Getenv("CSCAN_JWT_SECRET"); v != "" {
 		c.Auth.AccessSecret = v
+	}
+	// Resolve before cscan.go generates an ephemeral development JWT secret.
+	// Never encrypt persistent settings with a key that disappears on restart.
+	c.AIConfigKey = os.Getenv("CSCAN_AI_CONFIG_KEY")
+	if c.AIConfigKey == "" {
+		c.AIConfigKey = c.Auth.AccessSecret
 	}
 	if v := os.Getenv("CSCAN_MONGO_URI"); v != "" {
 		c.Mongo.Uri = v

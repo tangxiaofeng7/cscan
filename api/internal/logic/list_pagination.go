@@ -1,6 +1,10 @@
 package logic
 
-import "go.mongodb.org/mongo-driver/bson"
+import (
+	"math"
+
+	"go.mongodb.org/mongo-driver/bson"
+)
 
 const (
 	defaultListPage     = 1
@@ -20,7 +24,19 @@ func normalizeListPage(page, pageSize int) (int, int) {
 	} else if pageSize > maxListPageSize {
 		pageSize = maxListPageSize
 	}
-	return page, pageSize
+	// 避免极大页码使 (page-1)*pageSize 回绕到首页或负数。
+	return min(page, math.MaxInt/pageSize), pageSize
+}
+
+// pageSlice bounds an in-memory HTTP list before multiplying an untrusted
+// page number. Empty pages serialize as [] even when the input is nil.
+func pageSlice[T any](items []T, page, size int) []T {
+	page, size = normalizeListPage(page, size)
+	if len(items) == 0 || page-1 > (len(items)-1)/size {
+		return []T{}
+	}
+	start := (page - 1) * size
+	return items[start : start+min(size, len(items)-start)]
 }
 
 // appendBSONAndCondition adds a condition without overwriting an existing host,

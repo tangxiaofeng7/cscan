@@ -41,6 +41,20 @@ func TestResponseContracts(t *testing.T) {
 	}
 }
 
+func TestLoginPreservesPermissionScopeWithoutGrants(t *testing.T) {
+	body, err := json.Marshal(types.LoginResp{MenuPaths: []string{}, AllPaths: []string{"/dashboard"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var result map[string]json.RawMessage
+	if err := json.Unmarshal(body, &result); err != nil {
+		t.Fatal(err)
+	}
+	if _, granted := result["menuPaths"]; granted || string(result["allPaths"]) != `["/dashboard"]` {
+		t.Fatalf("empty grants must leave the managed scope intact: %s", body)
+	}
+}
+
 func TestResponseSerializationKeepsRequiredFields(t *testing.T) {
 	asset := types.Asset{
 		Id:        "asset-1",

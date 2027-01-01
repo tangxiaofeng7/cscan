@@ -19,14 +19,16 @@ type BaseRespWithId struct {
 }
 
 type PageReq struct {
-	Page     int `json:"page,default=1"`
-	PageSize int `json:"pageSize,default=20"`
+	Keyword  string `json:"keyword,optional"`
+	Page     int    `json:"page,default=1"`
+	PageSize int    `json:"pageSize,default=20"`
 }
 
 type UserListReq struct {
 	Page     int    `json:"page,default=1"`
 	PageSize int    `json:"pageSize,default=20"`
 	Search   string `json:"search,optional"`
+	Role     string `json:"role,optional"`
 }
 
 // ==================== 用户认证 ====================
@@ -49,6 +51,7 @@ type LoginResp struct {
 
 type UserInfo struct {
 	Id       string `json:"id"`
+	Revision string `json:"revision,omitempty"`
 	Username string `json:"username"`
 	Role     string `json:"role"`
 	Status   string `json:"status"`
@@ -77,6 +80,12 @@ type RegisterReq struct {
 	Password string `json:"password"`
 }
 
+type RegisterResp struct {
+	Code   int    `json:"code"`
+	Msg    string `json:"msg"`
+	Status string `json:"status"`
+}
+
 // ==================== 注册配置 ====================
 
 // RegistrationConfig 注册开关配置
@@ -88,29 +97,34 @@ type RegistrationConfig struct {
 
 // RegistrationConfigResp 注册配置响应
 type RegistrationConfigResp struct {
-	Code   int                 `json:"code"`
-	Msg    string              `json:"msg"`
-	Config *RegistrationConfig `json:"config,omitempty"`
+	Revision   string              `json:"revision,omitempty"`
+	Configured bool                `json:"configured"`
+	Code       int                 `json:"code"`
+	Msg        string              `json:"msg"`
+	Config     *RegistrationConfig `json:"config,omitempty"`
 }
 
 // RegistrationConfigSaveReq 保存注册配置请求
 type RegistrationConfigSaveReq struct {
-	Enabled         bool `json:"enabled"`
-	RequireApproval bool `json:"requireApproval"`
+	Revision        string `json:"revision,optional"`
+	Enabled         bool   `json:"enabled"`
+	RequireApproval bool   `json:"requireApproval"`
 }
 
 // UserApproveReq 用户审核请求
 type UserApproveReq struct {
-	Id     string `json:"id"`
-	Status string `json:"status"` // enable（通过）/ disable（拒绝）
+	Id       string `json:"id"`
+	Revision string `json:"revision,omitempty"`
+	Status   string `json:"status"` // enable（通过）/ disable（拒绝）
 }
 
 type UserUpdateReq struct {
-	Id       string `json:"id"`
-	Username string `json:"username"`
-	Role     string `json:"role,optional"`
-	Status   string `json:"status"`
-	Avatar   string `json:"avatar,optional"`
+	Id       string  `json:"id"`
+	Revision string  `json:"revision,omitempty"`
+	Username string  `json:"username"`
+	Role     string  `json:"role,optional"`
+	Status   string  `json:"status"`
+	Avatar   *string `json:"avatar,optional"`
 }
 
 // UserUpdateAvatarReq 仅更新头像（供当前登录用户自助上传头像使用）
@@ -126,11 +140,13 @@ type AvatarUploadResp struct {
 }
 
 type UserDeleteReq struct {
-	Id string `json:"id"`
+	Id       string `json:"id"`
+	Revision string `json:"revision,omitempty"`
 }
 
 type UserResetPasswordReq struct {
 	Id          string `json:"id"`
+	Revision    string `json:"revision,omitempty"`
 	OldPassword string `json:"oldPassword,optional"`
 	NewPassword string `json:"newPassword"`
 }
@@ -151,10 +167,10 @@ type UserProfileGetResp struct {
 }
 
 type UserProfileUpdateReq struct {
-	Username string `json:"username,optional"`
-	Email    string `json:"email,optional"`
-	Phone    string `json:"phone,optional"`
-	Avatar   string `json:"avatar,optional"`
+	Username string  `json:"username,optional"`
+	Email    *string `json:"email,optional"`
+	Phone    *string `json:"phone,optional"`
+	Avatar   *string `json:"avatar,optional"`
 }
 
 type UserPasswordChangeReq struct {
@@ -169,44 +185,68 @@ type UserPasswordChangeResp struct {
 }
 
 type UserTokenCreateReq struct {
-	Name      string   `json:"name"`
-	ExpiresAt int64    `json:"expiresAt,omitempty"` // unix seconds, 0 = 永久
-	Scopes    []string `json:"scopes,optional"`     // 空或含 "*" 表示全量
+	PlatformSummary  bool     `json:"platformSummary,optional"`
+	ReviewedRoutes   []string `json:"reviewedRoutes,optional"`
+	MCPTools         []string `json:"mcpTools,optional"`
+	ReviewedRevision *int64   `json:"reviewedRevision,optional"`
+
+	ResourceMode string   `json:"resourceMode,optional"`
+	OrgIDs       []string `json:"orgIds,optional"`
+	Kind         string   `json:"kind,optional"` // api 只签发个人令牌，省略时保留旧接口语义
+	Name         string   `json:"name"`
+	ExpiresType  string   `json:"expiresType,optional"` // permanent/custom，旧客户端仅传 expiresAt
+	ExpiresAt    int64    `json:"expiresAt,omitempty"`  // unix seconds, 0 = 永久
+	Scopes       []string `json:"scopes,optional"`      // ["*"] 表示全量，旧调用兼容空范围
+	MCPOrgIDs    []string `json:"mcpOrgIds,optional"`
 }
 
 type UserTokenCreateResp struct {
-	Code       int      `json:"code"`
-	Msg        string   `json:"msg"`
-	Token      string   `json:"token"` // 仅本次返回明文
-	Id         string   `json:"id"`
-	Name       string   `json:"name"`
-	Prefix     string   `json:"prefix"`
-	Scopes     []string `json:"scopes"`
-	ExpiresAt  int64    `json:"expiresAt,omitempty"`
-	CreateTime int64    `json:"createTime"`
+	PlatformSummary bool     `json:"platformSummary,omitempty"`
+	Kind            string   `json:"kind,omitempty"`
+	MCPTools        []string `json:"mcpTools,omitempty"`
+	OrgIDs          []string `json:"orgIds,omitempty"`
+	ServiceID       string   `json:"serviceId,omitempty"`
+	Code            int      `json:"code"`
+	Msg             string   `json:"msg"`
+	Token           string   `json:"token"` // 仅本次返回明文
+	Id              string   `json:"id"`
+	Name            string   `json:"name"`
+	Prefix          string   `json:"prefix"`
+	Scopes          []string `json:"scopes"`
+	ExpiresAt       int64    `json:"expiresAt,omitempty"`
+	CreateTime      int64    `json:"createTime"`
 }
 
 type UserTokenListItem struct {
-	Id         string   `json:"id"`
-	Name       string   `json:"name"`
-	Prefix     string   `json:"prefix"`
-	Scopes     []string `json:"scopes"`
-	ExpiresAt  int64    `json:"expiresAt,omitempty"`
-	LastUsedAt int64    `json:"lastUsedAt,omitempty"`
-	LastUsedIP string   `json:"lastUsedIp,omitempty"`
-	Status     string   `json:"status"`
-	CreateTime int64    `json:"createTime"`
+	OrgIDs       []string `json:"orgIds,omitempty"`
+	Routes       []string `json:"routes,omitempty"`
+	ResourceMode string   `json:"resourceMode,omitempty"`
+	MCPOrgIDs    []string `json:"mcpOrgIds,omitempty"`
+	Id           string   `json:"id"`
+	Name         string   `json:"name"`
+	Prefix       string   `json:"prefix"`
+	Scopes       []string `json:"scopes"`
+	ExpiresAt    int64    `json:"expiresAt,omitempty"`
+	LastUsedAt   int64    `json:"lastUsedAt,omitempty"`
+	LastUsedIP   string   `json:"lastUsedIp,omitempty"`
+	Status       string   `json:"status"`
+	CreateTime   int64    `json:"createTime"`
 }
 
 type UserTokenListResp struct {
-	Code int                 `json:"code"`
-	Msg  string              `json:"msg"`
-	List []UserTokenListItem `json:"list"`
+	OrgNames map[string]string   `json:"orgNames,omitempty"`
+	Code     int                 `json:"code"`
+	Msg      string              `json:"msg"`
+	List     []UserTokenListItem `json:"list"`
+	Used     int                 `json:"used"` // 当前账号下所有有效凭据共用配额
+	Limit    int                 `json:"limit"`
 }
 
 type UserTokenSetStatusReq struct {
-	Id     string `json:"id"`
-	Status string `json:"status"` // enable / disable
+	Kind     string `json:"kind,optional"`
+	Id       string `json:"id"`
+	Status   string `json:"status"` // enable / disable
+	Revision *int64 `json:"revision,optional"`
 }
 
 type UserTokenScopeItem struct {
@@ -215,30 +255,40 @@ type UserTokenScopeItem struct {
 	Description string `json:"description"`
 }
 
-// UserTokenScopeGroup 描述一个分组及其可用的 CRUD 动作集合，
-// 供前端按分组水平排列、每组带「选中本组全部」复选框使用。
+// UserTokenScopeRoute 的动作必须同时满足，不能仅凭 URL 推断授权。
+type UserTokenScopeRoute struct {
+	OrgBound bool     `json:"orgBound,omitempty"`
+	Method   string   `json:"method"`
+	Path     string   `json:"path"`
+	Actions  []string `json:"actions"`
+}
+
 type UserTokenScopeGroup struct {
-	Value       string   `json:"value"`
-	Label       string   `json:"label"`
-	Description string   `json:"description"`
-	Actions     []string `json:"actions"` // ["read","create","update","delete"]
+	Value       string                `json:"value"`
+	Label       string                `json:"label"`
+	Description string                `json:"description"`
+	Actions     []string              `json:"actions"`
+	Routes      []UserTokenScopeRoute `json:"routes"`
 }
 
 type UserTokenScopeListResp struct {
-	Code    int                   `json:"code"`
-	Msg     string                `json:"msg"`
-	List    []UserTokenScopeItem  `json:"list"`    // 兼容字段：扁平 <group>:<action>
-	Groups  []UserTokenScopeGroup `json:"groups"`  // 分组矩阵：20 组 × 4 动作
-	Actions []string              `json:"actions"` // ["read","create","update","delete"]
+	OrgLimit int                   `json:"orgLimit"`
+	Code     int                   `json:"code"`
+	Msg      string                `json:"msg"`
+	List     []UserTokenScopeItem  `json:"list"`    // 兼容字段：扁平 <group>:<action>
+	Groups   []UserTokenScopeGroup `json:"groups"`  // 当前角色可用的分组、动作及路由
+	Actions  []string              `json:"actions"` // ["read","create","update","delete"]
 }
 
 // ==================== 组织管理 ====================
 type Organization struct {
-	Id          string `json:"id"`
-	Name        string `json:"name"`
-	Description string `json:"description"`
-	Status      string `json:"status"`
-	CreateTime  string `json:"createTime"`
+	Revision     string    `json:"revision"`
+	BusinessApps *[]string `json:"businessApps,omitempty"` // 仅交互式内置管理员可见，未登记时返回 []
+	Id           string    `json:"id"`
+	Name         string    `json:"name"`
+	Description  string    `json:"description"`
+	Status       string    `json:"status"`
+	CreateTime   string    `json:"createTime"`
 }
 
 type OrganizationListResp struct {
@@ -248,20 +298,52 @@ type OrganizationListResp struct {
 	List  []Organization `json:"list"`
 }
 
+type OrganizationOwnershipReq struct {
+	Id             string `json:"id"`
+	ReferencesOnly bool   `json:"referencesOnly,optional"`
+}
+
+type OrganizationWriteResp struct {
+	Code   int    `json:"code"`
+	Msg    string `json:"msg"`
+	Reason string `json:"reason,omitempty"`
+}
+
+type OrganizationOwnershipResp struct {
+	Revision     string           `json:"revision,omitempty"`
+	References   map[string]int64 `json:"references,omitempty"`
+	Reason       string           `json:"reason,omitempty"`
+	Code         int              `json:"code"`
+	Msg          string           `json:"msg"`
+	Id           string           `json:"id"`
+	Name         string           `json:"name"`
+	Status       string           `json:"status"`
+	BusinessApps int              `json:"businessApps"`
+	Addresses    int64            `json:"addresses"`
+	Assigned     int64            `json:"assigned"`
+	Conflicting  int64            `json:"conflicting"`
+	Incomplete   int64            `json:"incomplete"`
+}
+
 type OrganizationSaveReq struct {
-	Id          string `json:"id,optional"`
-	Name        string `json:"name"`
-	Description string `json:"description,optional"`
-	Status      string `json:"status,optional"`
+	Revision     string   `json:"revision,optional"`
+	BusinessApps []string `json:"businessApps,optional"` // 省略则保留原值，显式 [] 清空
+	Id           string   `json:"id,optional"`
+	Name         string   `json:"name"`
+	Description  *string  `json:"description,optional"`
+	Status       string   `json:"status,optional"`
 }
 
 type OrganizationDeleteReq struct {
-	Id string `json:"id"`
+	Id          string `json:"id"`
+	Revision    string `json:"revision,optional"`
+	ConfirmName string `json:"confirmName,optional"`
 }
 
 type OrganizationUpdateStatusReq struct {
-	Id     string `json:"id"`
-	Status string `json:"status"`
+	Revision string `json:"revision,optional"`
+	Id       string `json:"id"`
+	Status   string `json:"status"`
 }
 
 // ==================== 资产管理 ====================
@@ -365,13 +447,18 @@ type AttackSurfaceMetric struct {
 }
 
 type AttackSurfaceTarget struct {
-	Id           string   `json:"id"`
-	TargetValue  string   `json:"targetValue"`
-	Labels       []string `json:"labels"`
-	Memo         string   `json:"memo"`
-	ColorTag     string   `json:"colorTag"`
-	ScanStatus   string   `json:"scanStatus"`
-	LastScanTime int64    `json:"lastScanTime"`
+	Missing              bool                   `json:"missing,omitempty"`
+	RegistrationRevision int64                  `json:"registrationRevision"`
+	RelatedTaskStatus    string                 `json:"relatedTaskStatus,omitempty"`
+	Registration         *InventoryRegistration `json:"registration,omitempty"`
+	Archived             bool                   `json:"archived"`
+	Id                   string                 `json:"id"`
+	TargetValue          string                 `json:"targetValue"`
+	Labels               []string               `json:"labels"`
+	Memo                 string                 `json:"memo"`
+	ColorTag             string                 `json:"colorTag"`
+	ScanStatus           string                 `json:"scanStatus"`
+	LastScanTime         int64                  `json:"lastScanTime"`
 }
 
 type AttackSurfaceStatData struct {
@@ -452,29 +539,43 @@ type AssetBatchDeleteReq struct {
 	Ids []string `json:"ids"`
 }
 
+// AssetAddressBinding 由资产管理员明确提供，不进行域名解析。
+type AssetAddressBinding struct {
+	Target string `json:"target"`
+	IP     string `json:"ip"`
+}
+
 // AssetImportReq 资产导入请求
 type AssetImportReq struct {
-	Targets []string `json:"targets"` // 目标列表，支持 IP:端口 或 URL 格式
+	AddressBindings []AssetAddressBinding `json:"addressBindings,optional"`
+	OrgId           string                `json:"orgId,optional"`
+	TaskId          string                `json:"taskId,optional"` // 手工业务关联，写入 business_task_id
+	BusinessApp     string                `json:"businessApp,optional"`
+	Targets         []string              `json:"targets"` // 目标列表，支持 IP:端口 或 URL 格式
 }
 
 // AssetImportResp 资产导入响应
 type AssetImportResp struct {
-	Code       int    `json:"code"`
-	Msg        string `json:"msg"`
-	Total      int    `json:"total"`      // 总数
-	NewCount   int    `json:"newCount"`   // 新增数量
-	SkipCount  int    `json:"skipCount"`  // 跳过数量（已存在）
-	ErrorCount int    `json:"errorCount"` // 错误数量
+	PendingCount  int              `json:"pendingCount,omitempty"`
+	RepairedCount int              `json:"repairedCount,omitempty"`
+	Rows          []AssetImportRow `json:"rows,omitempty"`
+	AssetIds      []string         `json:"assetIds,omitempty"` // 按导入顺序，仅包含新建的记录
+	Code          int              `json:"code"`
+	Msg           string           `json:"msg"`
+	Total         int              `json:"total"`      // 总数
+	NewCount      int              `json:"newCount"`   // 新增数量
+	SkipCount     int              `json:"skipCount"`  // 跳过数量（已存在）
+	ErrorCount    int              `json:"errorCount"` // 错误数量
 }
 
 // AssetSaveReq 手动添加资产请求
 type AssetSaveReq struct {
 	Host     string   `json:"host"`
 	Port     int      `json:"port"`
-	Protocol string   `json:"protocol"` // http | https | 自定义协议
-	Title    string   `json:"title"`
-	Labels   []string `json:"labels"`
-	Memo     string   `json:"memo"`
+	Protocol *string  `json:"protocol,optional"` // http | https | 自定义协议
+	Title    *string  `json:"title,optional"`
+	Labels   []string `json:"labels,optional"` // 仅追加，替换或清空使用标签接口
+	Memo     *string  `json:"memo,optional"`   // 未传保留，空串清空
 }
 
 // AssetSaveResp 手动添加资产响应
@@ -613,11 +714,13 @@ type DomainStatResp struct {
 }
 
 type DomainDeleteReq struct {
-	Id string `json:"id"`
+	Id    string  `json:"id"`
+	OrgId *string `json:"orgId,omitempty"`
 }
 
 type DomainBatchDeleteReq struct {
-	Ids []string `json:"ids"`
+	Ids   []string `json:"ids"`
+	OrgId *string  `json:"orgId,omitempty"`
 }
 
 // ==================== 资产分组管理 ====================
@@ -681,7 +784,7 @@ type AssetInventoryTLSSummary struct {
 	SubjectCN  string `json:"subjectCn,omitempty"`
 	IssuerOrg  string `json:"issuerOrg,omitempty"`
 	NotAfter   int64  `json:"notAfter,omitempty"`
-	Status     string `json:"status,omitempty"` // valid|expiring|expired
+	Status     string `json:"status,omitempty"` // valid|expiring|expired|unknown|unavailable
 	SelfSigned bool   `json:"selfSigned,omitempty"`
 }
 
@@ -700,6 +803,7 @@ type AssetInventoryItem struct {
 	LastUpdated     string                    `json:"lastUpdated"`      // 最后更新时间（相对时间）
 	FirstSeen       string                    `json:"firstSeen"`        // 首次发现时间（完整时间）
 	LastUpdatedFull string                    `json:"lastUpdatedFull"`  // 最后更新时间（完整时间）
+	UpdatedAtMs     int64                     `json:"updatedAtMs,omitempty"`
 	Screenshot      string                    `json:"screenshot,omitempty"`
 	IconHash        string                    `json:"iconHash,omitempty"`
 	IconHashBytes   string                    `json:"iconHashBytes,omitempty"` // Base64编码的图标数据
@@ -825,15 +929,20 @@ type IPStatResp struct {
 }
 
 type IPDeleteReq struct {
-	IP string `json:"ip"`
+	IP    string  `json:"ip"`
+	OrgId *string `json:"orgId,omitempty"`
 }
 
 type IPBatchDeleteReq struct {
-	IPs []string `json:"ips"`
+	IPs   []string `json:"ips"`
+	OrgId *string  `json:"orgId,omitempty"`
 }
 
 // ==================== 任务管理 ====================
 type MainTask struct {
+	Archivable   bool                   `json:"archivable"`
+	Archived     bool                   `json:"archived"`
+	OrgId        string                 `json:"orgId,omitempty"`
 	Id           string                 `json:"id"`
 	TaskId       string                 `json:"taskId"` // UUID，用于日志查询
 	Name         string                 `json:"name"`
@@ -843,6 +952,7 @@ type MainTask struct {
 	ProfileName  string                 `json:"profileName"`
 	Tags         []string               `json:"tags"` // 任务标签
 	Status       string                 `json:"status"`
+	StatusSource string                 `json:"statusSource"` // recorded 原始状态，inferred 兼容推断，unknown 未识别
 	CurrentPhase string                 `json:"currentPhase"` // 当前执行阶段
 	Progress     int                    `json:"progress"`
 	Result       string                 `json:"result"`
@@ -854,9 +964,27 @@ type MainTask struct {
 	SubTaskCount int                    `json:"subTaskCount"` // 子任务总数
 	SubTaskDone  int                    `json:"subTaskDone"`  // 已完成子任务数
 	ScanSummary  *model.TaskScanSummary `json:"scanSummary,omitempty"`
+
+	DraftRevision  *int64              `json:"draftRevision,omitempty"` // 详情返回当前修订号，旧草稿从 0 开始
+	ArchiveHistory *TaskArchiveHistory `json:"archiveHistory,omitempty"`
+}
+
+// TaskArchiveHistory 仅在详情中提供已记录的近期变更，不推断启用留痕之前的历史。
+type TaskArchiveHistory struct {
+	RecordedCount int64              `json:"recordedCount"`
+	Truncated     bool               `json:"truncated"`
+	Events        []TaskArchiveEvent `json:"events"`
+}
+
+type TaskArchiveEvent struct {
+	At           string `json:"at"`
+	FromArchived bool   `json:"fromArchived"`
+	ToArchived   bool   `json:"toArchived"`
 }
 
 type MainTaskListReq struct {
+	Archived bool     `json:"archived,optional"`
+	OrgId    string   `json:"orgId,optional"`
 	Page     int      `json:"page,default=1"`
 	PageSize int      `json:"pageSize,default=20"`
 	Name     string   `json:"name,optional"`
@@ -865,10 +993,11 @@ type MainTaskListReq struct {
 }
 
 type MainTaskListResp struct {
-	Code  int        `json:"code"`
-	Msg   string     `json:"msg"`
-	Total int        `json:"total"`
-	List  []MainTask `json:"list"`
+	AvailableTags []string   `json:"availableTags"`
+	Code          int        `json:"code"`
+	Msg           string     `json:"msg"`
+	Total         int        `json:"total"`
+	List          []MainTask `json:"list"`
 }
 
 // MainTaskDetailReq 任务详情请求
@@ -884,14 +1013,15 @@ type MainTaskDetailResp struct {
 }
 
 type MainTaskCreateReq struct {
-	Name       string   `json:"name"`
-	Target     string   `json:"target"`
-	ProfileId  string   `json:"profileId,optional"`  // 可选，兼容旧版
-	TemplateId string   `json:"templateId,optional"` // 扫描配置模板ID
-	Config     string   `json:"config,optional"`     // 直接传递配置JSON
-	OrgId      string   `json:"orgId,optional"`
-	Tags       []string `json:"tags,optional"`    // 任务标签
-	Workers    []string `json:"workers,optional"` // 指定执行任务的 Worker 列表
+	SaveAsDraft bool     `json:"saveAsDraft,optional"`
+	Name        string   `json:"name"`
+	Target      string   `json:"target"`
+	ProfileId   string   `json:"profileId,optional"`  // 可选，兼容旧版
+	TemplateId  string   `json:"templateId,optional"` // 扫描配置模板ID
+	Config      string   `json:"config,optional"`     // 直接传递配置JSON
+	OrgId       string   `json:"orgId,optional"`
+	Tags        []string `json:"tags,optional"`    // 任务标签
+	Workers     []string `json:"workers,optional"` // 指定执行任务的 Worker 列表
 }
 
 // ===== T4.1 一键扫描 + 智能模板推荐 =====
@@ -930,8 +1060,9 @@ type SystemStatusResp struct {
 type TaskProfile struct {
 	Id          string `json:"id"`
 	Name        string `json:"name"`
-	Description string `json:"description"`
-	Config      string `json:"config"`
+	Description string `json:"description,omitempty"`
+	Config      string `json:"config,omitempty"`
+	Restricted  bool   `json:"restricted,omitempty"`
 }
 
 type TaskProfileListResp struct {
@@ -974,15 +1105,21 @@ type MainTaskUpdateReq struct {
 	Target    string   `json:"target,optional"`    // 扫描目标
 	ProfileId string   `json:"profileId,optional"` // 配置ID
 	Tags      []string `json:"tags,optional"`      // 任务标签（nil 不更新，空数组清空）
+
+	DraftRevision *int64 `json:"draftRevision,optional"` // 保存时必需。保留指针区分旧文档的 0 和请求缺失（409）
 }
 
 // GetTaskLogsReq 获取任务日志请求
 type GetTaskLogsReq struct {
+	AfterID      string `json:"afterId,optional"`
+	Worker       string `json:"worker,optional"`
+	Page         int    `json:"page,optional"`
+	Level        string `json:"level,optional"`
 	TaskId       string `json:"taskId"`                // 任务ID
 	Limit        int    `json:"limit,default=100"`     // 返回条数限制
 	Search       string `json:"search,optional"`       // 模糊搜索关键词
 	IncludeDebug bool   `json:"includeDebug,optional"` // 是否包含 DEBUG 级别日志（默认不含，用于与容器日志对齐排查）
-	Cursor       int64  `json:"cursor,optional"`       // 增量游标：从该 seq 之后读取（0 表示全量）
+	Cursor       int64  `json:"cursor,optional"`       // 增量续读时同时传上一页的 nextTime、nextCursor、nextId
 	AfterTime    string `json:"afterTime,optional"`    // 增量游标：从该时间之后读取
 }
 
@@ -997,6 +1134,9 @@ type TaskLogEntry struct {
 
 // GetTaskLogsResp 获取任务日志响应
 type GetTaskLogsResp struct {
+	NextTime   string         `json:"nextTime,optional"`
+	NextID     string         `json:"nextId,optional"`
+	Total      int64          `json:"total"`
 	Code       int            `json:"code"`
 	Msg        string         `json:"msg"`
 	List       []TaskLogEntry `json:"list"`
@@ -1004,18 +1144,25 @@ type GetTaskLogsResp struct {
 }
 
 // ==================== 漏洞管理 ====================
+type RiskTimelineEvent struct {
+	Status string `json:"status"`
+	At     string `json:"at"`
+}
+
 type Vul struct {
-	Id         string   `json:"id"`
-	Authority  string   `json:"authority"`
-	Url        string   `json:"url"`
-	PocFile    string   `json:"pocFile"`
-	Source     string   `json:"source"`
-	Severity   string   `json:"severity"`
-	Result     string   `json:"result"`
-	VulName    string   `json:"vulName,omitempty"`
-	Tags       []string `json:"tags,omitempty"`
-	CreateTime string   `json:"createTime"`
-	UpdateTime string   `json:"updateTime"`
+	ResolutionEvents []RiskTimelineEvent    `json:"resolutionEvents,omitempty"`
+	Disposition      *model.RiskDisposition `json:"disposition,omitempty"`
+	Id               string                 `json:"id"`
+	Authority        string                 `json:"authority"`
+	Url              string                 `json:"url"`
+	PocFile          string                 `json:"pocFile"`
+	Source           string                 `json:"source"`
+	Severity         string                 `json:"severity"`
+	Result           string                 `json:"result"`
+	VulName          string                 `json:"vulName,omitempty"`
+	Tags             []string               `json:"tags,omitempty"`
+	CreateTime       string                 `json:"createTime"`
+	UpdateTime       string                 `json:"updateTime"`
 	// 证据链字段（列表页展示用）
 	MatcherName      string   `json:"matcherName,omitempty"`
 	ExtractedResults []string `json:"extractedResults,omitempty"`
@@ -1050,19 +1197,20 @@ type VulEvidence struct {
 
 // VulDetail 漏洞详情（包含知识库信息和证据链）
 type VulDetail struct {
-	Id         string   `json:"id"`
-	Authority  string   `json:"authority"`
-	Host       string   `json:"host"`
-	Port       int      `json:"port"`
-	Url        string   `json:"url"`
-	PocFile    string   `json:"pocFile"`
-	Source     string   `json:"source"`
-	Severity   string   `json:"severity"`
-	Result     string   `json:"result"`
-	VulName    string   `json:"vulName,omitempty"`
-	Tags       []string `json:"tags,omitempty"`
-	CreateTime string   `json:"createTime"`
-	UpdateTime string   `json:"updateTime"`
+	Disposition *model.RiskDisposition `json:"disposition,omitempty"`
+	Id          string                 `json:"id"`
+	Authority   string                 `json:"authority"`
+	Host        string                 `json:"host"`
+	Port        int                    `json:"port"`
+	Url         string                 `json:"url"`
+	PocFile     string                 `json:"pocFile"`
+	Source      string                 `json:"source"`
+	Severity    string                 `json:"severity"`
+	Result      string                 `json:"result"`
+	VulName     string                 `json:"vulName,omitempty"`
+	Tags        []string               `json:"tags,omitempty"`
+	CreateTime  string                 `json:"createTime"`
+	UpdateTime  string                 `json:"updateTime"`
 	// 知识库信息
 	CvssScore   float64  `json:"cvssScore,omitempty"`
 	CveId       string   `json:"cveId,omitempty"`
@@ -1103,29 +1251,32 @@ type VulDetailResp struct {
 }
 
 type VulListReq struct {
-	Page         int    `json:"page,default=1"`
-	PageSize     int    `json:"pageSize,default=10"`
-	TargetId     string `json:"targetId,optional"`
-	HighRiskOnly bool   `json:"highRiskOnly,optional"`
-	Query        string `json:"query,optional"`
-	Authority    string `json:"authority,optional"`
-	Severity     string `json:"severity,optional"`
-	Source       string `json:"source,optional"`
-	Host         string `json:"host,optional"`
-	Port         int    `json:"port,optional"`
+	Timeline       bool   `json:"timeline,optional"`
+	CriticalOrHigh bool   `json:"criticalOrHigh,optional"`
+	Page           int    `json:"page,default=1"`
+	PageSize       int    `json:"pageSize,default=10"`
+	TargetId       string `json:"targetId,optional"`
+	HighRiskOnly   bool   `json:"highRiskOnly,optional"`
+	Query          string `json:"query,optional"`
+	Authority      string `json:"authority,optional"`
+	Severity       string `json:"severity,optional"`
+	Source         string `json:"source,optional"`
+	Host           string `json:"host,optional"`
+	Port           int    `json:"port,optional"`
 	// Phase 5: 敏感信息/敏感目录页面复用 /vul/list 时下发的固定过滤。
 	// IsRisk 为 nil 时忽略，非 nil 时精确匹配 is_risk 字段。
 	IsRisk     *bool  `json:"isRisk,optional"`
 	RiskSource string `json:"riskSource,optional"`
 	// KeywordAny：命中 vul_name 或 tags 任一关键字即视为匹配（大小写不敏感）。
 	KeywordAny []string `json:"keywordAny,optional"`
-	// T1.3: 按生命周期状态过滤（open/fixed/ignored）；不传时行为不变
-	Status string `json:"status,optional"`
+	// 列表中的 marked_fixed 只用于区分修复标签，不写入处置状态。
+	Status         string `json:"status,optional"`
+	ReverifyStatus string `json:"reverifyStatus,optional"`
 	// T4.3: 快速筛选——"🆕 新发现"：仅返回 first_seen_time 在窗口内的漏洞（口径与工作台风险变化卡片 riskNewInWindow 一致）
 	IsNew bool `json:"isNew,optional"`
 	// T4.3: 新发现窗口天数（默认 7，与 dashboard/changes 一致）；仅 IsNew=true 时生效
 	FirstSeenWithinDays int `json:"firstSeenWithinDays,optional"`
-	// T4.3: 快速筛选——"待确认"：仅返回 verify_pending=true 的漏洞（目标不可达、待复验确认）
+	// 快速筛选“复验无结论”，可叠加具体原因。
 	VerifyPending bool `json:"verifyPending,optional"`
 	// T4.3: 排序方式。"severity"=严重度等级降序+first_seen_time降序；不传时维持原 create_time 降序（不回归）
 	Sort string `json:"sort,optional"`
@@ -1140,19 +1291,31 @@ type VulListResp struct {
 	List     []Vul  `json:"list"`
 }
 
-type VulDeleteReq struct {
+type RecordDeleteReq struct {
 	Id string `json:"id"`
 }
 
-type VulBatchDeleteReq struct {
+type RecordBatchDeleteReq struct {
 	Ids []string `json:"ids"`
+}
+
+type VulDeleteReq = RecordDeleteReq
+type VulBatchDeleteReq = RecordBatchDeleteReq
+
+type VulDeleteResp struct {
+	BaseResp
+	DeletedCount   int64 `json:"deletedCount"`
+	RequestedCount int   `json:"requestedCount"`
 }
 
 // VulUpdateStatusReq 批量更新漏洞生命周期状态（T1.3）
 type VulUpdateStatusReq struct {
-	Ids    []string `json:"ids"`             // 漏洞 ID 列表
-	Status string   `json:"status"`          // open / fixed / ignored
-	Remark string   `json:"remark,optional"` // 忽略/修复备注（可选）
+	Owner       string   `json:"owner,optional"`
+	ReviewDate  string   `json:"reviewDate,optional"`
+	ApprovalRef string   `json:"approvalRef,optional"`
+	Ids         []string `json:"ids"`             // 漏洞 ID 列表
+	Status      string   `json:"status"`          // open / fixed / ignored
+	Remark      string   `json:"remark,optional"` // 忽略/修复备注（可选）
 }
 
 // VulUpdateStatusResp 更新状态响应
@@ -1164,20 +1327,26 @@ type VulUpdateStatusResp struct {
 
 // VulStatResp 漏洞统计响应
 type VulStatResp struct {
-	Code     int    `json:"code"`
-	Msg      string `json:"msg"`
-	Total    int    `json:"total"`
-	Critical int    `json:"critical"`
-	High     int    `json:"high"`
-	Medium   int    `json:"medium"`
-	Low      int    `json:"low"`
-	Info     int    `json:"info"`
-	Week     int    `json:"week"`  // 近7天
-	Month    int    `json:"month"` // 近30天
+	Accepted      int    `json:"accepted"`
+	Deferred      int    `json:"deferred"`
+	FalsePositive int    `json:"falsePositive"`
+	Unknown       int    `json:"unknown"`
+	OpenUnknown   int    `json:"openUnknown"`
+	Code          int    `json:"code"`
+	Msg           string `json:"msg"`
+	Total         int    `json:"total"`
+	Critical      int    `json:"critical"`
+	High          int    `json:"high"`
+	Medium        int    `json:"medium"`
+	Low           int    `json:"low"`
+	Info          int    `json:"info"`
+	Week          int    `json:"week"`  // 近7天
+	Month         int    `json:"month"` // 近30天
 	// T1.3: 生命周期状态计数
-	Open    int `json:"open"`
-	Fixed   int `json:"fixed"`
-	Ignored int `json:"ignored"`
+	Open        int `json:"open"`
+	Fixed       int `json:"fixed"`
+	MarkedFixed int `json:"markedFixed"`
+	Ignored     int `json:"ignored"`
 	// 按严重等级拆分的待处理（open）计数
 	OpenCritical int `json:"openCritical"`
 	OpenHigh     int `json:"openHigh"`
@@ -1215,23 +1384,39 @@ type RiskChanges struct {
 
 // TaskStatResp 任务统计响应
 type TaskStatResp struct {
-	Code      int    `json:"code"`
-	Msg       string `json:"msg"`
-	Total     int    `json:"total"`
-	Completed int    `json:"completed"`
-	Running   int    `json:"running"`
-	Failed    int    `json:"failed"`
-	Pending   int    `json:"pending"`
+	Paused      int      `json:"paused"`
+	Stopped     int      `json:"stopped"`
+	Revoked     int      `json:"revoked"`
+	Unverified  int      `json:"unverified"`
+	Partial     int      `json:"partial"`
+	Unavailable []string `json:"unavailable,omitempty"`
+	Code        int      `json:"code"`
+	Msg         string   `json:"msg"`
+	Total       int      `json:"total"`
+	Completed   int      `json:"completed"`
+	Running     int      `json:"running"`
+	Failed      int      `json:"failed"`
+	Pending     int      `json:"pending"`
 	// 近7天每日趋势
 	TrendDays      []string `json:"trendDays"`      // 日期标签
-	TrendCompleted []int    `json:"trendCompleted"` // 每日完成数
-	TrendFailed    []int    `json:"trendFailed"`    // 每日失败数
+	TrendCompleted []*int   `json:"trendCompleted"` // 每日完成数
+	TrendPartial   []*int   `json:"trendPartial"`
+	TrendFailed    []*int   `json:"trendFailed"` // 每日失败数
 }
 
 // DashboardSummaryResp Dashboard 统一汇总响应
 type DashboardSummaryResp struct {
-	Code int    `json:"code"`
-	Msg  string `json:"msg"`
+	VulnAccepted      int    `json:"vulnAccepted"`
+	VulnDeferred      int    `json:"vulnDeferred"`
+	VulnFalsePositive int    `json:"vulnFalsePositive"`
+	GeneratedAt       string `json:"generatedAt"`
+	EvaluatedAssets   int    `json:"evaluatedAssets"`
+	Evaluated         bool   `json:"evaluated"`
+	Code              int    `json:"code"`
+	Msg               string `json:"msg"`
+
+	// 失败的统计分区，客户端须忽略对应数值。趋势仅缺失日期的计数为 null。
+	Unavailable []string `json:"unavailable,omitempty"`
 
 	// 资产概览
 	AssetTotal  int `json:"assetTotal"`
@@ -1253,16 +1438,29 @@ type DashboardSummaryResp struct {
 	VulnOpenMedium   int `json:"vulnOpenMedium"`
 	VulnOpenLow      int `json:"vulnOpenLow"`
 	VulnOpenInfo     int `json:"vulnOpenInfo"`
+	VulnOpenUnknown  int `json:"vulnOpenUnknown"`
 
 	// 任务统计
 	TaskTotal          int      `json:"taskTotal"`
 	TaskCompleted      int      `json:"taskCompleted"`
+	TaskPartial        int      `json:"taskPartial"`
 	TaskRunning        int      `json:"taskRunning"`
 	TaskFailed         int      `json:"taskFailed"`
 	TaskPending        int      `json:"taskPending"`
+	TaskPaused         int      `json:"taskPaused"`
+	TaskStopped        int      `json:"taskStopped"`
+	TaskRevoked        int      `json:"taskRevoked"`
 	TaskTrendDays      []string `json:"trendDays"`
-	TaskTrendCompleted []int    `json:"trendCompleted"`
-	TaskTrendFailed    []int    `json:"trendFailed"`
+	TaskTrendCompleted []*int   `json:"trendCompleted"`
+	TaskTrendPartial   []*int   `json:"trendPartial"`
+	TaskTrendFailed    []*int   `json:"trendFailed"`
+
+	// taskCompleted 和 trendCompleted 保留 SUCCESS 与历史 COMPLETED 的兼容合计。
+	TaskSuccess              int    `json:"taskSuccess"`
+	TaskLegacyCompleted      int    `json:"taskLegacyCompleted"`
+	TaskUnverified           int    `json:"taskUnverified"`
+	TaskTrendSuccess         []*int `json:"trendSuccess"`
+	TaskTrendLegacyCompleted []*int `json:"trendLegacyCompleted"`
 
 	// Worker 统计
 	WorkerOnline  int `json:"workerOnline"`
@@ -1366,10 +1564,11 @@ type OnlineImportReq struct {
 
 // OnlineImportAllReq 导入全部资产请求
 type OnlineImportAllReq struct {
-	Platform string `json:"platform"` // fofa/hunter/quake
-	Query    string `json:"query"`
-	PageSize int    `json:"pageSize,default=100"`
-	MaxPages int    `json:"maxPages,default=10"` // 最大导入页数，防止过多消耗API配额
+	ExpectedTotal int    `json:"expectedTotal,optional"` // 仅用于接口未返回总量时的提示
+	Platform      string `json:"platform"`               // fofa/hunter/quake
+	Query         string `json:"query"`
+	PageSize      int    `json:"pageSize,default=100"`
+	MaxPages      int    `json:"maxPages,default=10"` // 最大导入页数，防止过多消耗API配额
 }
 
 // OnlineImportAllResp 导入全部资产响应
@@ -1393,22 +1592,8 @@ type OnlineImportTaskProgressReq struct {
 	TaskId string `json:"taskId"`
 }
 
-// OnlineImportTaskProgressResp 导入任务进度响应
-type OnlineImportTaskProgressResp struct {
-	Code       int    `json:"code"`
-	Msg        string `json:"msg"`
-	TaskId     string `json:"taskId"`
-	Status     string `json:"status"` // running/completed/failed/stopped
-	Total      int    `json:"total"`  // 总条数（全部导入时为预估总数，当前页为当前页条数）
-	Completed  int    `json:"completed"`
-	Imported   int    `json:"imported"` // 成功导入数
-	Skipped    int    `json:"skipped"`  // 跳过数（空host/重复等）
-	ErrorMsg   string `json:"errorMsg,omitempty"`
-	Platform   string `json:"platform"`
-	ImportType string `json:"importType"` // current/all
-	StartTime  string `json:"startTime"`
-	EndTime    string `json:"endTime,omitempty"`
-}
+// OnlineImportTaskProgressResp 轮询与结果使用相同回执，防止漏报部分失败。
+type OnlineImportTaskProgressResp = OnlineImportTaskResultResp
 
 // OnlineImportTaskResultReq 查询导入任务结果请求
 type OnlineImportTaskResultReq struct {
@@ -1425,6 +1610,11 @@ type OnlineImportTaskResultResp struct {
 	Completed    int    `json:"completed"`
 	Imported     int    `json:"imported"`
 	Skipped      int    `json:"skipped"`
+	Failed       int    `json:"failed"`
+	Repaired     int    `json:"repaired"`
+	FailedPage   int    `json:"failedPage,omitempty"`
+	Remaining    int    `json:"remaining"`
+	Estimated    bool   `json:"estimated"`
 	ErrorMsg     string `json:"errorMsg,omitempty"`
 	Platform     string `json:"platform"`
 	ImportType   string `json:"importType"`
@@ -1436,6 +1626,7 @@ type OnlineImportTaskResultResp struct {
 
 // ==================== API配置 ====================
 type APIConfig struct {
+	Revision   string `json:"revision,omitempty"`
 	Id         string `json:"id"`
 	Platform   string `json:"platform"`
 	Key        string `json:"key"`
@@ -1465,10 +1656,18 @@ type APIConfigListResp struct {
 	List []APIConfig `json:"list"`
 }
 
+type APIConfigSaveResp struct {
+	Code     int    `json:"code"`
+	Msg      string `json:"msg"`
+	Reason   string `json:"reason,omitempty"`
+	Revision string `json:"revision,omitempty"`
+}
+
 type APIConfigSaveReq struct {
+	Revision string `json:"revision,optional"`
 	Id       string `json:"id,optional"`
 	Platform string `json:"platform"`
-	Key      string `json:"key"`
+	Key      string `json:"key,optional"`
 	Secret   string `json:"secret,optional"`
 	Version  string `json:"version,optional"` // fofa版本: v4/v5
 	Status   string `json:"status,optional"`  // enable/disable
@@ -1706,6 +1905,8 @@ type NucleiTemplate struct {
 	CweIds      []string `json:"cweIds,omitempty"`      // CWE编号列表
 	References  []string `json:"references,omitempty"`  // 参考链接
 	Remediation string   `json:"remediation,omitempty"` // 修复建议
+	// 高风险类别标记（code / dos / fuzz）：该模板入库时默认停用，不参与按标签/等级的全选
+	DisabledReason string `json:"disabledReason,omitempty"`
 }
 
 type NucleiTemplateListResp struct {
@@ -1764,7 +1965,7 @@ type NucleiTemplateDetailResp struct {
 
 // NucleiTemplateSyncReq 同步Nuclei模板请求
 type NucleiTemplateSyncReq struct {
-	Force     bool                       `json:"force,optional"`     // 是否强制清空后导入
+	Force     bool                       `json:"force,optional"`     // 保留旧字段，拒绝清空后导入
 	Templates []NucleiTemplateUploadItem `json:"templates,optional"` // 上传的模板列表
 }
 
@@ -1776,10 +1977,12 @@ type NucleiTemplateUploadItem struct {
 
 // NucleiTemplateSyncResp 同步Nuclei模板响应
 type NucleiTemplateSyncResp struct {
-	Code         int    `json:"code"`
-	Msg          string `json:"msg"`
-	SuccessCount int    `json:"successCount"` // 成功数量
-	ErrorCount   int    `json:"errorCount"`   // 失败数量
+	Code            int    `json:"code"`
+	Msg             string `json:"msg"`
+	SuccessCount    int    `json:"successCount"` // 成功数量
+	ErrorCount      int    `json:"errorCount"`   // 失败数量
+	InvalidCount    int    `json:"invalidCount"`
+	WriteErrorCount int    `json:"writeErrorCount"`
 }
 
 type NucleiTemplateWithContent struct {
@@ -1973,6 +2176,7 @@ type PocValidateResp struct {
 	Severity string `json:"severity"` // 严重级别
 	Details  string `json:"details"`  // 匹配详情
 	TaskId   string `json:"taskId"`   // 任务ID（用于查询结果）
+	MCPBound bool   `json:"mcpBound,omitempty"`
 }
 
 // PocBatchValidateReq 批量POC验证请求
@@ -2013,6 +2217,7 @@ type PocBatchValidateResp struct {
 	UrlStats     map[string]int        `json:"urlStats"`     // 每个URL的匹配统计
 	TaskId       string                `json:"taskId"`       // 任务ID（用于查询结果）
 	BatchId      string                `json:"batchId"`      // 批次ID（用于查询结果）
+	MCPBound     bool                  `json:"mcpBound,omitempty"`
 }
 
 // PocValidationResultQueryReq 查询POC验证结果请求
@@ -2041,9 +2246,10 @@ type FingerprintBatchValidateReq struct {
 
 // FingerprintBatchValidateResp 批量验证指纹响应（异步提交返回taskId）
 type FingerprintBatchValidateResp struct {
-	Code   int    `json:"code"`
-	Msg    string `json:"msg"`
-	TaskId string `json:"taskId"` // 异步任务ID，用于轮询进度
+	Code     int    `json:"code"`
+	Msg      string `json:"msg"`
+	TaskId   string `json:"taskId"` // 异步任务ID，用于轮询进度
+	MCPBound bool   `json:"mcpBound,omitempty"`
 }
 
 // MatchedFingerprintInfo 匹配的指纹信息
@@ -2178,10 +2384,32 @@ type HttpServiceImportResp struct {
 
 // ==================== 报告管理 ====================
 type ReportDetailReq struct {
-	TaskId string `json:"taskId"`
+	Current   bool   `json:"current,optional"`
+	TaskId    string `json:"taskId,omitempty"`
+	VersionId string `json:"versionId,omitempty"`
+	Refresh   bool   `json:"refresh,omitempty"`
+}
+
+type ReportVersionInfo struct {
+	VersionId    string   `json:"versionId"`
+	GeneratedAt  string   `json:"generatedAt"`
+	Source       string   `json:"source"`
+	Unavailable  []string `json:"unavailable,omitempty"`
+	ContentCheck string   `json:"contentCheck,omitempty"`
+}
+
+type ReportHistoryReq struct {
+	Kind     string `json:"kind,omitempty"`
+	TaskId   string `json:"taskId,omitempty"`
+	ByTask   bool   `json:"byTask,omitempty"`
+	Status   string `json:"status,omitempty"`
+	Keyword  string `json:"keyword,omitempty"`
+	Page     int    `json:"page,omitempty"`
+	PageSize int    `json:"pageSize,omitempty"`
 }
 
 type ReportAsset struct {
+	Manual     bool     `json:"manual,omitempty"`
 	Authority  string   `json:"authority"`
 	Host       string   `json:"host"`
 	Port       int      `json:"port"`
@@ -2196,6 +2424,7 @@ type ReportAsset struct {
 }
 
 type ReportVul struct {
+	Status     string `json:"status,omitempty"`
 	Authority  string `json:"authority"`
 	Url        string `json:"url"`
 	PocFile    string `json:"pocFile"`
@@ -2226,6 +2455,11 @@ type ReportDirScanStat struct {
 }
 
 type ReportData struct {
+	EvidenceAt              string `json:"evidenceAt,omitempty"`
+	VulnerabilityConclusion string `json:"vulnerabilityConclusion,omitempty"`
+	EvidenceState           string `json:"evidenceState,omitempty"`
+	Revision                string `json:"revision,omitempty"`
+	ReportVersionInfo
 	TaskId       string            `json:"taskId"`
 	TaskName     string            `json:"taskName"`
 	Target       string            `json:"target"`
@@ -2251,23 +2485,27 @@ type ReportDetailResp struct {
 }
 
 type ReportExportReq struct {
-	TaskId string `json:"taskId"`
-	Format string `json:"format,optional"` // excel, pdf (默认excel)
+	VersionId string `json:"versionId"`
+	TaskId    string `json:"taskId,omitempty"`
+	Format    string `json:"format,omitempty"` // excel
 }
 
 // ==================== 周期报告（日报/周报/月报） T5.1 ====================
 type ReportPeriodicGenerateReq struct {
-	Period string `json:"period"`       // daily / weekly / monthly
-	End    string `json:"end,optional"` // 截止日期 2006-01-02，默认今天
+	VersionId string `json:"versionId,omitempty"`
+	Period    string `json:"period,omitempty"` // daily / weekly / monthly
+	End       string `json:"end,omitempty"`    // 上海日期，含当天。月报取所选日期所在的自然月。
 }
 
 // ReportPeriodicItem 周期报告中最紧急事项明细
 type ReportPeriodicItem struct {
+	Status     string `json:"status,omitempty"`
 	Key        string `json:"key"` // target_key / authority
 	Summary    string `json:"summary"`
 	Severity   string `json:"severity,omitempty"`
 	RefType    string `json:"refType,omitempty"` // vul / cert
 	CreateTime string `json:"createTime"`
+	ExpiresAt  string `json:"expiresAt,omitempty"`
 }
 
 // ReportPeriodicSeverityStat 新增漏洞按严重级别分布
@@ -2289,6 +2527,9 @@ type ReportPeriodicTrend struct {
 
 // ReportPeriodicData 周期报告数据
 type ReportPeriodicData struct {
+	ReadConsistency string `json:"readConsistency,omitempty"`
+	AssetBasis      string `json:"assetBasis,omitempty"`
+	ReportVersionInfo
 	Period             string                     `json:"period"`
 	Start              string                     `json:"start"`
 	End                string                     `json:"end"`
@@ -2303,31 +2544,42 @@ type ReportPeriodicData struct {
 }
 
 type ReportPeriodicGenerateResp struct {
-	Code int                 `json:"code"`
-	Msg  string              `json:"msg"`
-	Data *ReportPeriodicData `json:"data"`
+	Reason string              `json:"reason,omitempty"`
+	Code   int                 `json:"code"`
+	Msg    string              `json:"msg"`
+	Data   *ReportPeriodicData `json:"data"`
 }
 
 type ReportPeriodicExportReq struct {
-	Period string `json:"period"`
-	End    string `json:"end,optional"`
-	Format string `json:"format,optional"` // excel（默认）
+	VersionId string `json:"versionId"`
+	Period    string `json:"period,omitempty"`
+	End       string `json:"end,omitempty"`
+	Format    string `json:"format,omitempty"` // excel
 }
 
 // ==================== 用户扫描配置 ====================
 type SaveScanConfigReq struct {
-	Config string `json:"config"` // 扫描配置JSON
+	Config   string `json:"config"`
+	Revision string `json:"revision,omitempty"`
+}
+
+type SaveScanConfigResp struct {
+	Code     int    `json:"code"`
+	Msg      string `json:"msg"`
+	Revision string `json:"revision,omitempty"`
 }
 
 type GetScanConfigResp struct {
-	Code   int    `json:"code"`
-	Msg    string `json:"msg"`
-	Config string `json:"config"` // 扫描配置JSON
+	Code     int    `json:"code"`
+	Msg      string `json:"msg"`
+	Config   string `json:"config"`
+	Revision string `json:"revision,omitempty"`
 }
 
 // ==================== Subfinder数据源配置 ====================
 type SubfinderProvider struct {
 	Id          string   `json:"id"`
+	Revision    string   `json:"revision"`
 	Provider    string   `json:"provider"`    // 数据源名称
 	Keys        []string `json:"keys"`        // API密钥列表（脱敏后）
 	Status      string   `json:"status"`      // enable/disable
@@ -2343,10 +2595,11 @@ type SubfinderProviderListResp struct {
 }
 
 type SubfinderProviderSaveReq struct {
+	Revision    string   `json:"revision,optional"`
 	Provider    string   `json:"provider"`             // 数据源名称
 	Keys        []string `json:"keys"`                 // API密钥列表
-	Status      string   `json:"status,optional"`      // enable/disable
-	Description string   `json:"description,optional"` // 描述
+	Status      string   `json:"status"`               // enable/disable
+	Description *string  `json:"description,optional"` // 省略时保留原描述
 }
 
 // SubfinderProviderMeta 数据源元信息（用于前端展示）
@@ -2386,11 +2639,13 @@ type GeneratePocData struct {
 // AI配置
 type AIConfig struct {
 	Id         string `json:"id"`
+	Revision   string `json:"revision"`
 	Protocol   string `json:"protocol"` // openai/anthropic
 	BaseUrl    string `json:"baseUrl"`  // 服务地址
-	ApiKey     string `json:"apiKey"`   // API密钥
-	Model      string `json:"model"`    // 模型名称
-	Status     string `json:"status"`   // enable/disable
+	ApiKey     string `json:"apiKey"`   // 兼容旧客户端，读取时始终为空
+	HasApiKey  bool   `json:"hasApiKey"`
+	Model      string `json:"model"`  // 模型名称
+	Status     string `json:"status"` // enable/disable
 	CreateTime string `json:"createTime"`
 	UpdateTime string `json:"updateTime"`
 }
@@ -2402,10 +2657,30 @@ type AIConfigGetResp struct {
 }
 
 type AIConfigSaveReq struct {
-	Protocol string `json:"protocol"` // openai/anthropic
+	Id          string `json:"id,optional"`
+	Revision    string `json:"revision,optional"`
+	Protocol    string `json:"protocol"` // openai/anthropic
+	BaseUrl     string `json:"baseUrl"`
+	ApiKey      string `json:"apiKey,optional"`
+	ClearApiKey bool   `json:"clearApiKey,optional"`
+	Model       string `json:"model"`
+}
+
+// AIConfigActionReq 绑定已读取的配置与版本，密钥只能从服务端取得。
+type AIConfigActionReq struct {
+	Id       string `json:"id"`
+	Revision string `json:"revision"`
+	Protocol string `json:"protocol"`
 	BaseUrl  string `json:"baseUrl"`
-	ApiKey   string `json:"apiKey"`
-	Model    string `json:"model"`
+	Model    string `json:"model,optional"`
+}
+
+type AIConfigActionResp struct {
+	Code   int      `json:"code"`
+	Msg    string   `json:"msg"`
+	Models []string `json:"models,omitempty"`
+	Reason string   `json:"reason,omitempty"`
+	Status int      `json:"status,omitempty"` // AI 服务响应状态，与控制台登录状态无关
 }
 
 // ==================== Worker安装管理 ====================
@@ -2420,15 +2695,16 @@ type WorkerInstallCommandReq struct {
 
 // WorkerInstallCommandResp 获取Worker安装命令响应
 type WorkerInstallCommandResp struct {
-	Code          int               `json:"code"`
-	Msg           string            `json:"msg"`
-	InstallKey    string            `json:"installKey"`    // 安装密钥
-	ServerAddr    string            `json:"serverAddr"`    // API服务地址
-	RpcAddr       string            `json:"rpcAddr"`       // RPC服务地址（已废弃）
-	RedisAddr     string            `json:"redisAddr"`     // Redis地址（Worker直连调度层）
-	RedisPassword string            `json:"redisPassword"` // Redis密码
-	MongoUri      string            `json:"mongoUri"`      // MongoDB地址
-	Commands      map[string]string `json:"commands"`      // 各平台安装命令
+	Code           int               `json:"code"`
+	Msg            string            `json:"msg"`
+	InstallKey     string            `json:"installKey"`     // 安装密钥
+	ServerAddr     string            `json:"serverAddr"`     // API服务地址
+	AllowPlaintext bool              `json:"allowPlaintext"` // 地址为明文 http：Worker 需 CSCAN_ALLOW_PLAINTEXT=1 才会连接
+	RpcAddr        string            `json:"rpcAddr"`        // RPC服务地址（已废弃）
+	RedisAddr      string            `json:"redisAddr"`      // Redis地址（Worker直连调度层）
+	RedisPassword  string            `json:"redisPassword"`  // Redis密码
+	MongoUri       string            `json:"mongoUri"`       // MongoDB地址
+	Commands       map[string]string `json:"commands"`       // 各平台安装命令
 }
 
 // WorkerRefreshKeyResp 刷新安装密钥响应
@@ -2838,16 +3114,20 @@ type WeakpassDictGroup struct {
 
 // NotifyConfig 通知配置
 type NotifyConfig struct {
-	Id              string          `json:"id"`
-	Name            string          `json:"name"`            // 配置名称
-	Provider        string          `json:"provider"`        // 提供者类型
-	Config          string          `json:"config"`          // JSON格式的配置详情
-	Status          string          `json:"status"`          // enable/disable
-	MessageTemplate string          `json:"messageTemplate"` // 自定义消息模板
-	WebURL          string          `json:"webUrl"`          // 前端URL，用于生成报告链接
-	CreateTime      string          `json:"createTime"`
-	UpdateTime      string          `json:"updateTime"`
-	HighRiskFilter  *HighRiskFilter `json:"highRiskFilter,omitempty"` // 高危过滤配置
+	Revision          string          `json:"revision"`
+	ConfiguredSecrets []string        `json:"configuredSecrets"`
+	Id                string          `json:"id"`
+	Name              string          `json:"name"`            // 配置名称
+	Provider          string          `json:"provider"`        // 提供者类型
+	Config            string          `json:"config"`          // JSON格式的配置详情
+	Status            string          `json:"status"`          // enable/disable
+	MessageTemplate   string          `json:"messageTemplate"` // 自定义消息模板
+	WebURL            string          `json:"webUrl"`          // 前端URL，用于生成报告链接
+	CreateTime        string          `json:"createTime"`
+	UpdateTime        string          `json:"updateTime"`
+	HighRiskFilter    *HighRiskFilter `json:"highRiskFilter,omitempty"` // 高危过滤配置
+
+	CredentialsUnavailable bool `json:"credentialsUnavailable,omitempty"`
 }
 
 // HighRiskFilter 高危过滤配置
@@ -2869,9 +3149,21 @@ type NotifyConfigListResp struct {
 	List []NotifyConfig `json:"list"`
 }
 
+// NotifyActionResp identifies a new channel only after its creation was confirmed.
+type NotifyActionResp struct {
+	Code     int    `json:"code"`
+	Msg      string `json:"msg"`
+	Reason   string `json:"reason,omitempty"`
+	Id       string `json:"id,omitempty"`
+	Revision string `json:"revision,omitempty"`
+}
+
 // NotifyConfigSaveReq 保存通知配置请求
 type NotifyConfigSaveReq struct {
+	Revision        string          `json:"revision,optional"`
+	ClearSecrets    []string        `json:"clearSecrets,optional"`
 	Id              string          `json:"id,optional"`
+	KeepConfig      bool            `json:"keepConfig,optional"`
 	Name            string          `json:"name,optional"`
 	Provider        string          `json:"provider"`
 	Config          string          `json:"config"`
@@ -2883,14 +3175,18 @@ type NotifyConfigSaveReq struct {
 
 // NotifyConfigDeleteReq 删除通知配置请求
 type NotifyConfigDeleteReq struct {
-	Id string `json:"id"`
+	Id       string `json:"id"`
+	Revision string `json:"revision,optional"`
 }
 
 // NotifyConfigTestReq 测试通知配置请求
 type NotifyConfigTestReq struct {
-	Provider        string `json:"provider"`
-	Config          string `json:"config"`
-	MessageTemplate string `json:"messageTemplate,optional"`
+	Revision        string   `json:"revision,optional"`
+	Id              string   `json:"id,optional"`
+	ClearSecrets    []string `json:"clearSecrets,optional"`
+	Provider        string   `json:"provider"`
+	Config          string   `json:"config"`
+	MessageTemplate string   `json:"messageTemplate,optional"`
 }
 
 // NotifyProvider 通知提供者信息
@@ -2922,6 +3218,7 @@ type NotifyProviderListResp struct {
 
 // BlacklistConfig 黑名单配置
 type BlacklistConfig struct {
+	Revision   string `json:"revision"`
 	Rules      string `json:"rules"`      // 黑名单规则，每行一条
 	Status     string `json:"status"`     // enable/disable
 	UpdateTime string `json:"updateTime"` // 更新时间
@@ -2936,8 +3233,9 @@ type BlacklistConfigResp struct {
 
 // BlacklistConfigSaveReq 保存黑名单配置请求
 type BlacklistConfigSaveReq struct {
-	Rules  string `json:"rules"`           // 黑名单规则，每行一条
-	Status string `json:"status,optional"` // enable/disable，默认enable
+	Revision *string `json:"revision,omitempty"`
+	Rules    *string `json:"rules"`  // 显式空串表示清空，缺失或 null 拒绝
+	Status   *string `json:"status"` // 只有省略字段时默认 enable
 }
 
 // BlacklistRulesResp 黑名单规则列表响应（供Worker使用）
@@ -2964,13 +3262,15 @@ type HighRiskFilterConfig struct {
 
 // HighRiskFilterConfigResp 高危过滤配置响应
 type HighRiskFilterConfigResp struct {
-	Code   int                   `json:"code"`
-	Msg    string                `json:"msg"`
-	Config *HighRiskFilterConfig `json:"config,omitempty"`
+	Code     int                   `json:"code"`
+	Msg      string                `json:"msg"`
+	Config   *HighRiskFilterConfig `json:"config,omitempty"`
+	Revision string                `json:"revision,omitempty"`
 }
 
 // HighRiskFilterConfigSaveReq 保存高危过滤配置请求
 type HighRiskFilterConfigSaveReq struct {
+	Revision              string   `json:"revision,optional"`
 	Enabled               bool     `json:"enabled"`
 	HighRiskFingerprints  []string `json:"highRiskFingerprints,optional"`
 	HighRiskPorts         []int    `json:"highRiskPorts,optional"`
@@ -3013,6 +3313,7 @@ type PortStatItem struct {
 // ScanTemplate 扫描配置模板
 type ScanTemplate struct {
 	Id          string   `json:"id"`
+	Restricted  bool     `json:"restricted,omitempty"`
 	Name        string   `json:"name"`
 	Description string   `json:"description"`
 	Category    string   `json:"category"` // quick/standard/full/custom
@@ -3150,22 +3451,24 @@ type ThemeConfigSaveReq struct {
 
 // BrandingConfig 全局品牌配置
 type BrandingConfig struct {
-	LogoData   string `json:"logoData"`             // Logo 的 data URI（base64），为空使用默认 /logo.png
+	LogoData   string `json:"logoData"`             // Logo 的 data URI（base64），为空使用前端内置标志
 	Title      string `json:"title"`                // 侧边栏与浏览器标题
 	UpdateTime string `json:"updateTime,omitempty"` // 最近一次更新时间
 }
 
 // BrandingConfigResp 品牌配置响应
 type BrandingConfigResp struct {
-	Code   int             `json:"code"`
-	Msg    string          `json:"msg"`
-	Config *BrandingConfig `json:"config,omitempty"`
+	Revision string          `json:"revision,omitempty"`
+	Code     int             `json:"code"`
+	Msg      string          `json:"msg"`
+	Config   *BrandingConfig `json:"config,omitempty"`
 }
 
 // BrandingConfigSaveReq 保存品牌配置请求
 type BrandingConfigSaveReq struct {
-	LogoData string `json:"logoData,optional"`
-	Title    string `json:"title,optional"`
+	Revision string `json:"revision,optional"`
+	LogoData string `json:"logoData"`
+	Title    string `json:"title"`
 }
 
 // ==================== 资产标签管理 ====================
@@ -3186,6 +3489,7 @@ type AssetRemoveLabelReq struct {
 
 // ==================== 资产过滤器选项 ====================
 type AssetFilterOptionsReq struct {
+	TargetId      string `json:"targetId,optional"`
 	Domain        string `json:"domain,optional"`        // 域名过滤
 	HasScreenshot bool   `json:"hasScreenshot,optional"` // 是否只查询有截图的资产
 }
@@ -3193,6 +3497,7 @@ type AssetFilterOptionsReq struct {
 type AssetFilterOptionsResp struct {
 	Code         int      `json:"code"`
 	Msg          string   `json:"msg"`
+	TargetId     string   `json:"targetId,omitempty"`
 	Technologies []string `json:"technologies"` // 所有技术栈选项
 	Ports        []int    `json:"ports"`        // 所有端口选项
 	StatusCodes  []string `json:"statusCodes"`  // 所有状态码选项
@@ -3296,9 +3601,12 @@ type AssetVulnScansResp struct {
 
 // AssetScanHistoryReq 获取资产历史扫描版本请求
 type AssetScanHistoryReq struct {
-	AssetId   string `json:"assetId"`            // 资产ID
-	StartTime string `json:"startTime,optional"` // 开始时间（RFC3339格式）
-	EndTime   string `json:"endTime,optional"`   // 结束时间（RFC3339格式）
+	FieldsOnly bool   `json:"fieldsOnly,optional"`
+	Page       int    `json:"page,default=1"`
+	PageSize   int    `json:"pageSize,default=20"`
+	AssetId    string `json:"assetId"`            // 资产ID
+	StartTime  string `json:"startTime,optional"` // 开始时间（RFC3339格式）
+	EndTime    string `json:"endTime,optional"`   // 结束时间（RFC3339格式）
 }
 
 // HistoricalVersion 历史扫描版本
@@ -3313,10 +3621,13 @@ type HistoricalVersion struct {
 
 // AssetScanHistoryResp 获取资产历史扫描版本响应
 type AssetScanHistoryResp struct {
+	Page     int                 `json:"page"`
+	PageSize int                 `json:"pageSize"`
+	Total    int64               `json:"total"`
 	Code     int                 `json:"code"`
 	Msg      string              `json:"msg"`
 	Versions []HistoricalVersion `json:"versions"`
-	List     []AssetHistoryItem  `json:"list,omitempty"` // 字段级变更历史（原 V1 功能）
+	List     []AssetHistoryItem  `json:"list"` // 字段级变更历史（原 V1 功能）
 }
 
 // CompareVersionsReq 比较两个历史版本请求
@@ -3342,6 +3653,7 @@ type CompareVersionsResp struct {
 
 // RoleInfo 角色信息
 type RoleInfo struct {
+	Revision     string      `json:"revision"`
 	Id           interface{} `json:"id"`
 	Name         string      `json:"name"`
 	DisplayName  string      `json:"displayName"`
@@ -3362,7 +3674,8 @@ type RoleListResp struct {
 
 // RoleReq 角色查询请求（按 name）
 type RoleReq struct {
-	Name string `json:"name"`
+	Name     string `json:"name"`
+	Revision string `json:"revision,optional"`
 }
 
 // RoleCreateReq 创建角色请求
@@ -3376,9 +3689,10 @@ type RoleCreateReq struct {
 
 // RoleUpdateReq 更新角色请求
 type RoleUpdateReq struct {
+	Revision     string   `json:"revision,optional"`
 	Name         string   `json:"name"`
-	DisplayName  string   `json:"displayName,optional"`
-	Description  string   `json:"description,optional"`
+	DisplayName  *string  `json:"displayName,optional"`
+	Description  *string  `json:"description,optional"`
 	MenuPaths    []string `json:"menuPaths,optional"`
 	IsSuperadmin *bool    `json:"isSuperadmin,optional"`
 }
@@ -3489,7 +3803,8 @@ type AppDeleteReq struct {
 }
 
 type AppBatchDeleteReq struct {
-	Ids []string `json:"ids"`
+	Ids   []string `json:"ids"`
+	OrgId *string  `json:"orgId,omitempty"`
 }
 
 // ==================== Icon 管理 ====================
@@ -3530,7 +3845,8 @@ type IconDeleteReq struct {
 }
 
 type IconBatchDeleteReq struct {
-	Ids []string `json:"ids"`
+	Ids   []string `json:"ids"`
+	OrgId *string  `json:"orgId,omitempty"`
 }
 
 type PortListReq struct {
@@ -3606,11 +3922,6 @@ type JSFinderResult struct {
 	Response         string   `json:"response,omitempty"`
 	CreateTime       string   `json:"createTime,omitempty"`
 	UpdateTime       string   `json:"updateTime,omitempty"`
-	// AI研判字段
-	AIStatus     string `json:"aiStatus,omitempty"`
-	AIResult     string `json:"aiResult,omitempty"`
-	AIAnalyzedAt string `json:"aiAnalyzedAt,omitempty"`
-	AIReason     string `json:"aiReason,omitempty"`
 }
 
 type SaveJSFinderResultReq struct {
@@ -3619,16 +3930,16 @@ type SaveJSFinderResultReq struct {
 }
 
 type JSFinderListReq struct {
-	Query       string   `json:"query,optional" form:"query,optional"`
-	Page        int      `json:"page,default=1" form:"page,default=1"`
-	PageSize    int      `json:"pageSize,default=10" form:"pageSize,default=10"`
-	TargetId    string   `json:"targetId,optional" form:"targetId,optional"`
-	Severity    string   `json:"severity,optional" form:"severity,optional"`
-	Tags        string   `json:"tags,optional" form:"tags,optional"`
-	TagsAny     []string `json:"tagsAny,optional" form:"tagsAny,optional"`
-	MatcherName string   `json:"matcherName,optional" form:"matcherName,optional"`
-	AIResult    string   `json:"aiResult,optional" form:"aiResult,optional"` // risk/no_risk，敏感信息页面传"risk"
-	AIStatus    string   `json:"aiStatus,optional" form:"aiStatus,optional"` // pending/completed
+	Authority     string   `json:"authority,optional" form:"authority,optional"`
+	Query         string   `json:"query,optional" form:"query,optional"`
+	Page          int      `json:"page,default=1" form:"page,default=1"`
+	PageSize      int      `json:"pageSize,default=10" form:"pageSize,default=10"`
+	TargetId      string   `json:"targetId,optional" form:"targetId,optional"`
+	Severity      string   `json:"severity,optional" form:"severity,optional"`
+	Tags          string   `json:"tags,optional" form:"tags,optional"`
+	TagsAny       []string `json:"tagsAny,optional" form:"tagsAny,optional"`
+	MatcherName   string   `json:"matcherName,optional" form:"matcherName,optional"`
+	SensitiveOnly bool     `json:"sensitiveOnly,optional" form:"sensitiveOnly,optional"`
 }
 
 type JSFinderListResp struct {
@@ -3653,86 +3964,6 @@ type JSFinderDetailResp struct {
 	Data *JSFinderResult `json:"data,omitempty"`
 }
 
-// ==================== JSFinder AI研判 ====================
-
-// JSFinderAIAnalyzeReq 单条AI研判请求
-type JSFinderAIAnalyzeReq struct {
-	Id string `json:"id"` // 单条记录ID
-}
-
-// JSFinderAIAnalyzeResp 单条AI研判响应
-type JSFinderAIAnalyzeResp struct {
-	Code int                    `json:"code"`
-	Msg  string                 `json:"msg"`
-	Data *JSFinderAIAnalyzeData `json:"data,omitempty"`
-}
-
-type JSFinderAIAnalyzeData struct {
-	Id           string `json:"id"`
-	AIStatus     string `json:"aiStatus"` // pending/completed
-	AIResult     string `json:"aiResult"` // risk/no_risk
-	AIReason     string `json:"aiReason"`
-	AIAnalyzedAt string `json:"aiAnalyzedAt"`
-}
-
-// JSFinderAIBatchAnalyzeReq 批量研判请求
-// 三种模式：
-// 1. 指定Ids：研判选中的数据
-// 2. 指定筛选条件（Query/Severity/Tags/MatcherName等）：研判符合条件的未研判数据
-// 3. 都不指定：研判所有未研判数据
-type JSFinderAIBatchAnalyzeReq struct {
-	Ids []string `json:"ids,optional"` // 选中的记录ID列表，优先级最高
-
-	// 筛选条件（与列表查询一致，不传则查询所有未研判）
-	Query       string   `json:"query,optional"`
-	Severity    string   `json:"severity,optional"`
-	Tags        string   `json:"tags,optional"`
-	MatcherName string   `json:"matcherName,optional"`
-	TagsAny     []string `json:"tagsAny,optional"`
-	AIStatus    string   `json:"aiStatus,optional"`
-	AIResult    string   `json:"aiResult,optional"`
-
-	Concurrency int `json:"concurrency,optional"` // AI研判并发数，默认1，最大5
-}
-
-// JSFinderAIBatchAnalyzeResp 批量研判响应（异步，立即返回任务已启动）
-type JSFinderAIBatchAnalyzeResp struct {
-	Code   int    `json:"code"`
-	Msg    string `json:"msg"`
-	TaskId string `json:"taskId"` // 异步任务ID，可用于轮询进度
-	Total  int64  `json:"total"`  // 待研判总数
-}
-
-// JSFinderAIBatchProgressReq 批量研判进度查询
-type JSFinderAIBatchProgressReq struct {
-	TaskId string `json:"taskId"`
-}
-
-// JSFinderAIBatchProgressResp 批量研判进度响应
-type JSFinderAIBatchProgressResp struct {
-	Code        int    `json:"code"`
-	Msg         string `json:"msg"`
-	Total       int64  `json:"total"`
-	Completed   int64  `json:"completed"`   // 成功研判条数（risk + noRisk）
-	RiskCount   int64  `json:"riskCount"`   // 有风险条数
-	NoRiskCount int64  `json:"noRiskCount"` // 无风险条数
-	FailedCount int64  `json:"failedCount"` // 研判失败条数
-	Status      string `json:"status"`      // running/completed/failed/stopped/stopping
-}
-
-// JSFinderAIStopBatchReq 停止批量研判请求
-type JSFinderAIStopBatchReq struct {
-	TaskId string `json:"taskId"`
-}
-
-// JSFinderAIStopBatchResp 停止批量研判响应
-type JSFinderAIStopBatchResp struct {
-	Code int    `json:"code"`
-	Msg  string `json:"msg"`
-}
-
-// ==================== DirScan AI研判 ====================
-
 // DirScanResult 目录扫描结果响应项（与model.DirScanResult对应，时间为字符串）
 type DirScanResult struct {
 	Id            string `json:"id"`
@@ -3756,11 +3987,6 @@ type DirScanResult struct {
 	UpdateTime    string `json:"updateTime"`
 	ScanTime      string `json:"scanTime,omitempty"`
 	Version       int64  `json:"version,omitempty"`
-	// AI研判字段
-	AIStatus     string `json:"aiStatus,omitempty"`
-	AIResult     string `json:"aiResult,omitempty"`
-	AIAnalyzedAt string `json:"aiAnalyzedAt,omitempty"`
-	AIReason     string `json:"aiReason,omitempty"`
 }
 
 // DirScanResultListReq 目录扫描列表请求
@@ -3778,8 +4004,6 @@ type DirScanResultListReq struct {
 	SortField  string `json:"sortField,optional"`
 	SortOrder  string `json:"sortOrder,optional"`
 	Query      string `json:"query,optional"`
-	AIStatus   string `json:"aiStatus,optional"`
-	AIResult   string `json:"aiResult,optional"`
 }
 
 // DirScanResultListResp 目录扫描列表响应
@@ -3802,76 +4026,6 @@ type DirScanDetailResp struct {
 	Code int            `json:"code"`
 	Msg  string         `json:"msg"`
 	Data *DirScanResult `json:"data,omitempty"`
-}
-
-// DirScanAIAnalyzeReq 单条AI研判请求
-type DirScanAIAnalyzeReq struct {
-	Id string `json:"id"`
-}
-
-// DirScanAIAnalyzeData 单条AI研判返回数据
-type DirScanAIAnalyzeData struct {
-	Id           string `json:"id"`
-	AIStatus     string `json:"aiStatus"`
-	AIResult     string `json:"aiResult"`
-	AIReason     string `json:"aiReason"`
-	AIAnalyzedAt string `json:"aiAnalyzedAt"`
-}
-
-// DirScanAIAnalyzeResp 单条AI研判响应
-type DirScanAIAnalyzeResp struct {
-	Code int                   `json:"code"`
-	Msg  string                `json:"msg"`
-	Data *DirScanAIAnalyzeData `json:"data,omitempty"`
-}
-
-// DirScanAIBatchAnalyzeReq 批量研判请求
-type DirScanAIBatchAnalyzeReq struct {
-	Ids        []string `json:"ids,optional"`
-	Query      string   `json:"query,optional"`
-	StatusCode int      `json:"statusCode,optional"`
-	Path       string   `json:"path,optional"`
-	Authority  string   `json:"authority,optional"`
-	AIStatus   string   `json:"aiStatus,optional"`
-	AIResult   string   `json:"aiResult,optional"`
-
-	Concurrency int `json:"concurrency,optional"` // AI研判并发数，默认1，最大5
-}
-
-// DirScanAIBatchAnalyzeResp 批量研判响应
-type DirScanAIBatchAnalyzeResp struct {
-	Code   int    `json:"code"`
-	Msg    string `json:"msg"`
-	TaskId string `json:"taskId"`
-	Total  int64  `json:"total"`
-}
-
-// DirScanAIBatchProgressReq 批量研判进度请求
-type DirScanAIBatchProgressReq struct {
-	TaskId string `json:"taskId"`
-}
-
-// DirScanAIBatchProgressResp 批量研判进度响应
-type DirScanAIBatchProgressResp struct {
-	Code        int    `json:"code"`
-	Msg         string `json:"msg"`
-	Total       int64  `json:"total"`
-	Completed   int64  `json:"completed"`   // 成功研判条数（risk + noRisk）
-	RiskCount   int64  `json:"riskCount"`   // 有风险条数
-	NoRiskCount int64  `json:"noRiskCount"` // 无风险条数
-	FailedCount int64  `json:"failedCount"` // 研判失败条数
-	Status      string `json:"status"`      // running/completed/failed/stopped/stopping
-}
-
-// DirScanAIStopBatchReq 停止批量研判请求
-type DirScanAIStopBatchReq struct {
-	TaskId string `json:"taskId"`
-}
-
-// DirScanAIStopBatchResp 停止批量研判响应
-type DirScanAIStopBatchResp struct {
-	Code int    `json:"code"`
-	Msg  string `json:"msg"`
 }
 
 // ==================== 证书采集（指纹识别附加产出，ARL 风格） ====================
@@ -3967,11 +4121,13 @@ type VulReverifyResp struct {
 
 // WorkerVulReverifyReq Worker 复测完成后回传的复验结果（worker 专用端点）
 type WorkerVulReverifyReq struct {
-	VulnId     string `json:"vulnId"`
-	Conclusion string `json:"conclusion"` // fixed / still_vuln / unreachable / reachable_untested
-	Reviewer   string `json:"reviewer"`
-	Message    string `json:"message"`
-	ReverifyAt string `json:"reverifyAt"` // RFC3339
+	TaskID     string                  `json:"taskId,omitempty"`
+	VulnId     string                  `json:"vulnId"`
+	Conclusion string                  `json:"conclusion"` // fixed / still_vuln / unreachable / reachable_untested / inconclusive
+	Evidence   *model.TaskPhaseSummary `json:"evidence,omitempty"`
+	Reviewer   string                  `json:"reviewer"`
+	Message    string                  `json:"message"`
+	ReverifyAt string                  `json:"reverifyAt"` // RFC3339
 }
 
 // WorkerVulReverifyResp Worker 复验结果回传响应
@@ -4026,33 +4182,41 @@ type ContainerLogsFetchResp struct {
 
 // ==================== 资产目标（顶层资产：IP/主域名） ====================
 type AssetTargetListReq struct {
-	Page       int      `json:"page,default=1"`
-	PageSize   int      `json:"pageSize,default=10"`
-	TargetType string   `json:"targetType,optional"` // "" | "ip" | "domain"
-	Query      string   `json:"query,optional"`
-	Labels     []string `json:"labels,optional"`
-	ScanStatus string   `json:"scanStatus,optional"` // pending/in_progress/completed/failed/cancelled
-	Source     string   `json:"source,optional"`     // MANUAL/INTERNAL_NETWORK
-	Scope      string   `json:"scope,optional"`      // internal/external
-	// 手动刷新时置 true：跳过 30s 查询缓存强制重算（前端刷新按钮传参），
-	// 避免扫描完成后点刷新仍命中旧缓存导致数量滞后
+	OrgId       string   `json:"orgId,optional"`
+	ReviewIDs   []string `json:"reviewIds,optional"`
+	ReviewTotal int64    `json:"reviewTotal,optional"` // 仅组织范围显式全选时提供，必须与当前总数一致
+	Archived    bool     `json:"archived,optional"`
+	Page        int      `json:"page,default=1"`
+	PageSize    int      `json:"pageSize,default=10"`
+	TargetType  string   `json:"targetType,optional"` // "" | "ip" | "domain"
+	Query       string   `json:"query,optional"`
+	Labels      []string `json:"labels,optional"`
+	ScanStatus  string   `json:"scanStatus,optional"` // pending/in_progress/completed/failed/cancelled
+	Source      string   `json:"source,optional"`     // MANUAL/INTERNAL_NETWORK
+	Scope       string   `json:"scope,optional"`      // internal/external
+	// 手动刷新时强制重算当页的统计快照。归档状态和标签始终重新查询。
 	Refresh bool `json:"refresh,optional"`
 }
 
 type AssetTargetListItem struct {
-	Id                 string   `json:"id"`
-	TargetType         string   `json:"targetType"`
-	TargetValue        string   `json:"targetValue"`
-	Labels             []string `json:"labels"`
-	Memo               string   `json:"memo"`
-	ColorTag           string   `json:"colorTag"`
-	ScanStatus         string   `json:"scanStatus,omitempty"`
-	Source             string   `json:"source,omitempty"`
-	InternalNetworkId  string   `json:"internalNetworkId,omitempty"`
-	TotalAssetServices int      `json:"totalAssetServices,omitempty"`
-	LastScanTime       int64    `json:"lastScanTime"` // unix ms, 0 表示未知
-	FirstSeen          int64    `json:"firstSeen"`
-	TaskCount          int      `json:"taskCount"`
+	RegistrationRevision int64                        `json:"registrationRevision"`
+	Archived             bool                         `json:"archived"`
+	Registration         *InventoryRegistration       `json:"registration,omitempty"`
+	Snapshot             map[string]InventorySnapshot `json:"snapshot,omitempty"`
+	RelatedTaskStatus    string                       `json:"relatedTaskStatus,omitempty"`
+	Id                   string                       `json:"id"`
+	TargetType           string                       `json:"targetType"`
+	TargetValue          string                       `json:"targetValue"`
+	Labels               []string                     `json:"labels"`
+	Memo                 string                       `json:"memo"`
+	ColorTag             string                       `json:"colorTag"`
+	ScanStatus           string                       `json:"scanStatus,omitempty"`
+	Source               string                       `json:"source,omitempty"`
+	InternalNetworkId    string                       `json:"internalNetworkId,omitempty"`
+	TotalAssetServices   int                          `json:"totalAssetServices,omitempty"`
+	LastScanTime         int64                        `json:"lastScanTime"` // unix ms, 0 表示未知
+	FirstSeen            int64                        `json:"firstSeen"`
+	TaskCount            int                          `json:"taskCount"`
 
 	// Phase 4 burble：list 行内联 exposure/risk 计数（来自 meta denormalize 字段，可能为 0 表示未初始化）
 	ExposureSubdomains  int `json:"exposureSubdomains,omitempty"`
@@ -4071,12 +4235,16 @@ type AssetTargetListItem struct {
 }
 
 type AssetTargetListResp struct {
-	Code     int                   `json:"code"`
-	Msg      string                `json:"msg"`
-	Page     int                   `json:"page"`
-	PageSize int                   `json:"pageSize"`
-	Total    int64                 `json:"total"`
-	List     []AssetTargetListItem `json:"list"`
+	VerifiedOrgId     string                `json:"verifiedOrgId,omitempty"`
+	SelectionVerified bool                  `json:"selectionVerified,omitempty"`
+	ReviewedIDs       []string              `json:"reviewedIds,omitempty"`
+	ServerTime        int64                 `json:"serverTime"`
+	Code              int                   `json:"code"`
+	Msg               string                `json:"msg"`
+	Page              int                   `json:"page"`
+	PageSize          int                   `json:"pageSize"`
+	Total             int64                 `json:"total"`
+	List              []AssetTargetListItem `json:"list"`
 }
 
 type AssetTargetDetailReq struct {
@@ -4103,7 +4271,6 @@ type AssetTargetRiskStats struct {
 	VulnItems          []AssetTargetSensitiveVulItem `json:"vulnItems,omitempty"`
 	SensitiveInfoItems []AssetTargetSensitiveVulItem `json:"sensitiveInfoItems,omitempty"`
 	SensitiveDirItems  []AssetTargetSensitiveVulItem `json:"sensitiveDirItems,omitempty"`
-	SensitivePathItems []AssetTargetSensitiveDirItem `json:"sensitivePathItems,omitempty"`
 }
 
 type AssetTargetSensitiveVulItem struct {
@@ -4118,18 +4285,8 @@ type AssetTargetSensitiveVulItem struct {
 	CreateTime int64    `json:"createTime"`
 }
 
-type AssetTargetSensitiveDirItem struct {
-	Id         string `json:"id"`
-	Host       string `json:"host"`
-	Port       int    `json:"port"`
-	Path       string `json:"path"`
-	Url        string `json:"url"`
-	StatusCode int    `json:"statusCode"`
-	Title      string `json:"title"`
-	CreateTime int64  `json:"createTime"`
-}
-
 type AssetTargetDetailData struct {
+	Missing  bool                     `json:"missing,omitempty"`
 	Meta     AssetTargetListItem      `json:"meta"`
 	Exposure AssetTargetExposureStats `json:"exposure"`
 	Risk     AssetTargetRiskStats     `json:"risk"`
@@ -4141,13 +4298,16 @@ type AssetTargetDetailResp struct {
 	Data AssetTargetDetailData `json:"data"`
 }
 
-// AssetTargetUpdateReq 更新顶层资产用户字段。memo/colorTag 为指针语义：
-// 不传（nil）不更新，传空串表示清空。
+// AssetTargetUpdateReq 登记使用版本号，其余字段仅提交要修改的值及其原值。
+// 空标签数组表示清空，序列化时只省略 nil。
 type AssetTargetUpdateReq struct {
-	TargetId string   `json:"targetId"`
-	Labels   []string `json:"labels,optional"`
-	Memo     *string  `json:"memo,optional"`
-	ColorTag *string  `json:"colorTag,optional"`
+	RegistrationRevision *int64                  `json:"registrationRevision,omitempty"`
+	Registration         *InventoryRegistration  `json:"registration,omitempty"`
+	Expected             *model.InventoryDetails `json:"expected,omitempty"`
+	TargetId             string                  `json:"targetId"`
+	Labels               []string                `json:"labels,omitzero"`
+	Memo                 *string                 `json:"memo,omitempty"`
+	ColorTag             *string                 `json:"colorTag,omitempty"`
 }
 
 // AssetTargetRediscoverReq 重新发现目标：重放该目标最近一次扫描任务
@@ -4164,14 +4324,24 @@ type AssetTargetRediscoverResp struct {
 }
 
 type AssetTargetDeleteReq struct {
-	TargetId     string `json:"targetId"`
-	DeleteAssets bool   `json:"deleteAssets,optional"`
+	PreviewID    string           `json:"previewId,optional"`
+	Preview      bool             `json:"preview,optional"`
+	Restore      bool             `json:"restore,optional"`
+	Confirm      bool             `json:"confirm,optional"`
+	Expected     map[string]int64 `json:"expected,optional"`
+	TargetId     string           `json:"targetId"`
+	DeleteAssets bool             `json:"deleteAssets,optional"`
 }
 
 type AssetTargetDeleteResp struct {
-	Code         int    `json:"code"`
-	Msg          string `json:"msg"`
-	DeletedCount int64  `json:"deletedCount"` // 级联删除的底层资产数量
+	Reason         string                            `json:"reason,omitempty"`
+	RetainedEvents int64                             `json:"retainedEvents"`
+	PreviewID      string                            `json:"previewId,omitempty"`
+	Results        map[string]InventoryCleanupResult `json:"results,omitempty"`
+	SharedCount    int64                             `json:"sharedCount"`
+	Code           int                               `json:"code"`
+	Msg            string                            `json:"msg"`
+	DeletedCount   int64                             `json:"deletedCount"` // 级联删除的底层资产数量
 }
 
 // AssetTargetAssetsReq 获取目标下的资产列表
@@ -4275,6 +4445,8 @@ type AssetTargetGroupsResp struct {
 
 // AssetTargetCertsReq 目标关联的 TLS 证书列表；targetId 为空时查询全局证书。
 type AssetTargetCertsReq struct {
+	Host     string `json:"host,optional"`
+	Port     int    `json:"port,optional"`
 	TargetId string `json:"targetId,optional"`
 	Query    string `json:"query,optional"`
 	Page     int    `json:"page,default=1"`
@@ -4295,7 +4467,7 @@ type AssetTargetCertItem struct {
 	NotBefore  int64    `json:"notBefore"`
 	NotAfter   int64    `json:"notAfter"`
 	SANs       []string `json:"sans"`
-	Status     string   `json:"status"` // valid|expiring|expired
+	Status     string   `json:"status"` // valid|expiring|expired|unknown
 	SelfSigned bool     `json:"selfSigned"`
 	CreateTime int64    `json:"createTime"`
 }

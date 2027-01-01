@@ -22,6 +22,7 @@ import (
 )
 
 type ServiceContext struct {
+	closeOnce   sync.Once
 	Config      config.Config
 	MongoClient *mongo.Client
 	MongoDB     *mongo.Database
@@ -64,7 +65,10 @@ type ServiceContext struct {
 	HistoryService    *HistoryService
 
 	// Docker 容器服务(可选;docker.sock 不可达时为 nil,容器接口返回 503)
-	DockerService *DockerService
+	DockerService interface {
+		ListCscanContainers(context.Context) ([]ContainerInfo, error)
+		FetchLogs(context.Context, string, string, string) ([]ContainerLogLine, error)
+	}
 
 	// 容器日志采集器(后台写本地文件,可选)
 	LogCollector *LogCollector
@@ -85,7 +89,7 @@ type ServiceContext struct {
 
 func NewServiceContext(c config.Config) (*ServiceContext, error) {
 	// MongoDB连接
-	logx.Infof("Connecting to MongoDB: %s", c.Mongo.Uri)
+	logx.Info("Connecting to MongoDB")
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -103,19 +107,32 @@ func NewServiceContext(c config.Config) (*ServiceContext, error) {
 
 	mongoClient, err := mongo.Connect(ctx, clientOptions)
 	if err != nil {
-		return nil, fmt.Errorf("connect MongoDB: %w", err)
+		return nil, errors.New("MongoDB connection failed")
 	}
 
 	// 测试 MongoDB 连接
 	if err := mongoClient.Ping(ctx, nil); err != nil {
-		return nil, fmt.Errorf("ping MongoDB: %w", err)
+		_ = mongoClient.Disconnect(ctx)
+		return nil, errors.New("MongoDB ping failed")
 	}
 	logx.Info("MongoDB connected successfully")
 
 	mongoDB := mongoClient.Database(c.Mongo.DbName)
+	// Existing deployments may predate the unique constraints. Never remove
+	// conflicting records automatically or serve writes without the indexes.
+	indexCtx, finishIndexes := context.WithTimeout(context.Background(), 30*time.Second)
+	indexErr := model.EnsureUserIndexes(indexCtx, mongoDB)
+	finishIndexes()
+	if indexErr != nil {
+		_ = mongoClient.Disconnect(context.Background())
+		if mongo.IsDuplicateKeyError(indexErr) {
+			return nil, errors.New("duplicate users prevent startup: check usernames, superadmin and first_deploy before retrying")
+		}
+		return nil, errors.New("cannot ensure user indexes: check existing indexes and database permissions")
+	}
 
 	// Redis连接 - 使用go-zero配置，增加连接池和超时设置
-	logx.Infof("Connecting to Redis: %s", c.Redis.Host)
+	logx.Info("Connecting to Redis")
 	rdb := redis.NewClient(&redis.Options{
 		Addr:         c.Redis.Host,
 		Password:     c.Redis.Pass,
@@ -130,8 +147,13 @@ func NewServiceContext(c config.Config) (*ServiceContext, error) {
 	})
 
 	// 测试 Redis 连接
-	if err := rdb.Ping(ctx).Err(); err != nil {
-		return nil, fmt.Errorf("ping Redis: %w", err)
+	redisCtx, finishPing := context.WithTimeout(context.Background(), 10*time.Second)
+	pingErr := rdb.Ping(redisCtx).Err()
+	finishPing()
+	if pingErr != nil {
+		_ = rdb.Close()
+		_ = mongoClient.Disconnect(context.Background())
+		return nil, errors.New("Redis ping failed")
 	}
 	logx.Info("Redis connected successfully")
 
@@ -154,7 +176,7 @@ func NewServiceContext(c config.Config) (*ServiceContext, error) {
 		HttpServiceModel:        model.NewHttpServiceModel(mongoDB),
 		ActiveFingerprintModel:  model.NewActiveFingerprintModel(mongoDB),
 		CommandHistoryModel:     model.NewCommandHistoryModel(mongoDB),
-		NotifyConfigModel:       model.NewNotifyConfigModel(mongoDB),
+		NotifyConfigModel:       model.NewNotifyConfigStore(mongoDB, c.Redis.Pass),
 		ScanTemplateModel:       model.NewScanTemplateModel(mongoDB),
 		CronTaskModel:           model.NewCronTaskModel(mongoDB),
 		WeakpassDictModel:       model.NewWeakpassDictModel(mongoDB),
@@ -171,6 +193,13 @@ func NewServiceContext(c config.Config) (*ServiceContext, error) {
 		QueryCache:              cache.NewLocalCache(60 * time.Second),
 	}
 
+	ready := false
+	defer func() {
+		if !ready {
+			svcCtx.Close()
+		}
+	}()
+
 	// Establish the executor-task natural key before either API or direct
 	// workers can persist pause snapshots. Historical duplicates are merged
 	// deterministically by the migration; any unresolved integrity error blocks
@@ -180,6 +209,19 @@ func NewServiceContext(c config.Config) (*ServiceContext, error) {
 	executorMigrationCancel()
 	if err != nil {
 		return nil, fmt.Errorf("migrate executor task snapshots: %w", err)
+	}
+
+	auditCtx, auditCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	auditErr := model.EnsureMCPIndexes(auditCtx, mongoDB)
+	auditCancel()
+	if auditErr != nil {
+		return nil, fmt.Errorf("initialize MCP audit indexes: %w", auditErr)
+	}
+	grantCtx, grantCancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	grantErr := model.FreezeLegacyMCPGrants(grantCtx, mongoDB)
+	grantCancel()
+	if grantErr != nil {
+		return nil, fmt.Errorf("preserve existing MCP grant limits: %w", grantErr)
 	}
 
 	// Security migration: plaintext PATs written by older versions must not
@@ -196,14 +238,14 @@ func NewServiceContext(c config.Config) (*ServiceContext, error) {
 
 	// 初始化 Docker 服务(可选,失败仅记录告警)
 	if ds, err := NewDockerService(c.Docker); err != nil {
-		logx.Errorf("[Docker] service unavailable: %v", err)
+		logx.Error("[Docker] service unavailable")
 	} else {
 		svcCtx.DockerService = ds
 	}
 
 	// 初始化容器日志采集器(可选,后台持续写入本地文件)
 	if lc, err := NewLogCollector(c.Docker, c.Docker.LogDir, c.Docker.RetentionDays); err != nil {
-		logx.Errorf("[LogCollector] unavailable: %v", err)
+		logx.Error("[LogCollector] unavailable")
 	} else {
 		svcCtx.LogCollector = lc
 		lc.Start()
@@ -243,77 +285,94 @@ func NewServiceContext(c config.Config) (*ServiceContext, error) {
 	// 为已存在的内置模板补全 jsfinder 字段（标准扫描默认开启）
 	svcsync.MigrateBuiltinTemplatesAddJSFinder(svcCtx.ScanTemplateModel)
 
-	// 初始化内置角色（superadmin / admin / user），失败仅告警不阻塞启动
-	if err := svcCtx.RoleModel.EnsureIndexes(); err != nil {
-		logx.Errorf("[Role] ensure indexes failed: %v", err)
-	}
+	// 先校验角色名唯一索引再初始化内置角色，失败仅告警不阻塞启动。
 	roleCtx, roleCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	if err := svcCtx.RoleModel.EnsureBuiltInRoles(roleCtx); err != nil {
-		logx.Errorf("[Role] init built-in roles failed: %v", err)
+		logx.Errorf("[Role] init built-in roles failed: %T", err)
 	}
 	roleCancel()
 
+	ready = true
 	return svcCtx, nil
 }
 
-// roleAdminCacheTTL 角色管理员标志的本地缓存时长。
-// 角色权限调整后最迟 30s 生效，换取管理员路由无需每请求查一次 MongoDB。
-const roleAdminCacheTTL = 30 * time.Second
+// Close 在初始化中断或服务关闭时只释放一次共享资源。
+func (s *ServiceContext) Close() {
+	s.closeOnce.Do(func() {
+		if s.QueryCache != nil {
+			s.QueryCache.Stop()
+		}
+		if s.LogCollector != nil {
+			s.LogCollector.Stop()
+		}
+		if docker, ok := s.DockerService.(interface{ Close() }); ok {
+			docker.Close()
+		}
+		if s.RedisClient != nil {
+			if err := s.RedisClient.Close(); err != nil {
+				logx.Errorf("[Shutdown] close Redis: %T", err)
+			}
+		}
+		if s.MongoClient != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := s.MongoClient.Disconnect(ctx); err != nil {
+				logx.Errorf("[Shutdown] disconnect MongoDB: %T", err)
+			}
+		}
+	})
+}
 
-// IsAdminRole 判定角色是否具备管理员接口权限。
-// 内置 superadmin/admin 直接放行（角色集合不可用时仍能登录后台）；
-// 其余角色查 role.is_superadmin 标志，结果本地缓存。
-func (s *ServiceContext) IsAdminRole(ctx context.Context, roleName string) bool {
-	if roleName == "" {
-		return false
+// ConsoleRole reads a fresh snapshot for authorization. A stale administrator
+// flag from a previous request must never survive a demotion. Only the built-in
+// recovery role has unconditional access to the complete console.
+func (s *ServiceContext) ConsoleRole(ctx context.Context, name string) (*model.Role, error) {
+	role, err := s.RoleForAssignment(ctx, name)
+	if err != nil || role == nil || name == model.RoleSuperadmin {
+		return role, err
 	}
+	role.MenuPaths = model.AssignableMenuPaths(role.Name, role.IsSuperadmin, role.MenuPaths)
+	return role, nil
+}
+
+// RoleForAssignment retains the original menu array for the conditional
+// reservation. Only AssignableMenuPaths may be used as effective grants.
+func (s *ServiceContext) RoleForAssignment(ctx context.Context, name string) (*model.Role, error) {
+	if name == model.RoleSuperadmin {
+		return &model.Role{Name: name, IsSuperadmin: true, MenuPaths: model.MenuPathList()}, nil
+	}
+	if name == "" || s.RoleModel == nil {
+		return nil, nil
+	}
+	queryCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	role, err := s.RoleModel.FindByName(queryCtx, name)
+	if err != nil || role == nil {
+		return nil, err
+	}
+	// Apply the same restrictions to historical grants and live requests.
+	if role.Name == model.RoleUser {
+		role.IsSuperadmin = false
+	}
+	return role, nil
+}
+
+func (s *ServiceContext) IsAdminRole(ctx context.Context, roleName string) bool {
 	if roleName == model.RoleSuperadmin || roleName == model.RoleAdmin {
 		return true
 	}
-	if s.RoleModel == nil {
-		return false
-	}
-
-	resolve := func() (interface{}, error) {
-		queryCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		defer cancel()
-		role, err := s.RoleModel.FindByName(queryCtx, roleName)
-		if err != nil {
-			return nil, err
-		}
-		return role != nil && role.IsSuperadmin, nil
-	}
-
-	var v interface{}
-	var err error
-	if s.QueryCache != nil {
-		v, err = s.QueryCache.GetOrSetWithTTL("role:admin:"+roleName, roleAdminCacheTTL, resolve)
-	} else {
-		v, err = resolve()
-	}
-	if err != nil {
-		logx.Errorf("[Role] resolve admin flag failed: role=%s err=%v", roleName, err)
-		return false
-	}
-	isAdmin, _ := v.(bool)
-	return isAdmin
+	role, err := s.ConsoleRole(ctx, roleName)
+	return err == nil && role != nil && role.IsSuperadmin
 }
 
-// MenuPathsForRole 返回角色可访问的菜单路径。
-// 角色未落库（历史数据 / 集合异常）时回退全量菜单，保证升级过程中不锁死已有账号。
+// An unavailable or deleted role has no menu grants. Self-service profile
+// access remains available outside the managed menu tree.
 func (s *ServiceContext) MenuPathsForRole(ctx context.Context, roleName string) []string {
-	if s.RoleModel == nil {
-		return model.MenuPathList()
-	}
-	role, err := s.RoleModel.FindByName(ctx, roleName)
+	role, err := s.ConsoleRole(ctx, roleName)
 	if err != nil {
-		logx.Errorf("[Role] query menu paths failed: role=%s err=%v", roleName, err)
-		return model.MenuPathList()
+		logx.Errorf("[Role] query menu paths failed: %T", err)
 	}
-	if role == nil {
-		return model.MenuPathList()
-	}
-	if role.MenuPaths == nil {
+	if err != nil || role == nil || role.MenuPaths == nil {
 		return []string{}
 	}
 	return role.MenuPaths
@@ -345,7 +404,7 @@ func (s *ServiceContext) ValidateWorkerKey(ctx context.Context, providedKey stri
 			return false, false
 		}
 		// Redis 基础设施故障 → infraError（503）
-		logx.Errorf("[WorkerAuth] Redis unavailable during worker key validation: %v", err)
+		logx.Errorf("[WorkerAuth] Redis unavailable during worker key validation: %T", err)
 		return false, true
 	}
 	if storedKey == "" {
@@ -413,7 +472,7 @@ func (s *ServiceContext) RefreshTemplateCache() {
 
 // SyncNucleiTemplates 同步Nuclei模板
 func (s *ServiceContext) SyncNucleiTemplates() {
-	s.SyncMethods.SyncNucleiTemplates()
+	s.SyncMethods.SyncLocalTemplates()
 }
 
 // SyncWappalyzerFingerprints 同步Wappalyzer指纹

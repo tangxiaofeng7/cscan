@@ -3,10 +3,10 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"net"
-	"net/http"
 	"os"
 	"strconv"
 	"strings"
@@ -14,6 +14,7 @@ import (
 
 	"cscan/api/internal/config"
 	"cscan/api/internal/handler"
+	"cscan/api/internal/handler/task"
 	"cscan/api/internal/logic"
 	"cscan/api/internal/svc"
 	"cscan/internal/model"
@@ -24,9 +25,9 @@ import (
 	"cscan/pkg/utils"
 
 	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
 	"github.com/zeromicro/go-zero/core/conf"
 	"github.com/zeromicro/go-zero/core/logx"
-	"github.com/zeromicro/go-zero/rest"
 	"go.mongodb.org/mongo-driver/bson"
 )
 
@@ -90,22 +91,21 @@ func main() {
 	// 创建服务上下文
 	svcCtx, err := svc.NewServiceContext(c)
 	if err != nil {
-		logx.Errorf("Failed to initialize service: %v", err)
-		return
+		logx.Error("Failed to initialize service")
+		os.Exit(1)
 	}
+	defer svcCtx.Close()
 
 	// 创建HTTP服务器
-	server := rest.MustNewServer(c.RestConf,
-		rest.WithNotFoundHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusNotFound)
-			w.Write([]byte(`{"code":404,"msg":"接口不存在","data":null}`))
-		})),
-		rest.WithCors("*"), // 启用 CORS，允许所有来源（生产环境应配置具体域名）
-	)
+	server, err := handler.NewHTTPServer(c.RestConf)
+	if err != nil {
+		svcCtx.Close()
+		logx.Must(err)
+	}
 	defer server.Stop()
 
-	handler.RegisterHandlers(server, svcCtx)
+	closeRoutes := handler.RegisterHandlers(server, svcCtx)
+	defer closeRoutes()
 
 	// 创建任务调度器服务（复用svcCtx中已有的Scheduler实例，避免创建重复实例）
 	schedulerSvc := scheduler.NewSchedulerService(svcCtx.Scheduler, svcCtx.RedisClient, svcCtx.SyncMethods, &cronTaskSourceAdapter{model: svcCtx.CronTaskModel})
@@ -137,20 +137,23 @@ type CronExecuteMessage struct {
 	TaskType   string `json:"taskType"`   // 任务类型：scan / space_engine
 	CronTaskId string `json:"cronTaskId"` // 定时任务ID
 	TaskName   string `json:"taskName"`   // 任务名称
+	RunId      string `json:"runId"`      // 一次触发的唯一标识：订阅端在多实例间去重
 
 	// 资产扫描任务字段（taskType=scan）
 	Target string `json:"target"`
 	Config string `json:"config"`
 
-	// 空间引擎拉取任务字段（taskType=space_engine）
-	TargetMode          string   `json:"targetMode"`          // 目标模式：asset_ids / template / custom
-	AssetIds            []string `json:"assetIds"`            // 资产ID列表（targetMode=asset_ids 时使用）
+	TargetMode          string   `json:"targetMode"` // manual / asset
+	AssetIds            []string `json:"assetIds"`
+	OrgId               string   `json:"orgId,omitempty"`
 	EnableSubdomainPull bool     `json:"enableSubdomainPull"` // 是否启用子域名拉取
 	ConfigSource        string   `json:"configSource"`        // 配置来源：default / template / custom
 	TemplateId          string   `json:"templateId"`          // 模板ID（configSource=template 时使用）
-	Platform            string   `json:"platform"`            // 平台：fofa/hunter/quake
-	Query               string   `json:"query"`               // 查询语句
-	MaxResults          int      `json:"maxResults"`          // 最大结果数
+
+	// 空间引擎拉取任务字段（taskType=space_engine）
+	Platform   string `json:"platform"`   // 平台：fofa/hunter/quake
+	Query      string `json:"query"`      // 查询语句
+	MaxResults int    `json:"maxResults"` // 最大结果数
 }
 
 // startCronExecuteSubscriber 启动定时任务执行消息订阅（含自动重连）。
@@ -177,6 +180,10 @@ func startCronExecuteSubscriber(svcCtx *svc.ServiceContext, sched *scheduler.Sch
 			var execMsg CronExecuteMessage
 			if err := json.Unmarshal([]byte(msg.Payload), &execMsg); err != nil {
 				logx.Errorf("Failed to parse cron execute message: %v", err)
+				continue
+			}
+			// 执行频道为广播：每个 API 实例都会收到同一条消息，仅第一个抢占到 runId 的实例处理
+			if !claimCronExecution(ctx, svcCtx.RedisClient, execMsg.RunId) {
 				continue
 			}
 
@@ -233,32 +240,42 @@ func startCronExecuteSubscriber(svcCtx *svc.ServiceContext, sched *scheduler.Sch
 	}
 }
 
+// claimCronExecution 以 runId 在 Redis 中抢占一次触发的处理权。旧版发布者的消息没有 runId，按原样处理；
+// Redis 故障时拒绝处理，宁可少执行一次也不重复下发任务
+func claimCronExecution(ctx context.Context, rdb *redis.Client, runId string) bool {
+	if runId == "" {
+		return true
+	}
+	claimed, err := rdb.SetNX(ctx, "cscan:cron:exec:"+runId, 1, 10*time.Minute).Result()
+	if err != nil {
+		logx.Errorf("[CronExecuteSubscriber] Failed to claim cron run %s: %v", runId, err)
+		return false
+	}
+	if !claimed {
+		logx.Infof("[CronExecuteSubscriber] Cron run %s already claimed by another instance", runId)
+	}
+	return claimed
+}
+
 // createAndPushCronTask 创建定时任务的 MainTask 并推送到队列
 func createAndPushCronTask(ctx context.Context, svcCtx *svc.ServiceContext, sched *scheduler.Scheduler, msg *CronExecuteMessage) error {
 	// === 目标实时解析（执行时获取最新资产） ===
 	finalTarget := msg.Target
 
-	// 如果是资产选择模式，实时从 AssetTargetMeta 查询最新资产
+	if msg.OrgId != "" && (msg.TargetMode != "asset" || len(msg.AssetIds) == 0) {
+		return errors.New("组织计划缺少可核对的台账记录")
+	}
 	if msg.TargetMode == "asset" && len(msg.AssetIds) > 0 {
-		metaModel := svcCtx.GetAssetTargetMetaModel()
-		metas, err := metaModel.FindByIDs(ctx, msg.AssetIds)
+		resolved, err := task.ResolveAssetTargets(ctx, svcCtx, msg.AssetIds, msg.OrgId)
 		if err != nil {
-			logx.Errorf("Failed to resolve asset targets for cron task %s: %v, falling back to stored target", msg.CronTaskId, err)
-		} else {
-			var assetValues []string
-			for _, m := range metas {
-				if m.TargetValue != "" {
-					assetValues = append(assetValues, m.TargetValue)
-				}
-			}
-			resolvedAssetTarget := strings.Join(assetValues, "\n")
-			if strings.TrimSpace(finalTarget) != "" {
-				finalTarget = strings.TrimSpace(resolvedAssetTarget) + "\n" + strings.TrimSpace(finalTarget)
-			} else {
-				finalTarget = resolvedAssetTarget
-			}
-			logx.Infof("Cron task %s: resolved %d assets to targets at execution time", msg.CronTaskId, len(assetValues))
+			return fmt.Errorf("核对计划台账失败: %w", err)
 		}
+		// Scoped records may only use the verified selection. A cached copy
+		// can be stale and normally duplicates the selected targets.
+		if msg.OrgId == "" && strings.TrimSpace(finalTarget) != "" {
+			resolved = strings.TrimSpace(resolved) + "\n" + strings.TrimSpace(finalTarget)
+		}
+		finalTarget = resolved
 	}
 
 	if strings.TrimSpace(finalTarget) == "" {
@@ -301,12 +318,16 @@ func createAndPushCronTask(ctx context.Context, svcCtx *svc.ServiceContext, sche
 		}
 
 		if len(rootDomains) > 0 {
-			// 从 Asset 集合中查询属于这些根域名的子域名（host 字段）
+			// 从 Asset 集合中查询属于这些根域名的子域名（host 字段）；组织计划只取本组织资产
 			assetModel := svcCtx.GetAssetModel()
-			subdomainHosts, err := assetModel.FindSubdomainHostsByRootDomain(ctx, rootDomains)
+			subdomainHosts, err := assetModel.FindSubdomainHostsByRootDomain(ctx, rootDomains, msg.OrgId, model.MaxSubdomainPullHosts)
 			if err != nil {
 				logx.Errorf("Failed to query subdomains for roots %v: %v", rootDomains, err)
 			} else if len(subdomainHosts) > 0 {
+				if len(subdomainHosts) >= model.MaxSubdomainPullHosts {
+					logx.Errorf("Cron task %s: subdomain pull capped at %d hosts, remaining inventory skipped",
+						msg.CronTaskId, model.MaxSubdomainPullHosts)
+				}
 				// 将子域名追加到目标列表（去重：已经在finalTarget中的不重复添加）
 				existingTargets := make(map[string]struct{})
 				for _, t := range strings.Split(finalTarget, "\n") {
@@ -327,10 +348,35 @@ func createAndPushCronTask(ctx context.Context, svcCtx *svc.ServiceContext, sche
 		}
 	}
 
-	// 解析任务配置
+	// 保留历史扩展字段的数值精度，同时拒绝多个 JSON 值。
 	var taskConfig map[string]interface{}
-	if err := json.Unmarshal([]byte(finalConfig), &taskConfig); err != nil {
-		return fmt.Errorf("failed to parse task config: %v", err)
+	decoder := json.NewDecoder(strings.NewReader(finalConfig))
+	decoder.UseNumber()
+	if !json.Valid([]byte(finalConfig)) || decoder.Decode(&taskConfig) != nil || taskConfig == nil {
+		return errors.New("计划配置必须是对象")
+	}
+	var requestedBatchSize int
+	if raw, provided := taskConfig["batchSize"]; provided && raw != nil {
+		size, ok := raw.(json.Number)
+		if !ok {
+			return errors.New("计划批次大小必须是非负整数")
+		}
+		var err error
+		requestedBatchSize, err = strconv.Atoi(size.String())
+		if err != nil || requestedBatchSize < 0 {
+			return errors.New("计划批次大小必须是非负整数")
+		}
+	}
+	if msg.OrgId != "" {
+		taskConfig["orgId"] = msg.OrgId
+		taskConfig["target"] = finalTarget
+		encoded, err := json.Marshal(taskConfig)
+		if err != nil {
+			return fmt.Errorf("保存计划归属失败: %w", err)
+		}
+		finalConfig = string(encoded)
+	} else if owner := taskConfig["orgId"]; owner != nil && owner != "" {
+		return errors.New("计划配置包含未经核对的组织归属")
 	}
 
 	// 生成新的任务ID
@@ -341,6 +387,7 @@ func createAndPushCronTask(ctx context.Context, svcCtx *svc.ServiceContext, sche
 	newTask := &model.MainTask{
 		TaskId:   newTaskId,
 		Name:     fmt.Sprintf("%s (定时)", msg.TaskName),
+		OrgId:    msg.OrgId,
 		Target:   finalTarget,
 		Config:   finalConfig,
 		Status:   model.TaskStatusCreated,
@@ -351,6 +398,7 @@ func createAndPushCronTask(ctx context.Context, svcCtx *svc.ServiceContext, sche
 	if err := taskModel.Insert(ctx, newTask); err != nil {
 		return fmt.Errorf("failed to insert main task: %v", err)
 	}
+	logic.InvalidateDashboardSummary(svcCtx)
 
 	logx.Infof("Created cron main task: taskId=%s, name=%s", newTaskId, newTask.Name)
 
@@ -415,12 +463,12 @@ func createAndPushCronTask(ctx context.Context, svcCtx *svc.ServiceContext, sche
 
 	// 如果用户显式设置了 batchSize > 0，优先使用
 	// 修复 M1：但若处于 OOM 不安全场景且用户值 > 50，强制限制为 50，避免 OOM 保护被静默绕过
-	if bs, ok := taskConfig["batchSize"].(float64); ok && bs > 0 {
-		if oomUnsafe && int(bs) > 50 {
+	if bs := requestedBatchSize; bs > 0 {
+		if oomUnsafe && bs > 50 {
 			logx.Errorf("Cron task %s: user batchSize=%d exceeds safe limit (50) for large scale (%d units), overriding to 50",
 				newTaskId, int(bs), totalScanUnits)
 		} else {
-			batchSize = int(bs)
+			batchSize = bs
 		}
 	}
 	logx.Infof("Cron task %s: auto-calculated batchSize=%d (targets=%d, modules=%d)", newTaskId, batchSize, targetCount, enabledModules)
@@ -563,15 +611,13 @@ func createAndPushSpaceEngineTask(ctx context.Context, svcCtx *svc.ServiceContex
 
 	// 1) 获取 API 配置
 	configModel := model.NewAPIConfigModel(svcCtx.MongoDB)
-	apiCfg, err := configModel.FindByPlatform(ctx, platform)
+	apiCfg, err := configModel.FindPlatformCredentials(ctx, platform, svcCtx.Config.AIConfigKey)
 	if err != nil || apiCfg == nil {
 		return fmt.Errorf("api key not configured for platform=%s", platform)
 	}
 
 	// 2) 获取模型
-	assetModel := svcCtx.GetAssetModel()
-	targetMetaModel := svcCtx.GetAssetTargetMetaModel()
-	historyModel := svcCtx.GetAssetHistoryModel()
+	store := model.NewOnlineAssetStore(svcCtx.MongoDB)
 
 	// 3) 分页拉取并导入资产
 	pageSize := 100
@@ -591,14 +637,14 @@ func createAndPushSpaceEngineTask(ctx context.Context, svcCtx *svc.ServiceContex
 	}
 
 	totalFetched := 0
-	totalImport := 0
+	totalImport, repaired := 0, 0
 	apiTotal := 0
 	hasAPITotal := false
 	currentPage := 1
 	var lastErr error
 
-	logx.Infof("Space-engine cron task started: cronTaskId=%s, platform=%s, query=%s, maxResults=%d (limit=%v), pageSize=%d",
-		msg.CronTaskId, platform, msg.Query, maxResults, hasMaxLimit, pageSize)
+	logx.Infof("Space-engine cron task started: cronTaskId=%s, platform=%s, maxResults=%d (limit=%v), pageSize=%d",
+		msg.CronTaskId, platform, maxResults, hasMaxLimit, pageSize)
 
 PageLoop:
 	for {
@@ -637,11 +683,11 @@ PageLoop:
 			client := onlineapi.NewFofaClient(apiCfg.Key, apiCfg.Version)
 			result, err := client.Search(ctx, msg.Query, currentPage, effectivePageSize)
 			if err != nil {
-				if currentPage == 1 {
-					lastErr = fmt.Errorf("fofa search page 1 failed: %v", err)
-					break PageLoop
-				}
-				logx.Errorf("Space-engine fofa page=%d failed: %v, stopping", currentPage, err)
+				lastErr = fmt.Errorf("第 %d 页获取失败，%w", currentPage, err)
+				break PageLoop
+			}
+			if result.Results == nil {
+				lastErr = fmt.Errorf("第 %d 页缺少结果列表", currentPage)
 				break PageLoop
 			}
 			if currentPage == 1 && result.Size > 0 {
@@ -661,18 +707,21 @@ PageLoop:
 			client := onlineapi.NewHunterClient(apiCfg.Key)
 			result, err := client.Search(ctx, msg.Query, currentPage, effectivePageSize, "", "")
 			if err != nil {
-				if currentPage == 1 {
-					lastErr = fmt.Errorf("hunter search page 1 failed: %v", err)
-					break PageLoop
-				}
-				logx.Errorf("Space-engine hunter page=%d failed: %v, stopping", currentPage, err)
+				lastErr = fmt.Errorf("第 %d 页获取失败，%w", currentPage, err)
+				break PageLoop
+			}
+			if result.Data.Arr == nil {
+				lastErr = fmt.Errorf("第 %d 页缺少结果列表", currentPage)
 				break PageLoop
 			}
 			if currentPage == 1 {
-				apiTotal = result.Data.Total
+				apiTotal, err = onlineapi.ReportedTotal(result.Data.Total)
+				if err != nil {
+					lastErr = fmt.Errorf("第 %d 页获取失败，%w", currentPage, err)
+					break PageLoop
+				}
 				hasAPITotal = true
-				logx.Infof("Space-engine hunter API reports total=%d results, rest_quota=%s",
-					apiTotal, result.Data.RestQuota)
+				logx.Infof("Space-engine hunter API reports total=%d results", apiTotal)
 			}
 			rawResultCount = len(result.Data.Arr)
 			for _, a := range result.Data.Arr {
@@ -689,19 +738,19 @@ PageLoop:
 			client := onlineapi.NewQuakeClient(apiCfg.Key)
 			result, err := client.Search(ctx, msg.Query, currentPage, effectivePageSize)
 			if err != nil {
-				if currentPage == 1 {
-					lastErr = fmt.Errorf("quake search page 1 failed: %v", err)
-					break PageLoop
-				}
-				logx.Errorf("Space-engine quake page=%d failed: %v, stopping", currentPage, err)
+				lastErr = fmt.Errorf("第 %d 页获取失败，%w", currentPage, err)
 				break PageLoop
 			}
-			if result.Data.IsExhausted {
-				logx.Infof("Space-engine quake quota exhausted at page=%d, stopping", currentPage)
+			if result.Data.IsExhausted || result.Data.Items == nil {
+				lastErr = fmt.Errorf("第 %d 页缺少结果列表，请核对配额", currentPage)
 				break PageLoop
 			}
 			if currentPage == 1 {
-				apiTotal = result.Meta.Pagination.Total
+				apiTotal, err = onlineapi.ReportedTotal(result.Meta.Pagination.Total)
+				if err != nil {
+					lastErr = fmt.Errorf("第 %d 页获取失败，%w", currentPage, err)
+					break PageLoop
+				}
 				hasAPITotal = true
 				logx.Infof("Space-engine quake API reports total=%d results", apiTotal)
 			}
@@ -715,7 +764,13 @@ PageLoop:
 		}
 
 		if rawResultCount == 0 {
-			logx.Infof("Space-engine page=%d returned 0 results, stopping", currentPage)
+			if hasAPITotal && totalFetched < apiTotal {
+				lastErr = fmt.Errorf("第 %d 页返回数量不足", currentPage)
+			}
+			break
+		}
+		if len(results) != rawResultCount {
+			lastErr = fmt.Errorf("第 %d 页有 %d 条记录解析失败", currentPage, rawResultCount-len(results))
 			break
 		}
 		totalFetched += rawResultCount
@@ -734,24 +789,13 @@ PageLoop:
 			if asset.Host == "" {
 				continue
 			}
-			res, err := assetModel.UpsertWithResult(ctx, asset)
-			if err == nil {
+			outcome, err := store.Insert(ctx, asset, msg.CronTaskId)
+			if err != nil {
+				lastErr = errors.New("资产或关联记录保存失败")
+			} else if outcome == model.OnlineAssetCreated {
 				totalImport++
-				if res.IsNew {
-					// 记录首次发现历史，确保时间线不为空
-					newAsset, _ := assetModel.FindByAuthorityOnly(ctx, asset.Authority)
-					if newAsset != nil {
-						firstFound := model.SnapshotFromAsset(newAsset, msg.CronTaskId, time.Now(), nil)
-						if histErr := historyModel.Insert(ctx, firstFound); histErr != nil {
-							logx.Errorf("[SpaceEngine] Insert first-found history failed: %v", histErr)
-						}
-					}
-				}
-			}
-			// 同步创建/更新顶层资产（AssetTargetMeta），确保资产出现在资产概览中
-			// 使用 BuildAsset 清理后的 asset.Host（已去除URL前缀和端口）和 asset.Domain
-			if err := targetMetaModel.EnsureForAsset(ctx, asset.Host, asset.Domain, nil); err != nil {
-				logx.Errorf("Failed to ensure target meta for host=%s: %v", asset.Host, err)
+			} else if outcome == model.OnlineAssetRepaired {
+				repaired++
 			}
 			importedThisPage++
 		}
@@ -765,11 +809,11 @@ PageLoop:
 	}
 
 	// 4) 记录结果日志
-	logx.Infof("Space-engine cron task finished: cronTaskId=%s, platform=%s, fetched=%d, imported=%d, apiTotal=%d, err=%v",
-		msg.CronTaskId, platform, totalFetched, totalImport, apiTotal, lastErr)
+	logx.Infof("Space-engine cron task finished: cronTaskId=%s, platform=%s, fetched=%d, imported=%d, repaired=%d, apiTotal=%d, err=%v",
+		msg.CronTaskId, platform, totalFetched, totalImport, repaired, apiTotal, lastErr)
 
 	// 失效统计缓存，确保 Dashboard 与列表页数据一致
-	if totalImport > 0 {
+	if totalImport > 0 || repaired > 0 || lastErr != nil && totalFetched > 0 {
 		svcCtx.QueryCache.Clear()
 	}
 

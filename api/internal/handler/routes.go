@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"net/http"
+	"slices"
 	"time"
 
 	"cscan/api/internal/handler/ai"
@@ -29,6 +30,8 @@ import (
 	"cscan/api/internal/handler/vul"
 	"cscan/api/internal/handler/weakpass"
 	"cscan/api/internal/handler/worker"
+	"cscan/api/internal/logic"
+	"cscan/api/internal/mcpbridge"
 	"cscan/api/internal/middleware"
 	"cscan/api/internal/svc"
 	"cscan/internal/model"
@@ -37,41 +40,62 @@ import (
 	"go.mongodb.org/mongo-driver/bson/primitive"
 )
 
-func firstNonEmpty(values ...string) string {
-	for _, v := range values {
-		if v != "" {
-			return v
+func lookupPersonalToken(svcCtx *svc.ServiceContext) middleware.PATLookup {
+	return func(ctx context.Context, token string) (middleware.PATIdentity, error) {
+		ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		pat, err := svcCtx.UserTokenModel.FindByHash(ctx, model.HashPAT(token))
+		if err != nil || pat == nil || pat.Status != model.StatusEnable || pat.Expired(time.Now()) ||
+			pat.IsMCPCredential() {
+			return middleware.PATIdentity{}, err
 		}
+		user, err := svcCtx.UserModel.FindSessionByID(ctx, pat.UserId)
+		if err != nil || !pat.MatchesOwner(user) {
+			return middleware.PATIdentity{}, err
+		}
+		if grant := pat.APIGrant; grant != nil {
+			ids, err := model.GrantOrganizations(grant.OrgIDs)
+			if err != nil || len(pat.Scopes) == 0 || slices.Contains(pat.Scopes, "*") {
+				return middleware.PATIdentity{}, nil
+			}
+			rows, err := model.FindGrantOrganizations(ctx, svcCtx.MongoDB, ids)
+			if err != nil {
+				return middleware.PATIdentity{}, err
+			}
+			grant.OrgIDs = nil
+			for _, org := range rows {
+				if org.Status == model.StatusEnable {
+					grant.OrgIDs = append(grant.OrgIDs, org.ID.Hex())
+				}
+			}
+		}
+		return middleware.PATIdentity{
+			UserID: user.Id, Role: user.EffectiveRole(), Status: user.Status,
+			TokenID: pat.Id, Scopes: pat.Scopes, Grant: pat.APIGrant, SessionVersion: pat.SessionVersion,
+		}, nil
 	}
-	return ""
 }
 
 // WorkerWSHandlerInstance 全局WebSocket处理器实例
 var WorkerWSHandlerInstance *worker.WorkerWSHandler
 
-func RegisterHandlers(server *rest.Server, svcCtx *svc.ServiceContext) {
-	// 初始化WebSocket处理器
+func RegisterHandlers(server *rest.Server, svcCtx *svc.ServiceContext) func() {
 	WorkerWSHandlerInstance = worker.NewWorkerWSHandler(svcCtx)
+	return registerHTTPRoutes(server, svcCtx, WorkerWSHandlerInstance)
+}
 
-	// 健康检查处理函数（统一的健康检查逻辑）
-	healthHandler := func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
+// Keep route registration independent of the long-running Redis subscription.
+func registerHTTPRoutes(server *rest.Server, svcCtx *svc.ServiceContext, ws *worker.WorkerWSHandler) func() {
+	// MCP authenticates each request with a dedicated, organization-scoped key.
+	mcpHandler, stopMCP := mcpbridge.New(svcCtx)
+	server.AddRoutes([]rest.Route{
+		{Method: http.MethodPost, Path: "/api/mcp", Handler: mcpHandler},
+		{Method: http.MethodGet, Path: "/api/mcp", Handler: mcpHandler},
+		{Method: http.MethodPost, Path: "/api/mcp/:serviceId", Handler: mcpHandler},
+		{Method: http.MethodGet, Path: "/api/mcp/:serviceId", Handler: mcpHandler},
+	})
 
-		// 检查MongoDB连接
-		if err := svcCtx.MongoClient.Ping(r.Context(), nil); err != nil {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			w.Write([]byte(`{"code":503,"msg":"MongoDB unhealthy","data":null}`))
-			return
-		}
-		// 检查Redis连接
-		if err := svcCtx.RedisClient.Ping(r.Context()).Err(); err != nil {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			w.Write([]byte(`{"code":503,"msg":"Redis unhealthy","data":null}`))
-			return
-		}
-		w.WriteHeader(http.StatusOK)
-		w.Write([]byte(`{"code":0,"msg":"healthy","data":{"status":"ok"}}`))
-	}
+	healthHandler, closeProbe := newHealthHandler(svcCtx)
 
 	// 健康检查端点（无需认证）
 	server.AddRoutes(
@@ -96,7 +120,7 @@ func RegisterHandlers(server *rest.Server, svcCtx *svc.ServiceContext) {
 			{Method: http.MethodGet, Path: "/api/v1/worker/download", Handler: worker.WorkerDownloadHandler(svcCtx)},
 			{Method: http.MethodPost, Path: "/api/v1/worker/validate", Handler: worker.WorkerValidateKeyHandler(svcCtx)},
 			// Worker WebSocket端点（认证在WebSocket握手后进行）
-			{Method: http.MethodGet, Path: "/api/v1/worker/ws", Handler: worker.WorkerWSEndpointHandler(svcCtx, WorkerWSHandlerInstance)},
+			{Method: http.MethodGet, Path: "/api/v1/worker/ws", Handler: worker.WorkerWSEndpointHandler(svcCtx, ws)},
 			// 静态文件 - docker-compose-worker.yaml
 			{Method: http.MethodGet, Path: "/static/docker-compose-worker.yaml", Handler: worker.DockerComposeWorkerHandler(svcCtx)},
 			// 静态文件 - worker-tune.sh（Worker 探针本地资源自适应，按目标机规格生成 override）
@@ -152,32 +176,29 @@ func RegisterHandlers(server *rest.Server, svcCtx *svc.ServiceContext) {
 
 	server.AddRoutes(workerRoutes)
 
+	openLimiter := middleware.NewTokenRateLimiter(120, time.Minute)
+	patLimiter := middleware.NewTokenRateLimiter(600, time.Minute)
+	registerUserRoutes(server, svcCtx, openLimiter, patLimiter)
+	return func() {
+		closeProbe()
+		stopMCP()
+		openLimiter.Stop()
+		patLimiter.Stop()
+	}
+}
+
+func registerUserRoutes(server *rest.Server, svcCtx *svc.ServiceContext, openLimiter, patLimiter *middleware.TokenRateLimiter) {
 	// 需要认证的路由
 	authMiddleware := middleware.NewAuthMiddleware(svcCtx.Config.Auth.AccessSecret)
 	authMiddleware = authMiddleware.WithPAT(
-		func(ctx context.Context, token string) (primitive.ObjectID, string, string, primitive.ObjectID, []string, error) {
-			pat, err := svcCtx.UserTokenModel.FindByHash(ctx, model.HashPAT(token))
-			if err != nil || pat == nil {
-				return primitive.NilObjectID, "", "", primitive.NilObjectID, nil, err
-			}
-			if pat.Status != model.StatusEnable {
-				return primitive.NilObjectID, "", "", primitive.NilObjectID, nil, nil
-			}
-			if pat.ExpiresAt != nil && pat.ExpiresAt.Before(time.Now()) {
-				return primitive.NilObjectID, "", "", primitive.NilObjectID, nil, nil
-			}
-			user, err := svcCtx.UserModel.FindByObjectId(ctx, pat.UserId)
-			if err != nil || user == nil || user.Status != model.StatusEnable {
-				return primitive.NilObjectID, "", "", primitive.NilObjectID, nil, err
-			}
-			return user.Id, firstNonEmpty(user.Role, "user"), user.Status, pat.Id, pat.Scopes, nil
-		},
+		lookupPersonalToken(svcCtx),
 		func(ctx context.Context, tokenId primitive.ObjectID, ip string) {
 			_ = svcCtx.UserTokenModel.UpdateLastUsed(ctx, tokenId, ip, time.Now())
 		},
 		svcCtx.UserModel,
 	)
-	authMiddleware = authMiddleware.WithRoleAdmin(svcCtx.IsAdminRole)
+	authMiddleware = authMiddleware.WithRateLimiter(patLimiter).WithRoleAdmin(svcCtx.IsAdminRole).
+		WithSessionLookup(svcCtx.UserModel.FindSessionByID)
 	authRoutes := []rest.Route{
 		// 用户管理（查看权限）
 		{Method: http.MethodPost, Path: "/api/v1/user/list", Handler: user.UserListHandler(svcCtx)},
@@ -196,6 +217,8 @@ func RegisterHandlers(server *rest.Server, svcCtx *svc.ServiceContext) {
 		{Method: http.MethodPost, Path: "/api/v1/user/token/list", Handler: user.UserTokenListHandler(svcCtx)},
 		{Method: http.MethodPost, Path: "/api/v1/user/token/setStatus", Handler: user.UserTokenSetStatusHandler(svcCtx)},
 		{Method: http.MethodPost, Path: "/api/v1/user/token/scopes", Handler: user.UserTokenScopeListHandler(svcCtx)},
+		{Method: http.MethodPost, Path: "/api/v1/user/token/preview", Handler: user.UserTokenGrantHandler(svcCtx, true)},
+		{Method: http.MethodPost, Path: "/api/v1/user/token/issue", Handler: user.UserTokenGrantHandler(svcCtx, false)},
 
 		// 引导式首次体验（T4.2）：查询/完成首次引导
 		{Method: http.MethodPost, Path: "/api/v1/user/onboarding/status", Handler: user.UserOnboardingStatusHandler(svcCtx)},
@@ -210,6 +233,7 @@ func RegisterHandlers(server *rest.Server, svcCtx *svc.ServiceContext) {
 		{Method: http.MethodPost, Path: "/api/v1/asset/stat", Handler: asset.AssetStatHandler(svcCtx)},
 		{Method: http.MethodPost, Path: "/api/v1/dashboard/changes", Handler: dashboard.DashboardChangesHandler(svcCtx)},
 		{Method: http.MethodPost, Path: "/api/v1/dashboard/summary", Handler: dashboard.DashboardSummaryHandler(svcCtx)},
+		{Method: http.MethodPost, Path: "/api/v1/dashboard/resources", Handler: dashboard.DashboardResourcesHandler(svcCtx)},
 		{Method: http.MethodPost, Path: "/api/v1/asset/groups", Handler: asset.AssetGroupsHandler(svcCtx)},
 		{Method: http.MethodPost, Path: "/api/v1/asset/groups/delete", Handler: asset.DeleteAssetGroupHandler(svcCtx)},
 		{Method: http.MethodPost, Path: "/api/v1/asset/inventory", Handler: asset.AssetInventoryHandler(svcCtx)},
@@ -218,20 +242,21 @@ func RegisterHandlers(server *rest.Server, svcCtx *svc.ServiceContext) {
 		{Method: http.MethodPost, Path: "/api/v1/asset/detail", Handler: asset.AssetDetailHandler(svcCtx)},
 		{Method: http.MethodPost, Path: "/api/v1/asset/exposures", Handler: asset.AssetExposuresHandler(svcCtx)},
 		{Method: http.MethodPost, Path: "/api/v1/asset/target/list", Handler: asset.AssetTargetListHandler(svcCtx)},
+		{Method: http.MethodPost, Path: "/api/v1/asset/target/registrationAdvice", Handler: asset.RegistrationAdviceHandler(svcCtx)},
+		{Method: http.MethodPost, Path: "/api/v1/asset/target/registration/history", Handler: asset.RegistrationHistoryHandler(svcCtx)},
 		{Method: http.MethodPost, Path: "/api/v1/asset/target/detail", Handler: asset.AssetTargetDetailHandler(svcCtx)},
 		{Method: http.MethodPost, Path: "/api/v1/asset/target/assets", Handler: asset.AssetTargetAssetsHandler(svcCtx)},
 		{Method: http.MethodPost, Path: "/api/v1/asset/media", Handler: asset.AssetMediaHandler(svcCtx)},
 		{Method: http.MethodPost, Path: "/api/v1/asset/target/groups", Handler: asset.AssetTargetGroupsHandler(svcCtx)},
 		{Method: http.MethodPost, Path: "/api/v1/asset/target/certs", Handler: asset.AssetTargetCertsHandler(svcCtx)},
 		{Method: http.MethodPost, Path: "/api/v1/asset/target/update", Handler: asset.AssetTargetUpdateHandler(svcCtx)},
-		{Method: http.MethodPost, Path: "/api/v1/asset/target/delete", Handler: asset.AssetTargetDeleteHandler(svcCtx)},
+		{Method: http.MethodPost, Path: "/api/v1/asset/target/delete/review", Handler: asset.AssetTargetDeleteHandler(svcCtx)},
 		{Method: http.MethodPost, Path: "/api/v1/asset/target/rediscover", Handler: asset.AssetTargetRediscoverHandler(svcCtx)},
 		{Method: http.MethodPost, Path: "/api/v1/asset/updateLabels", Handler: asset.AssetUpdateLabelsHandler(svcCtx)},
 		{Method: http.MethodPost, Path: "/api/v1/asset/addLabel", Handler: asset.AssetAddLabelHandler(svcCtx)},
 		{Method: http.MethodPost, Path: "/api/v1/asset/removeLabel", Handler: asset.AssetRemoveLabelHandler(svcCtx)},
 		{Method: http.MethodPost, Path: "/api/v1/asset/delete", Handler: asset.AssetDeleteHandler(svcCtx)},
 		{Method: http.MethodPost, Path: "/api/v1/asset/batchDelete", Handler: asset.AssetBatchDeleteHandler(svcCtx)},
-		{Method: http.MethodPost, Path: "/api/v1/asset/clear", Handler: asset.AssetClearHandler(svcCtx)},
 		{Method: http.MethodPost, Path: "/api/v1/asset/history", Handler: asset.AssetHistoryV2Handler(svcCtx)},
 		{Method: http.MethodPost, Path: "/api/v1/asset/import", Handler: asset.AssetImportHandler(svcCtx)},
 		{Method: http.MethodPost, Path: "/api/v1/asset/save", Handler: asset.AssetSaveHandler(svcCtx)},
@@ -242,13 +267,11 @@ func RegisterHandlers(server *rest.Server, svcCtx *svc.ServiceContext) {
 		{Method: http.MethodPost, Path: "/api/v1/asset/app/list", Handler: asset.AppListHandler(svcCtx)},
 		{Method: http.MethodPost, Path: "/api/v1/asset/app/stat", Handler: asset.AppStatHandler(svcCtx)},
 		{Method: http.MethodPost, Path: "/api/v1/asset/app/batchDelete", Handler: asset.AppBatchDeleteHandler(svcCtx)},
-		{Method: http.MethodPost, Path: "/api/v1/asset/app/clear", Handler: asset.AppClearHandler(svcCtx)},
 
 		// Icon管理
 		{Method: http.MethodPost, Path: "/api/v1/asset/icon/list", Handler: asset.IconListHandler(svcCtx)},
 		{Method: http.MethodPost, Path: "/api/v1/asset/icon/stat", Handler: asset.IconStatHandler(svcCtx)},
 		{Method: http.MethodPost, Path: "/api/v1/asset/icon/batchDelete", Handler: asset.IconBatchDeleteHandler(svcCtx)},
-		{Method: http.MethodPost, Path: "/api/v1/asset/icon/clear", Handler: asset.IconClearHandler(svcCtx)},
 
 		// 扫描结果集成 API
 		{Method: http.MethodPost, Path: "/api/v1/assets/withScans", Handler: asset.AssetsWithScansHandler(svcCtx)},
@@ -281,6 +304,8 @@ func RegisterHandlers(server *rest.Server, svcCtx *svc.ServiceContext) {
 		{Method: http.MethodPost, Path: "/api/v1/task/update", Handler: task.MainTaskUpdateHandler(svcCtx)},
 		{Method: http.MethodPost, Path: "/api/v1/task/delete", Handler: task.MainTaskDeleteHandler(svcCtx)},
 		{Method: http.MethodPost, Path: "/api/v1/task/batchDelete", Handler: task.MainTaskBatchDeleteHandler(svcCtx)},
+		{Method: http.MethodPost, Path: "/api/v1/task/archive", Handler: task.MainTaskArchiveHandler(svcCtx)},
+		{Method: http.MethodPost, Path: "/api/v1/task/restore", Handler: task.MainTaskRestoreHandler(svcCtx)},
 		{Method: http.MethodPost, Path: "/api/v1/task/retry", Handler: task.MainTaskRetryHandler(svcCtx)},
 		{Method: http.MethodPost, Path: "/api/v1/task/start", Handler: task.MainTaskStartHandler(svcCtx)},
 		{Method: http.MethodPost, Path: "/api/v1/task/pause", Handler: task.MainTaskPauseHandler(svcCtx)},
@@ -310,7 +335,10 @@ func RegisterHandlers(server *rest.Server, svcCtx *svc.ServiceContext) {
 		// 定时任务管理
 		{Method: http.MethodPost, Path: "/api/v1/task/cron/list", Handler: task.CronTaskListHandler(svcCtx)},
 		{Method: http.MethodPost, Path: "/api/v1/task/cron/detail", Handler: task.CronTaskDetailHandler(svcCtx)},
+		{Method: http.MethodPost, Path: "/api/v1/task/cron/rename", Handler: task.CronTaskRenameHandler(svcCtx)},
 		{Method: http.MethodPost, Path: "/api/v1/task/cron/save", Handler: task.CronTaskSaveHandler(svcCtx)},
+		{Method: http.MethodPost, Path: "/api/v1/task/cron/update", Handler: task.CronTaskUpdateHandler(svcCtx)},
+		{Method: http.MethodPost, Path: "/api/v1/task/cron/space/update", Handler: task.SpacePlanUpdateHandler(svcCtx)},
 		// M-4 接口契约兼容别名：文档中的 /task/cron/create 映射到同一个保存处理器
 		{Method: http.MethodPost, Path: "/api/v1/task/cron/create", Handler: task.CronTaskSaveHandler(svcCtx)},
 		{Method: http.MethodPost, Path: "/api/v1/task/cron/toggle", Handler: task.CronTaskToggleHandler(svcCtx)},
@@ -328,7 +356,7 @@ func RegisterHandlers(server *rest.Server, svcCtx *svc.ServiceContext) {
 		{Method: http.MethodPost, Path: "/api/v1/vul/stat", Handler: vul.VulStatHandler(svcCtx)},
 		{Method: http.MethodPost, Path: "/api/v1/vul/delete", Handler: vul.VulDeleteHandler(svcCtx)},
 		{Method: http.MethodPost, Path: "/api/v1/vul/batchDelete", Handler: vul.VulBatchDeleteHandler(svcCtx)},
-		{Method: http.MethodPost, Path: "/api/v1/vul/clear", Handler: vul.VulClearHandler(svcCtx)},
+		{Method: http.MethodPost, Path: "/api/v1/vul/clear/review", Handler: vul.VulClearHandler(svcCtx)},
 		{Method: http.MethodPost, Path: "/api/v1/vul/updateStatus", Handler: vul.VulUpdateStatusHandler(svcCtx)},
 		// 单条/批量漏洞复验（人工触发，worker 执行复测，T-复验闭环）
 		{Method: http.MethodPost, Path: "/api/v1/vul/reverify", Handler: vul.ReverifyHandler(svcCtx)},
@@ -417,6 +445,8 @@ func RegisterHandlers(server *rest.Server, svcCtx *svc.ServiceContext) {
 		{Method: http.MethodPost, Path: "/api/v1/fingerprint/active/validate", Handler: fingerprint.ActiveFingerprintValidateHandler(svcCtx)},
 
 		// 报告管理
+		{Method: http.MethodPost, Path: "/api/v1/report/history", Handler: report.ReportHistoryHandler(svcCtx)},
+		{Method: http.MethodPost, Path: "/api/v1/report/cert-alerts", Handler: report.ReportCertAlertsHandler(svcCtx)},
 		{Method: http.MethodPost, Path: "/api/v1/report/detail", Handler: report.ReportDetailHandler(svcCtx)},
 		{Method: http.MethodPost, Path: "/api/v1/report/export", Handler: report.ReportExportHandler(svcCtx)},
 		{Method: http.MethodPost, Path: "/api/v1/report/periodic/generate", Handler: report.ReportPeriodicGenerateHandler(svcCtx)},
@@ -460,13 +490,8 @@ func RegisterHandlers(server *rest.Server, svcCtx *svc.ServiceContext) {
 		{Method: http.MethodPost, Path: "/api/v1/dirscan/result/stat", Handler: dirscan.DirScanResultStatHandler(svcCtx)},
 		{Method: http.MethodPost, Path: "/api/v1/dirscan/result/delete", Handler: dirscan.DirScanResultDeleteHandler(svcCtx)},
 		{Method: http.MethodPost, Path: "/api/v1/dirscan/result/batchDelete", Handler: dirscan.DirScanResultBatchDeleteHandler(svcCtx)},
-		{Method: http.MethodPost, Path: "/api/v1/dirscan/result/clear", Handler: dirscan.DirScanResultClearHandler(svcCtx)},
+		{Method: http.MethodPost, Path: "/api/v1/dirscan/result/clear/review", Handler: dirscan.DirScanResultClearHandler(svcCtx)},
 		{Method: http.MethodPost, Path: "/api/v1/dirscan/result/detail", Handler: dirscan.DirScanDetailHandler(svcCtx)},
-		// DirScan AI研判
-		{Method: http.MethodPost, Path: "/api/v1/dirscan/ai/analyze", Handler: dirscan.DirScanAIAnalyzeHandler(svcCtx)},
-		{Method: http.MethodPost, Path: "/api/v1/dirscan/ai/batch-analyze", Handler: dirscan.DirScanAIBatchAnalyzeHandler(svcCtx)},
-		{Method: http.MethodPost, Path: "/api/v1/dirscan/ai/batch-progress", Handler: dirscan.DirScanAIBatchProgressHandler(svcCtx)},
-		{Method: http.MethodPost, Path: "/api/v1/dirscan/ai/stop-batch", Handler: dirscan.DirScanAIStopBatchHandler(svcCtx)},
 
 		// 角色菜单同步（任意登录用户拉取自己角色的菜单权限）
 		{Method: http.MethodPost, Path: "/api/v1/role/menus/sync", Handler: role.RoleSyncMenusHandler(svcCtx)},
@@ -478,7 +503,7 @@ func RegisterHandlers(server *rest.Server, svcCtx *svc.ServiceContext) {
 		{Method: http.MethodPost, Path: "/api/v1/notify/highrisk/config/get", Handler: notify.HighRiskFilterConfigGetHandler(svcCtx)},
 		{Method: http.MethodPost, Path: "/api/v1/notify/highrisk/config/save", Handler: notify.HighRiskFilterConfigSaveHandler(svcCtx)},
 
-		// 全局主题配置（需要认证才能保存）
+		// 全局主题配置仅管理员可保存。
 		{Method: http.MethodPost, Path: "/api/v1/theme/config/save", Handler: notify.ThemeConfigSaveHandler(svcCtx)},
 
 		// 资产指纹和端口统计
@@ -494,25 +519,18 @@ func RegisterHandlers(server *rest.Server, svcCtx *svc.ServiceContext) {
 		{Method: http.MethodPost, Path: "/api/v1/jsfinder/config/reset", Handler: jsfinder.JSFinderConfigResetHandler(svcCtx)},
 		{Method: http.MethodPost, Path: "/api/v1/jsfinder/list", Handler: jsfinder.JSFinderListHandler(svcCtx)},
 		{Method: http.MethodPost, Path: "/api/v1/jsfinder/detail", Handler: jsfinder.JSFinderDetailHandler(svcCtx)},
-		{Method: http.MethodPost, Path: "/api/v1/jsfinder/clear", Handler: jsfinder.JSFinderClearHandler(svcCtx)},
-
-		// JSFinder AI研判
-		{Method: http.MethodPost, Path: "/api/v1/jsfinder/ai/analyze", Handler: jsfinder.JSFinderAIAnalyzeHandler(svcCtx)},
-		{Method: http.MethodPost, Path: "/api/v1/jsfinder/ai/batch-analyze", Handler: jsfinder.JSFinderAIBatchAnalyzeHandler(svcCtx)},
-		{Method: http.MethodPost, Path: "/api/v1/jsfinder/ai/batch-progress", Handler: jsfinder.JSFinderAIBatchProgressHandler(svcCtx)},
-		{Method: http.MethodPost, Path: "/api/v1/jsfinder/ai/batch-stop", Handler: jsfinder.JSFinderAIStopBatchHandler(svcCtx)},
+		{Method: http.MethodPost, Path: "/api/v1/jsfinder/clear/review", Handler: jsfinder.JSFinderClearHandler(svcCtx)},
 
 		// 证书结果（指纹识别附加产出，ARL 风格）
 		{Method: http.MethodPost, Path: "/api/v1/cert/list", Handler: cert.CertListHandler(svcCtx)},
 		{Method: http.MethodPost, Path: "/api/v1/cert/detail", Handler: cert.CertDetailHandler(svcCtx)},
 	}
 
-	// 为每个路由包装认证中间件
+	// 从注册信息绑定授权规则。认证、令牌范围和角色权限必须同时满足。
 	for i := range authRoutes {
-		originalHandler := authRoutes[i].Handler
-		authRoutes[i].Handler = func(w http.ResponseWriter, r *http.Request) {
-			authMiddleware.Handle(http.HandlerFunc(originalHandler)).ServeHTTP(w, r)
-		}
+		route := &authRoutes[i]
+		route.Handler = authMiddleware.Handle(middleware.ConsoleAccess(route.Method, route.Path,
+			svcCtx.ConsoleRole, false, route.Handler))
 	}
 
 	server.AddRoutes(authRoutes)
@@ -526,6 +544,18 @@ func RegisterHandlers(server *rest.Server, svcCtx *svc.ServiceContext) {
 		{Method: http.MethodPost, Path: "/api/v1/role/update", Handler: role.RoleUpdateHandler(svcCtx)},
 		{Method: http.MethodPost, Path: "/api/v1/role/delete", Handler: role.RoleDeleteHandler(svcCtx)},
 		{Method: http.MethodPost, Path: "/api/v1/role/menus/options", Handler: role.RoleMenuOptionsHandler(svcCtx)},
+
+		// Management requires an interactive administrator session.
+		{Method: http.MethodPost, Path: "/api/v1/mcp/config/get", Handler: mcpAdmin(svcCtx, getMCPConfig)},
+		{Method: http.MethodPost, Path: "/api/v1/mcp/config/save", Handler: mcpAdmin(svcCtx, saveMCPConfig)},
+		{Method: http.MethodPost, Path: "/api/v1/mcp/services", Handler: mcpAdmin(svcCtx, logic.ListMCPServices)},
+		{Method: http.MethodPost, Path: "/api/v1/mcp/service/change", Handler: mcpAdmin(svcCtx, logic.ChangeMCPService)},
+		{Method: http.MethodPost, Path: "/api/v1/mcp/clients", Handler: mcpAdmin(svcCtx, logic.ListMCPClients)},
+		{Method: http.MethodPost, Path: "/api/v1/mcp/client/create", Handler: mcpAdmin(svcCtx, logic.CreateMCPClient)},
+		{Method: http.MethodPost, Path: "/api/v1/mcp/scope/list", Handler: mcpAdmin(svcCtx, listMCPScopes)},
+		{Method: http.MethodPost, Path: "/api/v1/mcp/client/scope", Handler: mcpAdmin(svcCtx, logic.UpdateMCPScope)},
+		{Method: http.MethodPost, Path: "/api/v1/mcp/client/status", Handler: mcpAdmin(svcCtx, logic.SetMCPStatus)},
+		{Method: http.MethodPost, Path: "/api/v1/mcp/audit/list", Handler: mcpAdmin(svcCtx, listMCPAudit)},
 
 		// 用户管理（写操作需要管理员权限）
 		{Method: http.MethodPost, Path: "/api/v1/user/create", Handler: user.UserCreateHandler(svcCtx)},
@@ -551,18 +581,16 @@ func RegisterHandlers(server *rest.Server, svcCtx *svc.ServiceContext) {
 		{Method: http.MethodPost, Path: "/api/v1/worker/logs/clear", Handler: worker.WorkerLogsClearHandler(svcCtx)},
 		// 全局品牌配置（写权限限管理员）
 		{Method: http.MethodPost, Path: "/api/v1/branding/config/save", Handler: notify.BrandingConfigSaveHandler(svcCtx)},
-		// AI配置（含明文 apiKey，读写均限管理员）
+		// AI 配置及已保存密钥的使用均限管理员
 		{Method: http.MethodPost, Path: "/api/v1/ai/config/get", Handler: ai.AIConfigGetHandler(svcCtx)},
 		{Method: http.MethodPost, Path: "/api/v1/ai/config/save", Handler: ai.AIConfigSaveHandler(svcCtx)},
+		{Method: http.MethodPost, Path: "/api/v1/ai/config/models", Handler: ai.AIConfigModelsHandler(svcCtx)},
+		{Method: http.MethodPost, Path: "/api/v1/ai/config/test", Handler: ai.AIConfigTestHandler(svcCtx)},
 
 		// 危险的批量清除操作（需要管理员权限）
-		{Method: http.MethodPost, Path: "/api/v1/asset/port/clear", Handler: asset.PortClearHandler(svcCtx)},
-		{Method: http.MethodPost, Path: "/api/v1/asset/screenshots/clear", Handler: asset.ScreenshotsClearHandler(svcCtx)},
-		{Method: http.MethodPost, Path: "/api/v1/asset/site/clear", Handler: asset.SiteClearHandler(svcCtx)},
-		{Method: http.MethodPost, Path: "/api/v1/asset/domain/clear", Handler: asset.DomainClearHandler(svcCtx)},
-		{Method: http.MethodPost, Path: "/api/v1/asset/ip/clear", Handler: asset.IPClearHandler(svcCtx)},
 
-		// 组织管理（写操作需要管理员权限）
+		// 组织管理（归属核对与写操作需要管理员权限）
+		{Method: http.MethodPost, Path: "/api/v1/organization/ownership", Handler: organization.OrganizationOwnershipHandler(svcCtx)},
 		{Method: http.MethodPost, Path: "/api/v1/organization/save", Handler: organization.OrganizationSaveHandler(svcCtx)},
 		// M-4 接口契约兼容别名：文档中的 /organization/create 映射到同一个保存处理器
 		{Method: http.MethodPost, Path: "/api/v1/organization/create", Handler: organization.OrganizationSaveHandler(svcCtx)},
@@ -572,6 +600,14 @@ func RegisterHandlers(server *rest.Server, svcCtx *svc.ServiceContext) {
 		// 通知配置（写操作需要管理员权限）
 		{Method: http.MethodPost, Path: "/api/v1/notify/config/save", Handler: notify.NotifyConfigSaveHandler(svcCtx)},
 		{Method: http.MethodPost, Path: "/api/v1/notify/config/delete", Handler: notify.NotifyConfigDeleteHandler(svcCtx)},
+
+		{Method: http.MethodPost, Path: "/api/v1/proxy/config/get", Handler: notify.ProxyConfigGetHandler(svcCtx)},
+		{Method: http.MethodPost, Path: "/api/v1/proxy/config/save", Handler: notify.ProxyConfigSaveHandler(svcCtx)},
+		{Method: http.MethodPost, Path: "/api/v1/proxy/import", Handler: notify.ProxyImportHandler(svcCtx)},
+		{Method: http.MethodPost, Path: "/api/v1/proxy/pool/request-logs", Handler: notify.ProxyRequestsHandler(svcCtx)},
+		{Method: http.MethodPost, Path: "/api/v1/proxy/config/history", Handler: notify.ProxyConfigHistoryHandler(svcCtx)},
+		{Method: http.MethodPost, Path: "/api/v1/proxy/status/get", Handler: notify.ProxyStatusGetHandler(svcCtx)},
+		{Method: http.MethodPost, Path: "/api/v1/proxy/status/check", Handler: notify.ProxyStatusCheckHandler(svcCtx)},
 
 		// 全局黑名单（写操作需要管理员权限）
 		{Method: http.MethodPost, Path: "/api/v1/blacklist/config/save", Handler: blacklist.BlacklistConfigSaveHandler(svcCtx)},
@@ -589,10 +625,10 @@ func RegisterHandlers(server *rest.Server, svcCtx *svc.ServiceContext) {
 
 	// 为管理员路由包装认证中间件 + 管理员权限中间件
 	for i := range adminRoutes {
-		originalHandler := adminRoutes[i].Handler
-		adminRoutes[i].Handler = func(w http.ResponseWriter, r *http.Request) {
-			authMiddleware.Handle(authMiddleware.RequireAdmin(http.HandlerFunc(originalHandler))).ServeHTTP(w, r)
-		}
+		route := &adminRoutes[i]
+		route.Handler = notify.LogProxyRequest(svcCtx, route.Path, route.Handler)
+		route.Handler = authMiddleware.Handle(middleware.ConsoleAccess(route.Method, route.Path,
+			svcCtx.ConsoleRole, true, route.Handler))
 	}
 
 	if len(adminRoutes) > 0 {
@@ -601,7 +637,6 @@ func RegisterHandlers(server *rest.Server, svcCtx *svc.ServiceContext) {
 
 	// 开放 API（T5.5）：第三方系统只读查询资产/漏洞/证书。
 	// 复用 PAT 鉴权（含 readonly scope 校验），叠加按 token 维度的限流（超频 429）。
-	openLimiter := middleware.NewTokenRateLimiter(120, time.Minute)
 	openAPIRoutes := []rest.Route{
 		{Method: http.MethodGet, Path: "/api/open/v1/assets", Handler: openapi.OpenAssetsHandler(svcCtx)},
 		{Method: http.MethodGet, Path: "/api/open/v1/assets/:id", Handler: openapi.OpenAssetDetailHandler(svcCtx)},
@@ -611,13 +646,9 @@ func RegisterHandlers(server *rest.Server, svcCtx *svc.ServiceContext) {
 		{Method: http.MethodGet, Path: "/api/open/v1/certs/:id", Handler: openapi.OpenCertDetailHandler(svcCtx)},
 	}
 	for i := range openAPIRoutes {
-		original := openAPIRoutes[i].Handler
-		openAPIRoutes[i].Handler = func(w http.ResponseWriter, r *http.Request) {
-			// 先 PAT 鉴权 + scope 校验，再按 token 限流，最后业务处理
-			authMiddleware.Handle(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				openLimiter.Handle(original).ServeHTTP(w, r)
-			})).ServeHTTP(w, r)
-		}
+		route := &openAPIRoutes[i]
+		route.Handler = authMiddleware.Handle(openLimiter.Handle(middleware.ConsoleAccess(
+			route.Method, route.Path, svcCtx.ConsoleRole, false, route.Handler)))
 	}
 	server.AddRoutes(openAPIRoutes)
 }
