@@ -12,12 +12,15 @@ type ToolConfig struct {
 	InstallCmd     string
 	FixedVersion   string
 	DefaultTimeout time.Duration
-	MemoryLimitMB  int64
-	JSONOutput     bool
-	SilentOutput   bool
+	// MemoryLimitMB 既是 Go 工具的软上限，也是并发限流的记账值，按实测峰值取整
+	MemoryLimitMB int64
+	JSONOutput    bool
+	SilentOutput  bool
 	// DisableUpdateCheck 工具支持 -duc/-disable-update-check 时置为 true，
 	// 执行器会自动注入该参数，避免每次扫描访问 GitHub 检查新版本
 	DisableUpdateCheck bool
+	// Env 启动工具时追加的环境变量
+	Env []string
 }
 
 // ToolConfigs 预置所有 CLI 工具的配置
@@ -36,10 +39,10 @@ var ToolConfigs = map[string]ToolConfig{
 	"httpx": {
 		Name:               "httpx",
 		BinaryName:         "httpx",
-		InstallCmd:         "go install github.com/projectdiscovery/httpx/cmd/httpx@v1.10.0",
-		FixedVersion:       "v1.10.0",
+		InstallCmd:         "go install github.com/projectdiscovery/httpx/cmd/httpx@v1.13.1",
+		FixedVersion:       "v1.13.1",
 		DefaultTimeout:     5 * time.Minute,
-		MemoryLimitMB:      256,
+		MemoryLimitMB:      512,
 		JSONOutput:         true,
 		SilentOutput:       true,
 		DisableUpdateCheck: true,
@@ -47,8 +50,8 @@ var ToolConfigs = map[string]ToolConfig{
 	"naabu": {
 		Name:               "naabu",
 		BinaryName:         "naabu",
-		InstallCmd:         "go install github.com/projectdiscovery/naabu/v2/cmd/naabu@v2.6.1",
-		FixedVersion:       "v2.6.1",
+		InstallCmd:         "go install github.com/projectdiscovery/naabu/v2/cmd/naabu@v2.8.0",
+		FixedVersion:       "v2.8.0",
 		DefaultTimeout:     15 * time.Minute,
 		MemoryLimitMB:      512,
 		JSONOutput:         true,
@@ -58,21 +61,24 @@ var ToolConfigs = map[string]ToolConfig{
 	"subfinder": {
 		Name:               "subfinder",
 		BinaryName:         "subfinder",
-		InstallCmd:         "go install github.com/projectdiscovery/subfinder/v2/cmd/subfinder@v2.15.0",
-		FixedVersion:       "v2.15.0",
+		InstallCmd:         "go install github.com/projectdiscovery/subfinder/v2/cmd/subfinder@v2.17.0",
+		FixedVersion:       "v2.17.0",
 		DefaultTimeout:     10 * time.Minute,
 		MemoryLimitMB:      384,
 		JSONOutput:         true,
 		SilentOutput:       true,
 		DisableUpdateCheck: true,
+		// crtsh 数据源会绕过 -proxy 直连 crt.sh 的 PostgreSQL，慢查询还会拖过进程时限、丢掉全部结果。
+		// 无效端口让它在联网之前就放弃这条路径，改用受 -proxy 约束的 HTTPS 接口。
+		Env: []string{"PGPORT=disabled"},
 	},
 	"ffuf": {
 		Name:           "ffuf",
 		BinaryName:     "ffuf",
-		InstallCmd:     "go install github.com/ffuf/ffuf/v2@v2.2.1",
-		FixedVersion:   "v2.2.1",
+		InstallCmd:     "go install github.com/ffuf/ffuf/v2@v2.3.0",
+		FixedVersion:   "v2.3.0",
 		DefaultTimeout: 10 * time.Minute,
-		MemoryLimitMB:  384,
+		MemoryLimitMB:  128,
 		JSONOutput:     true,
 		SilentOutput:   false,
 	},
@@ -99,8 +105,8 @@ var ToolConfigs = map[string]ToolConfig{
 	"dnsx": {
 		Name:               "dnsx",
 		BinaryName:         "dnsx",
-		InstallCmd:         "go install github.com/projectdiscovery/dnsx/cmd/dnsx@v1.3.0",
-		FixedVersion:       "v1.3.0",
+		InstallCmd:         "go install github.com/projectdiscovery/dnsx/cmd/dnsx@v1.3.1",
+		FixedVersion:       "v1.3.1",
 		DefaultTimeout:     3 * time.Minute,
 		MemoryLimitMB:      128,
 		JSONOutput:         true,
@@ -121,13 +127,16 @@ func NewExecutorForTool(name string) *CmdExecutor {
 	return NewCmdExecutor(cfg.BinaryName, cfg.MemoryLimitMB, cfg.DefaultTimeout)
 }
 
-// presetArgsForBinary 返回按二进制名匹配的固定注入参数
-// 当前仅用于对支持 -duc 的工具注入禁用自动更新检查参数
-func presetArgsForBinary(binaryName string) []string {
+// presetForBinary 返回按二进制名匹配的固定注入参数与环境变量
+func presetForBinary(binaryName string) (args, env []string) {
 	for _, cfg := range ToolConfigs {
-		if cfg.BinaryName == binaryName && cfg.DisableUpdateCheck {
-			return []string{"-duc"}
+		if cfg.BinaryName != binaryName {
+			continue
 		}
+		if cfg.DisableUpdateCheck {
+			args = []string{"-duc"}
+		}
+		return args, cfg.Env
 	}
-	return nil
+	return nil, nil
 }

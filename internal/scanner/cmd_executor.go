@@ -8,33 +8,18 @@ import (
 	"io"
 	"net/url"
 	"os/exec"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
+
+	"cscan/internal/egress"
 
 	"github.com/zeromicro/go-zero/core/logx"
 )
 
 // maxOutputBytes 单次 Execute 的 stdout/stderr 缓冲上限，防止大输出 OOM
 const maxOutputBytes = 128 * 1024 * 1024 // 128MB
-
-// maxConcurrentProcesses 全局信号量：限制所有扫描模块合计并发外部进程数。
-// 无论 Worker 子任务并行度多少、各 scanner 内部 worker pool 多大，
-// 实际运行的外部工具进程（naabu/nmap/nuclei/httpx/ffuf 等）总数 ≤ 此值。
-const maxConcurrentProcesses = 5
-
-var processSem = make(chan struct{}, maxConcurrentProcesses)
-
-// acquireProcessSlot 获取全局进程槽位，支持 context 取消
-func acquireProcessSlot(ctx context.Context) bool {
-	select {
-	case processSem <- struct{}{}:
-		return true
-	case <-ctx.Done():
-		return false
-	}
-}
-func releaseProcessSlot() { <-processSem }
 
 // runCommandContext executes a short-lived command while ensuring cancellation
 // terminates the whole process group before the command returns.
@@ -80,20 +65,44 @@ func (c *cappedBuffer) String() string {
 
 // CmdExecutor 统一子进程执行器
 type CmdExecutor struct {
-	binaryPath     string
+	binaryPath string
+	// tool 是 ToolConfigs 中的工具名，决定该工具是否以及如何经出口代理
+	tool           string
 	memoryLimitMB  int64
 	defaultTimeout time.Duration
 	// presetArgs 每次执行自动前置注入的固定参数（如 -duc 禁用自动更新检查）
 	presetArgs []string
+	// presetEnv 每次执行自动追加的环境变量
+	presetEnv []string
 }
 
 func NewCmdExecutor(binaryPath string, memoryLimitMB int64, defaultTimeout time.Duration) *CmdExecutor {
+	presetArgs, presetEnv := presetForBinary(binaryPath)
 	return &CmdExecutor{
 		binaryPath:     binaryPath,
+		tool:           binaryPath,
 		memoryLimitMB:  memoryLimitMB,
 		defaultTimeout: defaultTimeout,
-		presetArgs:     presetArgsForBinary(binaryPath),
+		presetArgs:     presetArgs,
+		presetEnv:      presetEnv,
 	}
+}
+
+// withEgress 为经出口代理工作的工具追加代理参数；无法经出口的工具与不可用的出口都返回错误，不启动工具。
+// 返回的清理函数须在工具退出后调用。
+func (e *CmdExecutor) withEgress(ctx context.Context, args []string) ([]string, func(), error) {
+	route := egress.FromContext(ctx)
+	if route == nil {
+		return args, func() {}, nil
+	}
+	if !route.Proxies(e.tool) {
+		return nil, nil, fmt.Errorf("%s 无法经扫描出口工作，已拒绝直连执行", e.tool)
+	}
+	if err := route.Check(ctx); err != nil {
+		return nil, nil, err
+	}
+	via, stop := route.Relay(ctx, e.tool)
+	return append(args, via.Args(e.tool)...), stop, nil
 }
 
 // withPresetArgs 将固定注入参数前置到调用方参数之前
@@ -255,6 +264,23 @@ func redactURLSecrets(raw string) string {
 	return parsed.String()
 }
 
+var outputSecrets = []struct {
+	pattern *regexp.Regexp
+	replace string
+}{
+	{regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://)[^/\s@]+@`), "${1}<redacted>@"},
+	{regexp.MustCompile(`(?i)(proxy-authorization:\s*(?:basic|bearer)\s+)\S+`), "${1}<redacted>"},
+}
+
+// redactOutput 隐去工具输出中的凭据。工具出错时可能回显自己的启动参数（其中的代理地址带节点密码），
+// 而 stderr 会被写进任务错误与日志。
+func redactOutput(text string) string {
+	for _, secret := range outputSecrets {
+		text = secret.pattern.ReplaceAllString(text, secret.replace)
+	}
+	return text
+}
+
 func shellQuote(value string) string {
 	if value == "" {
 		return "''"
@@ -270,14 +296,19 @@ func shellQuote(value string) string {
 func (e *CmdExecutor) Execute(ctx context.Context, args []string, opts ExecuteOpts) (*ExecuteResult, error) {
 	result := &ExecuteResult{LogFn: opts.LogFn}
 
-	// 全局信号量：限制并发外部进程数
-	if !acquireProcessSlot(ctx) {
+	release, err := toolSlots.acquire(ctx, e.memoryLimitMB)
+	if err != nil {
 		result.Stderr = "canceled while waiting for process slot"
-		return result, ctx.Err()
+		return result, err
 	}
-	defer releaseProcessSlot()
+	defer release()
 
-	args = e.withPresetArgs(args)
+	args, stopRelay, err := e.withEgress(ctx, e.withPresetArgs(args))
+	if err != nil {
+		result.Stderr = err.Error()
+		return result, err
+	}
+	defer stopRelay()
 
 	timeout := e.defaultTimeout
 	if opts.Timeout > 0 {
@@ -288,13 +319,10 @@ func (e *CmdExecutor) Execute(ctx context.Context, args []string, opts ExecuteOp
 	defer cancel()
 
 	cmd := exec.CommandContext(execCtx, e.binaryPath, args...)
-	setSysProcAttr(cmd)
 	if opts.WorkingDir != "" {
 		cmd.Dir = opts.WorkingDir
 	}
-	if len(opts.Env) > 0 {
-		cmd.Env = opts.Env
-	}
+	cmd.Env = toolEnv(opts.Env, e.memoryLimitMB, e.presetEnv...)
 
 	stdoutBuf := &cappedBuffer{maxBytes: maxOutputBytes}
 	stderrBuf := &cappedBuffer{maxBytes: maxOutputBytes}
@@ -302,7 +330,7 @@ func (e *CmdExecutor) Execute(ctx context.Context, args []string, opts ExecuteOp
 	cmd.Stderr = stderrBuf
 
 	startTime := time.Now()
-	err := cmd.Start()
+	err = startTool(cmd)
 	if err != nil {
 		result.Stderr = fmt.Sprintf("failed to start: %v", err)
 		return result, err
@@ -317,7 +345,7 @@ func (e *CmdExecutor) Execute(ctx context.Context, args []string, opts ExecuteOp
 		<-done
 		result.Duration = time.Since(startTime)
 		result.Stdout = stdoutBuf.String()
-		result.Stderr = stderrBuf.String()
+		result.Stderr = redactOutput(stderrBuf.String())
 		if stdoutBuf.truncated {
 			result.Stderr += fmt.Sprintf("\n[stdout truncated at %d bytes]", maxOutputBytes)
 		}
@@ -327,7 +355,7 @@ func (e *CmdExecutor) Execute(ctx context.Context, args []string, opts ExecuteOp
 		return result, fmt.Errorf("%s: timeout after %v: %w", e.binaryPath, timeout, context.DeadlineExceeded)
 	case err := <-done:
 		result.Stdout = stdoutBuf.String()
-		result.Stderr = stderrBuf.String()
+		result.Stderr = redactOutput(stderrBuf.String())
 		result.ExitCode = 0
 		if err != nil {
 			if exitErr, ok := err.(*exec.ExitError); ok {
@@ -342,18 +370,22 @@ func (e *CmdExecutor) Execute(ctx context.Context, args []string, opts ExecuteOp
 				logx.Infof("[%s] stdout truncated at %d bytes", e.binaryPath, maxOutputBytes)
 			}
 		}
-		return result, err
+		return result, explainExit(e.binaryPath, err)
 	}
 }
 
 func (e *CmdExecutor) StreamLines(ctx context.Context, args []string, handler func(line string) (bool, error), opts ExecuteOpts) error {
-	// 全局信号量：限制并发外部进程数
-	if !acquireProcessSlot(ctx) {
-		return ctx.Err()
+	release, err := toolSlots.acquire(ctx, e.memoryLimitMB)
+	if err != nil {
+		return err
 	}
-	defer releaseProcessSlot()
+	defer release()
 
-	args = e.withPresetArgs(args)
+	args, stopRelay, err := e.withEgress(ctx, e.withPresetArgs(args))
+	if err != nil {
+		return err
+	}
+	defer stopRelay()
 
 	timeout := e.defaultTimeout
 	if opts.Timeout > 0 {
@@ -364,13 +396,10 @@ func (e *CmdExecutor) StreamLines(ctx context.Context, args []string, handler fu
 	defer cancel()
 
 	cmd := exec.CommandContext(execCtx, e.binaryPath, args...)
-	setSysProcAttr(cmd)
 	if opts.WorkingDir != "" {
 		cmd.Dir = opts.WorkingDir
 	}
-	if len(opts.Env) > 0 {
-		cmd.Env = opts.Env
-	}
+	cmd.Env = toolEnv(opts.Env, e.memoryLimitMB, e.presetEnv...)
 
 	stdoutPipe, err := cmd.StdoutPipe()
 	if err != nil {
@@ -382,7 +411,7 @@ func (e *CmdExecutor) StreamLines(ctx context.Context, args []string, handler fu
 		return fmt.Errorf("stderr pipe: %w", err)
 	}
 
-	if err := cmd.Start(); err != nil {
+	if err := startTool(cmd); err != nil {
 		stdoutPipe.Close()
 		stderrPipe.Close()
 		return fmt.Errorf("start: %w", err)
@@ -396,12 +425,11 @@ func (e *CmdExecutor) StreamLines(ctx context.Context, args []string, handler fu
 
 	done := make(chan error, 1)
 	go func() {
-		var stderrBuf bytes.Buffer
-		_, _ = io.Copy(&stderrBuf, stderrPipe)
+		stderrBytes, _ := io.Copy(io.Discard, stderrPipe)
 		stderrPipe.Close()
 		err := cmd.Wait()
-		if err != nil && stderrBuf.Len() > 0 {
-			logx.Debugf("[%s] command failed with %d stderr bytes", e.binaryPath, stderrBuf.Len())
+		if err != nil && stderrBytes > 0 {
+			logx.Debugf("[%s] command failed with %d stderr bytes", e.binaryPath, stderrBytes)
 		}
 		done <- err
 	}()
@@ -435,10 +463,13 @@ func (e *CmdExecutor) StreamLines(ctx context.Context, args []string, handler fu
 		if err := execCtx.Err(); err != nil {
 			return err
 		}
-		return cmdErr
+		return explainExit(e.binaryPath, cmdErr)
 	}
 	return nil
 }
+
+// toolVersionTimeout 版本探测的上限：卡住的 `-version` 不能拖住健康检查调用方
+const toolVersionTimeout = 10 * time.Second
 
 func (e *CmdExecutor) CheckHealth() ToolHealth {
 	health := ToolHealth{Name: e.binaryPath}
@@ -453,8 +484,9 @@ func (e *CmdExecutor) CheckHealth() ToolHealth {
 	health.Available = true
 	health.Path = path
 
-	cmd := exec.Command(e.binaryPath, "-version")
-	output, err := cmd.CombinedOutput()
+	ctx, cancel := context.WithTimeout(context.Background(), toolVersionTimeout)
+	defer cancel()
+	output, err := runCommandContext(ctx, e.binaryPath, "-version")
 	if err != nil {
 		health.Version = "unknown"
 		return health

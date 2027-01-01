@@ -38,6 +38,7 @@ const (
 	ReasonPortThresholdExceeded = "port_threshold_exceeded"
 	ReasonScreenshotFailed      = "screenshot_failed"
 	ReasonPersistenceDegraded   = "result_persistence_degraded"
+	ReasonTargetTruncated       = "target_truncated"
 )
 
 const (
@@ -55,7 +56,7 @@ var knownReasonCodes = map[string]struct{}{
 	ReasonNoMatch: {}, ReasonNotHTTP: {}, ReasonUnconfirmed: {}, ReasonZeroCoverage: {}, ReasonNotApplicable: {},
 	ReasonTemplateUnavailable: {}, ReasonTemplateNoMatch: {},
 	ReasonTemplateInvalid: {}, ReasonPortThresholdExceeded: {},
-	ReasonScreenshotFailed: {}, ReasonPersistenceDegraded: {},
+	ReasonScreenshotFailed: {}, ReasonPersistenceDegraded: {}, ReasonTargetTruncated: {},
 }
 
 // Coverage records explicit execution outcomes. Succeeded means a defined,

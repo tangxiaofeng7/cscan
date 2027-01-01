@@ -12,8 +12,8 @@ import (
 	"github.com/zeromicro/go-zero/core/logx"
 )
 
-// MaxExpandIPs CIDR/Range 展开上限，防止 OOM
-const MaxExpandIPs = 2048
+// MaxExpandIPs CIDR/Range 展开上限，与端口扫描器的 MaxTargetCount 对齐，防止 OOM
+const MaxExpandIPs = MaxTargetCount
 
 // TargetType 目标类型
 type TargetType string
@@ -195,18 +195,23 @@ func (p *TargetParser) parseCIDR(raw string) *Target {
 	// 展开CIDR
 	var ips []string
 	count := 0
+	ones, bits := ipnet.Mask.Size()
+	total := uint64(1) << uint(bits-ones)
+	if bits-ones >= 64 {
+		total = ^uint64(0)
+	}
 	for ip := ipnet.IP.Mask(ipnet.Mask); ipnet.Contains(ip); incIPLocal(ip) {
 		count++
 		if count > MaxExpandIPs {
-			target.TruncatedCount = count - MaxExpandIPs
+			target.TruncatedCount = droppedCount(total, MaxExpandIPs)
 			logx.Errorf("TargetParser: CIDR range %s exceeded %d IPs, truncated %d IPs", raw, MaxExpandIPs, target.TruncatedCount)
 			break
 		}
 		ips = append(ips, ip.String())
 	}
 
-	// 移除网络地址和广播地址
-	if len(ips) > 2 {
+	// 移除网络地址和广播地址（截断时最后一项并非广播地址，保留）
+	if target.TruncatedCount == 0 && len(ips) > 2 {
 		ips = ips[1 : len(ips)-1]
 	}
 
@@ -261,13 +266,14 @@ func (p *TargetParser) parseIPRange(raw string) *Target {
 
 	// 展开IP范围
 	var ips []string
+	total := ipRangeSize(startIP, endIP)
 	ip := make(net.IP, len(startIP))
 	copy(ip, startIP)
 	count := 0
 	for ; !ip.Equal(endIP); incIPLocal(ip) {
 		count++
 		if count > MaxExpandIPs {
-			target.TruncatedCount = count - MaxExpandIPs
+			target.TruncatedCount = droppedCount(total, MaxExpandIPs)
 			logx.Errorf("TargetParser: IP range %s exceeded %d IPs, truncated %d IPs", raw, MaxExpandIPs, target.TruncatedCount)
 			break
 		}

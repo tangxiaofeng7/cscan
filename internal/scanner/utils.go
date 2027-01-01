@@ -1,8 +1,12 @@
 package scanner
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"math/big"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -12,10 +16,91 @@ import (
 	"github.com/zeromicro/go-zero/core/logx"
 )
 
+// TruncatedTarget 展开超限的目标。Dropped 为被丢弃的地址数，>0 表示该目标只被部分扫描
+type TruncatedTarget struct {
+	Raw     string
+	Kept    int
+	Dropped int
+}
+
 // TargetParseResult 目标解析结果
 type TargetParseResult struct {
 	WithPort    []*ParsedTarget // 带端口的目标（直接使用，跳过端口扫描）
 	WithoutPort []string        // 不带端口的目标（需要端口扫描）
+	Truncated   []TruncatedTarget
+}
+
+// MergeTargetParseResults 合并主目标与附加目标的解析结果；截断信息原样汇总
+func MergeTargetParseResults(results ...*TargetParseResult) *TargetParseResult {
+	merged := &TargetParseResult{
+		WithPort:    make([]*ParsedTarget, 0),
+		WithoutPort: make([]string, 0),
+	}
+	for _, r := range results {
+		if r == nil {
+			continue
+		}
+		merged.WithPort = append(merged.WithPort, r.WithPort...)
+		merged.WithoutPort = append(merged.WithoutPort, r.WithoutPort...)
+		merged.Truncated = append(merged.Truncated, r.Truncated...)
+	}
+	return merged
+}
+
+// TruncatedCount 被展开上限丢弃的地址总数
+func (r *TargetParseResult) TruncatedCount() int {
+	total := 0
+	for _, t := range r.Truncated {
+		total += t.Dropped
+	}
+	return total
+}
+
+// ParsePortScanTargets 解析主目标与附加目标并合并；附加目标只做无端口解析
+func ParsePortScanTargets(target string, extra []string) *TargetParseResult {
+	results := make([]*TargetParseResult, 0, len(extra)+1)
+	results = append(results, ParseTargetsForPortScan(target))
+	for _, t := range extra {
+		results = append(results, ParseTargetsForPortScan(t))
+	}
+	return MergeTargetParseResults(results...)
+}
+
+// LogTruncatedTargets 以 WARN 记录被截断的目标，返回丢弃的地址数
+func LogTruncatedTargets(logFn func(level, format string, args ...interface{}), parsed *TargetParseResult) int {
+	if parsed == nil {
+		return 0
+	}
+	for _, t := range parsed.Truncated {
+		logFn("WARN", "Target %s exceeds the expansion limit of %d addresses: %d kept, %d DROPPED and not scanned; split the range into smaller batches",
+			t.Raw, MaxTargetCount, t.Kept, t.Dropped)
+	}
+	return parsed.TruncatedCount()
+}
+
+// ApplyTruncation 把展开截断计入覆盖：丢弃的地址计入 Input 与 Skipped，完成态降为 PARTIAL
+func ApplyTruncation(diagnostic *ScanDiagnostic, dropped int) {
+	if diagnostic == nil || dropped == 0 {
+		return
+	}
+	diagnostic.Coverage.Input += dropped
+	diagnostic.Coverage.Skipped += dropped
+	if diagnostic.Status == PhaseComplete || diagnostic.Status == PhaseUncovered || diagnostic.Status == "" {
+		diagnostic.Status = PhasePartial
+	}
+	if !slices.Contains(diagnostic.WarningCodes, ReasonTargetTruncated) {
+		diagnostic.WarningCodes = append(diagnostic.WarningCodes, ReasonTargetTruncated)
+	}
+}
+
+// TruncationDiagnostic 仅含截断信息的覆盖记录，供没有自有诊断的扫描器附加
+func TruncationDiagnostic(phase string, attempted, dropped int) *ScanDiagnostic {
+	if dropped == 0 {
+		return nil
+	}
+	diagnostic := &ScanDiagnostic{Phase: phase, Coverage: Coverage{Input: attempted, Attempted: attempted, Succeeded: attempted}}
+	ApplyTruncation(diagnostic, dropped)
+	return diagnostic
 }
 
 // ParsedTarget 解析后的目标
@@ -74,17 +159,23 @@ func ParseTargetsForPortScan(target string) *TargetParseResult {
 			// 处理 CIDR 和 IP 范围
 			if strings.Contains(line, "/") {
 				if _, _, err := net.ParseCIDR(line); err == nil {
-					ips := expandCIDR(line)
+					ips, dropped := expandCIDR(line)
 					result.WithoutPort = append(result.WithoutPort, ips...)
+					if dropped > 0 {
+						result.Truncated = append(result.Truncated, TruncatedTarget{Raw: line, Kept: len(ips), Dropped: dropped})
+					}
 					continue
 				}
 			}
 			if strings.Contains(line, "-") && !containsDomainTLD(line) {
 				parts := strings.Split(line, "-")
 				if len(parts) == 2 && net.ParseIP(strings.TrimSpace(parts[0])) != nil {
-					ips := expandIPRange(line)
-					if len(ips) > 0 {
+					ips, dropped := expandIPRange(line)
+					if len(ips) > 0 || dropped > 0 {
 						result.WithoutPort = append(result.WithoutPort, ips...)
+						if dropped > 0 {
+							result.Truncated = append(result.Truncated, TruncatedTarget{Raw: line, Kept: len(ips), Dropped: dropped})
+						}
 						continue
 					}
 				}
@@ -98,17 +189,17 @@ func ParseTargetsForPortScan(target string) *TargetParseResult {
 
 // GenerateAssetsFromTargets 从用户输入的目标生成资产列表
 // 用于当用户只勾选部分扫描模块时，直接使用输入目标进行扫描
-// 域名无法解析到有效IPv4/IPv6地址时，该目标会被跳过
-func GenerateAssetsFromTargets(target string) []*Asset {
-	return generateAssetsFromTargetsWithResolver(target, &stdlibResolver{})
+// 域名无法解析到有效IPv4/IPv6地址时，该目标会被跳过；解析经 ctx 携带的任务出口发出
+func GenerateAssetsFromTargets(ctx context.Context, target string) []*Asset {
+	return generateAssetsFromTargetsWithResolver(ctx, target, &stdlibResolver{})
 }
 
 // GenerateAssetsFromTargetsWithoutDNS 从用户输入的目标生成资产列表，但不进行同步DNS解析
 func GenerateAssetsFromTargetsWithoutDNS(target string) []*Asset {
-	return generateAssetsFromTargetsWithResolver(target, nil)
+	return generateAssetsFromTargetsWithResolver(context.Background(), target, nil)
 }
 
-func generateAssetsFromTargetsWithResolver(target string, resolver dnsResolver) []*Asset {
+func generateAssetsFromTargetsWithResolver(ctx context.Context, target string, resolver dnsResolver) []*Asset {
 	var assets []*Asset
 
 	lines := strings.Split(target, "\n")
@@ -127,7 +218,7 @@ func generateAssetsFromTargetsWithResolver(target string, resolver dnsResolver) 
 
 		// 用户明确指定了协议或端口时，只生成对应的单个资产
 		if info.Protocol != "" || info.HasPort {
-			asset := buildAssetFromParsed(parseSingleTarget(info), category, resolver)
+			asset := buildAssetFromParsed(ctx, parseSingleTarget(info), category, resolver)
 			if asset == nil {
 				continue
 			}
@@ -144,7 +235,7 @@ func generateAssetsFromTargetsWithResolver(target string, resolver dnsResolver) 
 				Authority: info.Host,
 				Service:   "http",
 			}
-			asset = enrichAssetWithDNS(asset, resolver)
+			asset = enrichAssetWithDNS(ctx, asset, resolver)
 			// 域名目标DNS解析失败（无有效IP），跳过该目标
 			if asset == nil {
 				continue
@@ -190,7 +281,7 @@ func parseSingleTarget(info *utils.TargetInfo) *ParsedTarget {
 
 // buildAssetFromParsed 从 ParsedTarget 构建 Asset
 // 域名DNS解析失败时返回nil
-func buildAssetFromParsed(pt *ParsedTarget, category string, resolver dnsResolver) *Asset {
+func buildAssetFromParsed(ctx context.Context, pt *ParsedTarget, category string, resolver dnsResolver) *Asset {
 	asset := &Asset{
 		Host:     pt.Host,
 		Port:     pt.Port,
@@ -211,7 +302,7 @@ func buildAssetFromParsed(pt *ParsedTarget, category string, resolver dnsResolve
 		asset.Path = pt.Path
 	}
 
-	asset = enrichAssetWithDNS(asset, resolver)
+	asset = enrichAssetWithDNS(ctx, asset, resolver)
 	// 域名DNS解析失败，跳过该目标
 	if asset == nil {
 		return nil
@@ -220,12 +311,12 @@ func buildAssetFromParsed(pt *ParsedTarget, category string, resolver dnsResolve
 	return asset
 }
 
-func enrichAssetWithDNS(asset *Asset, resolver dnsResolver) *Asset {
+func enrichAssetWithDNS(ctx context.Context, asset *Asset, resolver dnsResolver) *Asset {
 	if asset == nil || asset.Host == "" || getCategory(asset.Host) != "domain" || resolver == nil {
 		return asset
 	}
 
-	resolved := resolveSingleDomainAsset(asset.Host, resolver)
+	resolved := resolveSingleDomainAsset(ctx, asset.Host, resolver)
 	if resolved == nil {
 		// 域名无法解析到有效IPv4/IPv6地址，返回nil让调用方跳过该目标
 		return nil
@@ -278,7 +369,7 @@ func parseTargets(target string) []string {
 		if strings.Contains(line, "/") {
 			// 检查是否是有效的CIDR（必须是IP地址格式）
 			if _, _, err := net.ParseCIDR(line); err == nil {
-				ips := expandCIDR(line)
+				ips, _ := expandCIDR(line)
 				targets = append(targets, ips...)
 				continue
 			}
@@ -291,7 +382,7 @@ func parseTargets(target string) []string {
 				startIP := net.ParseIP(strings.TrimSpace(parts[0]))
 				// 只有当起始部分是有效IP时才当作IP范围处理
 				if startIP != nil {
-					ips := expandIPRange(line)
+					ips, _ := expandIPRange(line)
 					if len(ips) > 0 {
 						targets = append(targets, ips...)
 						continue
@@ -322,43 +413,55 @@ func EstimatePortCount(portStr string) int {
 	return len(parsePorts(portStr))
 }
 
-// parsePorts 解析端口
-func parsePorts(portStr string) []int {
-	var ports []int
-	portStr = strings.TrimSpace(portStr)
+const maxPort = 65535
 
+// ValidatePorts 检查端口表达式中的数字是否超出上限，供提交任务时提示；预设名称不受影响。
+func ValidatePorts(portStr string) error {
+	for _, field := range strings.FieldsFunc(portStr, func(r rune) bool { return r < '0' || r > '9' }) {
+		if port, err := strconv.Atoi(field); err != nil || port > maxPort {
+			return fmt.Errorf("端口 %s 超出范围，应为 1 至 %d", field, maxPort)
+		}
+	}
+	return nil
+}
+
+// parsePorts 解析端口，去重并忽略超出 1-65535 的部分，保持填写顺序
+func parsePorts(portStr string) []int {
 	// 预定义端口集
-	if portStr == "top100" {
+	if portStr = strings.TrimSpace(portStr); portStr == "top100" {
 		return GetTop100Ports()
 	}
 	if portStr == "top1000" {
 		return GetTop1000Ports()
 	}
 
-	parts := strings.Split(portStr, ",")
-	for _, part := range parts {
-		part = strings.TrimSpace(part)
-		if strings.Contains(part, "-") {
-			// 端口范围
-			rangeParts := strings.Split(part, "-")
-			if len(rangeParts) == 2 {
-				start, _ := strconv.Atoi(rangeParts[0])
-				end, _ := strconv.Atoi(rangeParts[1])
-				if start <= 0 {
-					start = 1
-				}
-				for p := start; p <= end; p++ {
-					ports = append(ports, p)
-				}
-			}
-		} else {
-			// 单个端口
-			if p, err := strconv.Atoi(part); err == nil && p > 0 {
+	var ports []int
+	var seen [maxPort + 1]bool
+	for _, part := range strings.Split(portStr, ",") {
+		start, end, isRange := strings.Cut(strings.TrimSpace(part), "-")
+		if !isRange {
+			end = start
+		}
+		first, firstOK := portNumber(start)
+		last, lastOK := portNumber(end)
+		if !firstOK || !lastOK {
+			continue // 两端都须是数字，否则 "-1"、"abc-5" 会被当成从 1 开始的范围
+		}
+		// 先钳位再展开，避免超大上限耗尽内存
+		for p := max(first, 1); p <= min(last, maxPort); p++ {
+			if !seen[p] {
+				seen[p] = true
 				ports = append(ports, p)
 			}
 		}
 	}
 	return ports
+}
+
+// portNumber 解析端口数字；超出整数范围时返回最大整数，由 parsePorts 钳位
+func portNumber(s string) (int, bool) {
+	n, err := strconv.Atoi(s)
+	return n, err == nil || errors.Is(err, strconv.ErrRange)
 }
 
 // normalizeURL 规范化扫描目标 URL：补全 http:// 前缀并去除尾部斜杠
@@ -382,14 +485,21 @@ func getCategory(target string) string {
 	return "ipv6"
 }
 
-const MaxTargetCount = 2048
+// MaxTargetCount 单个 CIDR/IP 范围的展开上限。默认目标策略允许的最小 IPv4 掩码 /20 共 4096 个地址，
+// 上限与之对齐，保证通过校验的 IPv4 网段可被完整扫描；更大的网段会被截断并显式报告
+const MaxTargetCount = 4096
 
-// expandCIDR 展开CIDR
-func expandCIDR(cidr string) []string {
+// expandCIDR 展开CIDR，返回展开结果与因超限被丢弃的地址数
+func expandCIDR(cidr string) ([]string, int) {
 	var ips []string
 	_, ipnet, err := net.ParseCIDR(cidr)
 	if err != nil {
-		return ips
+		return ips, 0
+	}
+	ones, bits := ipnet.Mask.Size()
+	total := uint64(1) << uint(bits-ones)
+	if bits-ones >= 64 {
+		total = ^uint64(0)
 	}
 	count := 0
 	for ip := ipnet.IP.Mask(ipnet.Mask); ipnet.Contains(ip); {
@@ -402,12 +512,48 @@ func expandCIDR(cidr string) []string {
 			break
 		}
 	}
+	// 只有网段确实还有未展开的地址才算截断；恰好等于上限的网段（如 /20）完整保留
+	if uint64(count) < total {
+		return ips, droppedCount(total, len(ips))
+	}
 
 	// 移除网络地址和广播地址
 	if len(ips) > 2 {
 		ips = ips[1 : len(ips)-1]
 	}
-	return ips
+	return ips, 0
+}
+
+// maxDroppedReport 丢弃地址数的报告上限：覆盖记录按 int 累加，超出 2^31 的网段（如 IPv6 /64）按上限计
+const maxDroppedReport = 1 << 31
+
+// droppedCount 总地址数减去保留数；超出报告上限时按上限计
+func droppedCount(total uint64, kept int) int {
+	if total <= uint64(kept) {
+		return 0
+	}
+	dropped := total - uint64(kept)
+	if dropped > maxDroppedReport {
+		return maxDroppedReport
+	}
+	return int(dropped)
+}
+
+// ipRangeSize 计算 IP 范围内的地址总数（含首尾）；start > end 时返回 0
+func ipRangeSize(start, end net.IP) uint64 {
+	if start == nil || end == nil {
+		return 0
+	}
+	startBig := new(big.Int).SetBytes(start.To16())
+	endBig := new(big.Int).SetBytes(end.To16())
+	if startBig.Cmp(endBig) > 0 {
+		return 0
+	}
+	dist := new(big.Int).Sub(endBig, startBig)
+	if !dist.IsUint64() {
+		return ^uint64(0)
+	}
+	return dist.Uint64() + 1
 }
 
 // incIP IP自增, 如果溢出(达到 255.255.255.255 或 IPv6最大值)则返回 true
@@ -421,23 +567,25 @@ func incIP(ip net.IP) bool {
 	return true
 }
 
-// expandIPRange 展开IP范围
-// 加上限保护防止 OOM（参照 expandCIDR 的 MaxTargetCount 限制）
-func expandIPRange(ipRange string) []string {
+// expandIPRange 展开IP范围，返回展开结果与因超限被丢弃的地址数
+func expandIPRange(ipRange string) ([]string, int) {
 	var ips []string
 	parts := strings.Split(ipRange, "-")
 	if len(parts) != 2 {
-		return ips
+		return ips, 0
 	}
 
 	startIP := net.ParseIP(strings.TrimSpace(parts[0]))
 	endIP := net.ParseIP(strings.TrimSpace(parts[1]))
 	if startIP == nil || endIP == nil {
-		return ips
+		return ips, 0
 	}
+	total := ipRangeSize(startIP, endIP)
 
+	// 循环会原地递增 ip，先复制，保住起始地址用于计算总数
+	ip := append(net.IP(nil), startIP...)
 	count := 0
-	for ip := startIP; !ip.Equal(endIP); {
+	for !ip.Equal(endIP) {
 		count++
 		if count > MaxTargetCount {
 			logx.Errorf("expandIPRange: range %s exceeded MaxTargetCount %d, truncating", ipRange, MaxTargetCount)
@@ -453,7 +601,7 @@ func expandIPRange(ipRange string) []string {
 		ips = append(ips, endIP.String())
 	}
 
-	return ips
+	return ips, droppedCount(total, len(ips))
 }
 
 // ValidateIPList 验证逗号分隔的 IP/CIDR 列表
@@ -495,11 +643,36 @@ func ValidateIPList(s string) error {
 	return nil
 }
 
+// ValidatePositionalTargets rejects targets that a scanner CLI would parse as an option.
+// nmap, masscan and dnsx receive targets after their flags, so a leading '-' turns a
+// target into an option of a process that may run with raw-socket privileges.
+func ValidatePositionalTargets(targets []string) error {
+	for _, target := range targets {
+		if strings.HasPrefix(strings.TrimSpace(target), "-") {
+			return fmt.Errorf("target %q would be parsed as a command-line option", target)
+		}
+	}
+	return nil
+}
+
 // ValidateNmapArgs 验证 nmap 额外参数，防止参数注入
 // 只允许已知安全前缀的参数，拒绝含 --script、-i、-o、--data-dir 等危险参数
 func ValidateNmapArgs(args string) error {
 	if args == "" {
 		return nil
+	}
+
+	// Flags that consume the following token as their value. A bare token anywhere
+	// else is a positional host and would add an out-of-scope target.
+	valueFlags := map[string]bool{
+		"-p": true, "--top-ports": true, "--version-intensity": true,
+		"--min-rate": true, "--max-rate": true,
+		"--min-parallelism": true, "--max-parallelism": true,
+		"--min-hostgroup": true, "--max-hostgroup": true, "--host-timeout": true,
+		"--max-rtt-timeout": true, "--min-rtt-timeout": true, "--initial-rtt-timeout": true,
+		"--scan-delay": true, "--max-scan-delay": true,
+		"--mtu": true, "-g": true, "--source-port": true,
+		"--data-length": true, "--ip-options": true, "--ttl": true, "--spoof-mac": true,
 	}
 
 	// 危险参数前缀黑名单（不区分大小写，作为防御深度）
@@ -535,10 +708,16 @@ func ValidateNmapArgs(args string) error {
 	}
 
 	tokens := strings.Fields(args)
+	expectValue := false
 	for _, token := range tokens {
 		if !strings.HasPrefix(token, "-") {
-			continue // 非参数（值），跳过
+			if !expectValue {
+				return fmt.Errorf("nmap args contains unexpected positional token %q", token)
+			}
+			expectValue = false
+			continue
 		}
+		expectValue = false
 		// 提取 flag 部分（去掉 =value 后缀）
 		flagPart := token
 		if idx := strings.Index(token, "="); idx >= 0 {
@@ -573,6 +752,9 @@ func ValidateNmapArgs(args string) error {
 			if !allowedFlags[alt] {
 				return fmt.Errorf("nmap args contains disallowed flag %q (not in whitelist)", token)
 			}
+			expectValue = valueFlags[alt]
+		} else {
+			expectValue = valueFlags[flagPart]
 		}
 	}
 
@@ -717,9 +899,9 @@ func IsHTTPService(service string, port int) bool {
 	serviceLower := strings.ToLower(service)
 
 	// 1. 优先使用全局HTTP服务检查器（从数据库加载的配置）
-	if globalHttpServiceChecker != nil {
+	if checker := GetHttpServiceChecker(); checker != nil {
 		// 使用综合判断方法（同时检查服务名称和端口）
-		return globalHttpServiceChecker.CheckIsHttp(serviceLower, port)
+		return checker.CheckIsHttp(serviceLower, port)
 	}
 
 	// 2. 回退到默认规则：根据服务名称判断

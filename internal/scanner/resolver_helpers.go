@@ -2,26 +2,30 @@ package scanner
 
 import (
 	"bufio"
+	"context"
 	"net"
 	"strings"
+
+	"cscan/internal/egress"
+	"cscan/pkg/geolocation"
 )
 
 // dnsResolver DNS 解析器接口 - 消除重复代码
 type dnsResolver interface {
-	resolve(domain string) ([]net.IP, error)
+	resolve(ctx context.Context, domain string) ([]net.IP, error)
 }
 
 // stdlibResolver 使用标准库的解析器
 type stdlibResolver struct{}
 
-func (r *stdlibResolver) resolve(domain string) ([]net.IP, error) {
-	return net.LookupIP(domain)
+func (r *stdlibResolver) resolve(ctx context.Context, domain string) ([]net.IP, error) {
+	return egress.LookupIP(ctx, domain)
 }
 
 // resolveSingleDomainAsset 解析单个域名，返回带 IP 信息的资产
 // 所有 IP 都是回环地址时返回 nil（防止扫描本地服务）
-func resolveSingleDomainAsset(domain string, resolver dnsResolver) *Asset {
-	ips, err := resolver.resolve(domain)
+func resolveSingleDomainAsset(ctx context.Context, domain string, resolver dnsResolver) *Asset {
+	ips, err := resolver.resolve(ctx, domain)
 	if err != nil || len(ips) == 0 {
 		return nil
 	}
@@ -56,11 +60,26 @@ func resolveSingleDomainAsset(domain string, resolver dnsResolver) *Asset {
 		}
 	}
 
-	if cname, err := net.LookupCNAME(domain); err == nil && cname != domain+"." {
+	if cname, err := egress.LookupCNAME(ctx, domain); err == nil && cname != domain+"." {
 		asset.CName = strings.TrimSuffix(cname, ".")
 	}
 
 	return asset
+}
+
+// fillResolvedIPs 经任务出口解析域名资产并补齐缺失的 IP（含地理位置）；无法解析或已有 IP 时保持原样。
+func fillResolvedIPs(ctx context.Context, asset *Asset) {
+	if asset == nil || getCategory(asset.Host) != "domain" || len(asset.IPV4) > 0 || len(asset.IPV6) > 0 {
+		return
+	}
+	ips, err := egress.LookupIP(ctx, asset.Host)
+	if err != nil {
+		return
+	}
+	ipLocator := geolocation.NewIPLocator()
+	for _, ip := range ips {
+		appendIPInfo(asset, ip.String(), ipLocator)
+	}
 }
 
 // newLineScanner 创建一个带扩容缓冲的行扫描器，用于解析 CLI 的 JSON 行输出

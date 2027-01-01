@@ -106,8 +106,8 @@ type Asset struct {
 	ContentWords  int64  `json:"contentWords,omitempty"`  // 响应单词数
 	ContentLines  int64  `json:"contentLines,omitempty"`  // 响应行数
 	Duration      int64  `json:"duration,omitempty"`      // 请求耗时(ms)
-	RequestRaw    string `json:"requestRaw,omitempty"`    // HTTP请求原文（AI研判用）
-	ResponseRaw   string `json:"responseRaw,omitempty"`   // HTTP响应原文（AI研判用）
+	RequestRaw    string `json:"requestRaw,omitempty"`    // HTTP请求原文
+	ResponseRaw   string `json:"responseRaw,omitempty"`   // HTTP响应原文
 	// 子域接管检测字段
 	TakeoverRisk    bool   `json:"takeoverRisk,omitempty"`    // 是否存在接管风险
 	TakeoverService string `json:"takeoverService,omitempty"` // 可接管的服务

@@ -20,3 +20,7 @@ func killProcessTree(cmd *exec.Cmd) {
 	}
 	_ = exec.Command("taskkill", "/F", "/T", "/PID", strconv.Itoa(cmd.Process.Pid)).Run()
 }
+
+func preferOOMKill(int) {}
+
+func killedBySystem(error) bool { return false }
