@@ -1,18 +1,14 @@
-// Run after node build.mjs. Pass the exact production origin to also verify live files.
+// Run after node build.mjs. Vercel publishes the full console (web/dist), not this
+// demo, so the checks below only cover the local demo bundle.
 import { strict as assert } from 'node:assert'
 import { readFileSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { setTimeout as delay } from 'node:timers/promises'
 
-const origin = 'https://cscan-site.txf7.cn/'
+// Placeholder base for resolving relative asset references; never fetched.
+const origin = 'https://cscan-demo.invalid/'
 const root = fileURLToPath(new URL('.', import.meta.url))
 const dist = join(root, 'dist')
-const args = process.argv.slice(2)
-if (args.length && (args.length !== 1 || args[0] !== origin)) {
-  console.error('Usage: node demo/check.mjs [' + origin + ']')
-  process.exit(2)
-}
 
 function list(dir, prefix = '') {
   return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
@@ -46,16 +42,6 @@ function csp(value, source) {
     .filter((rule) => /^connect-src(?:\s|$)/i.test(rule))
   assert(rules.length === 1 && /^connect-src\s+'none'$/i.test(rules[0]), source + " must set connect-src 'none'")
 }
-
-const config = JSON.parse(readFileSync(join(root, '../vercel.json'), 'utf8'))
-assert.equal(config.outputDirectory, 'demo/dist')
-assert.equal(config.buildCommand, 'node demo/build.mjs')
-const policies =
-  config.headers
-    ?.filter((rule) => rule.source === '/(.*)')
-    .flatMap((rule) => rule.headers.filter((h) => h.key.toLowerCase() === 'content-security-policy')) || []
-assert(policies.length > 0, 'Missing site-wide CSP in vercel.json')
-for (const header of policies) csp(header.value, 'vercel.json')
 
 const referenced = new Set()
 function resource(value, source) {
@@ -144,29 +130,4 @@ for (const name of scripts) {
       )
   }
 }
-console.log('PASS local: ' + files.size + ' files, ' + scripts.length + ' demo sources, local assets and both CSPs')
-
-async function compare(path) {
-  const url = path === 'index.html' ? origin : origin + path
-  for (let attempt = 0; attempt < 3; attempt++) {
-    try {
-      const response = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(12000) })
-      if (response.status !== 200) throw new Error('HTTP ' + response.status)
-      if (path === 'index.html') csp(response.headers.get('content-security-policy') || '', url)
-      const remote = Buffer.from(await response.arrayBuffer())
-      if (!remote.equals(files.get(path))) throw new Error('content mismatch')
-      console.log('PASS ' + url)
-      return
-    } catch (err) {
-      if (attempt === 2) {
-        process.exitCode = 1
-        console.error('FAIL ' + url + ' ' + (err.cause?.message || err.message))
-      } else await delay(600 * (attempt + 1))
-    }
-  }
-}
-if (args.length) {
-  const paths = [...files.keys()]
-  for (let i = 0; i < paths.length; i += 4) await Promise.all(paths.slice(i, i + 4).map(compare))
-  if (!process.exitCode) console.log('PASS live: ' + paths.length + ' public files match byte for byte')
-}
+console.log('PASS local: ' + files.size + ' files, ' + scripts.length + ' demo sources, local assets and CSP')

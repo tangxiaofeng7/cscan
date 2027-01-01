@@ -1,22 +1,22 @@
 # CSCAN 纯前端演示
 
-[在线演示](https://cscan-site.txf7.cn/) 打开后直接进入工作台。任务、资产、报告、定时计划、节点和 MCP 页面使用内存中的示例数据。新建任务只播放预设进度，完成后可预览和下载示例报告。刷新页面会重置数据，语言、主题和间距偏好保留在当前浏览器。
+在本地打开后直接进入工作台。任务、资产、报告、定时计划、节点和 MCP 页面使用内存中的示例数据。新建任务只播放预设进度，完成后可预览和下载示例报告。刷新页面会重置数据，语言、主题和间距偏好保留在当前浏览器。
 
 ## Vercel 发布
 
-项目 `cscan-site` 连接 `tangxiaofeng7/cscan`。Vercel 在收到 `main` 的推送后构建演示，成功后自动更新生产域名。首次推送须包含 `web/demo/` 和 `web/vercel.json`。
+项目 `cscan-site` 连接 `tangxiaofeng7/cscan`。Vercel 在收到 `main` 的推送后构建**正式控制台**（`npm run build` → `web/dist`），成功后自动更新生产域名；本演示仅供本地预览，不发布到 Vercel。
 
 | 项目设置 | 值 |
 | --- | --- |
 | Root Directory | `web` |
-| Include files outside the Root Directory | 开启，构建需要仓库根目录的 `VERSION` 和 `LICENSE` |
+| Include files outside the Root Directory | 开启，构建需要仓库根目录的 `VERSION` |
 | Framework Preset | Other |
 | Node.js | 24.x |
 | Install Command | 由 [vercel.json](../vercel.json) 设置，使用现有 `package-lock.json` |
-| Build Command | `node demo/build.mjs` |
-| Output Directory | `demo/dist` |
+| Build Command | `npm run build` |
+| Output Directory | `dist` |
 
-无需后端地址、数据库或密钥。Vercel 只发布演示构建目录。普通应用仍通过 `npm run build` 输出到 `web/dist`，两个构建入口相互独立。
+[vercel.json](../vercel.json) 同时为 history 路由提供 `index.html` 回退。接入后端前，`/api/` 与 `/static/` 请求直接返回 502，页面会提示服务暂时不可用；需要接入时，把这两条 `routes` 规则改为指向后端的 `dest` 即可。两个构建入口相互独立：演示仍通过 `node demo/build.mjs` 输出到 `web/demo/dist`。
 
 ## 本地验证
 
@@ -31,13 +31,7 @@ python -m http.server 51642 --bind 127.0.0.1 --directory demo/dist
 
 打开 [本地工作台](http://127.0.0.1:51642/)。可点击风险指标卡，创建示例任务并查看报告，或模拟暂停节点后返回工作台核对在线数。
 
-构建会执行 [check.mjs](check.mjs)，核对产物清单、版本号、静态资源引用、常见网络调用和两处内容安全策略。页面和响应头均使用 `connect-src 'none'`。线上部署显示 Ready 后，在同一提交的 `web` 目录运行以下命令，检查生产域名的响应头并逐字节比对静态文件。
-
-```sh
-node demo/check.mjs https://cscan-site.txf7.cn/
-```
-
-如需回退，在 Vercel 的 Deployments 中选择上一次正常的生产部署执行回滚。修复后再恢复生产域名的自动分配。
+构建会执行 [check.mjs](check.mjs)，核对产物清单、版本号、静态资源引用、常见网络调用和页面内容安全策略。页面使用 `connect-src 'none'`，不发起任何网络请求。
 
 ## 跟随界面更新
 
