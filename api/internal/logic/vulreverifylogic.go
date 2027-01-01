@@ -103,7 +103,6 @@ func (l *VulReverifyLogic) VulReverify(req *types.VulReverifyReq) (*types.VulRev
 			continue
 		}
 
-		// 先下发任务到队列；成功后再标记"复验中"，避免下发失败时前端卡在"复验中"
 		taskId := uuid.New().String()
 		cfg := map[string]interface{}{
 			"taskType":    "vuln_reverify",
@@ -132,15 +131,19 @@ func (l *VulReverifyLogic) VulReverify(req *types.VulReverifyReq) (*types.VulRev
 			Priority:   scheduler.PriorityHigh,
 			CreateTime: time.Now().Local().Format("2006-01-02 15:04:05"),
 		}
-		if pErr := l.svcCtx.Scheduler.PushTask(l.ctx, task); pErr != nil {
-			l.Logger.Errorf("[VulReverify] PushTask for vuln %s failed: %v", id, pErr)
+		if err := vulModel.MarkReverifyStarted(l.ctx, v, taskId, reviewer); err != nil {
+			l.Logger.Errorf("[VulReverify] cannot reserve receipt: %T", err)
 			continue
 		}
-
-		// 任务已入队，标记漏洞为"复验中"（前端立即展示）
-		if sErr := vulModel.MarkReverifyStarted(l.ctx, id, reviewer); sErr != nil {
-			l.Logger.Errorf("[VulReverify] MarkReverifyStarted %s failed (task dispatched): %v", id, sErr)
-			// 不阻断：worker 复测完成回传时仍会置为 done
+		if pErr := l.svcCtx.Scheduler.PushTask(l.ctx, task); pErr != nil {
+			l.Logger.Errorf("[VulReverify] queue write failed: %T", pErr)
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(l.ctx), 5*time.Second)
+			err := vulModel.FailPendingReverify(cleanup, v.Id, taskId)
+			cancel()
+			if err != nil {
+				l.Logger.Errorf("[VulReverify] cannot close pending receipt: %T", err)
+			}
+			continue
 		}
 
 		taskIds = append(taskIds, taskId)

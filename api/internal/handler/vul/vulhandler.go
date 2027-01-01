@@ -4,6 +4,7 @@ import (
 	"net/http"
 
 	"cscan/api/internal/logic"
+	"cscan/api/internal/middleware"
 	"cscan/api/internal/svc"
 	"cscan/api/internal/types"
 	"cscan/pkg/response"
@@ -17,7 +18,7 @@ func VulListHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.VulListReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -36,7 +37,7 @@ func VulDetailHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.VulDetailReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 		if req.Id == "" {
@@ -58,8 +59,8 @@ func VulDetailHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 func VulDeleteHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.VulDeleteReq
-		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+		if !middleware.ReadRecordChange(w, r, &req) {
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 		if req.Id == "" {
@@ -81,8 +82,8 @@ func VulDeleteHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 func VulBatchDeleteHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.VulBatchDeleteReq
-		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+		if !middleware.ReadRecordChange(w, r, &req) {
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 		if len(req.Ids) == 0 {
@@ -102,22 +103,21 @@ func VulBatchDeleteHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 
 // VulClearHandler 清空漏洞
 func VulClearHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		l := logic.NewVulLogic(r.Context(), svcCtx)
-		resp, err := l.VulClear()
-		if err != nil {
-			response.Error(w, err)
-			return
-		}
-		httpx.OkJson(w, resp)
-	}
+	return logic.GlobalClearHandler(svcCtx, "vul")
 }
 
 // VulStatHandler 漏洞统计
 func VulStatHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		var req types.VulListReq
+		if r.ContentLength != 0 {
+			if err := httpx.Parse(r, &req); err != nil {
+				response.ParamError(w, "请求参数格式错误")
+				return
+			}
+		}
 		l := logic.NewVulStatLogic(r.Context(), svcCtx)
-		resp, err := l.VulStat()
+		resp, err := l.VulStat(&req)
 		if err != nil {
 			response.Error(w, err)
 			return
@@ -130,8 +130,8 @@ func VulStatHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 func VulUpdateStatusHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.VulUpdateStatusReq
-		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+		if !middleware.ReadRecordChange(w, r, &req) {
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 		if len(req.Ids) == 0 {

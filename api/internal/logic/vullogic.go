@@ -2,17 +2,20 @@ package logic
 
 import (
 	"context"
+	"fmt"
 	"regexp"
-	"strconv"
 	"strings"
 	"time"
 
+	"cscan/api/internal/middleware"
 	"cscan/api/internal/svc"
 	"cscan/api/internal/types"
 	"cscan/internal/model"
+	"cscan/pkg/xerr"
 
 	"github.com/zeromicro/go-zero/core/logx"
 	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/bson/primitive"
 )
 
 type VulListLogic struct {
@@ -29,11 +32,37 @@ func NewVulListLogic(ctx context.Context, svcCtx *svc.ServiceContext) *VulListLo
 	}
 }
 
-func (l *VulListLogic) VulList(req *types.VulListReq) (resp *types.VulListResp, err error) {
-	// 构建查询条件
+// 复验标签由执行状态、结论和待核实标志共同决定。旧记录可能缺少这些字段。
+func vulReverifyFilter(value string) (bson.M, error) {
+	idle := bson.M{"reverify_status": bson.M{"$in": bson.A{nil, model.ReverifyStatusIdle}}, "verify_pending": bson.M{"$ne": true}}
+	running := bson.M{"reverify_status": model.ReverifyStatusReverifying}
+	confirmed := bson.M{"reverify_status": model.ReverifyStatusDone, "verify_pending": bson.M{"$ne": true}}
+	switch value {
+	case "idle":
+		return idle, nil
+	case model.ReverifyStatusReverifying:
+		return running, nil
+	case model.ReverifyConclusionFixed, model.ReverifyConclusionStillVuln:
+		confirmed["reverify_conclusion"] = value
+		return confirmed, nil
+	case model.ReverifyConclusionUnreachable, model.ReverifyConclusionReachableUntested:
+		return bson.M{"reverify_conclusion": value, "$nor": bson.A{idle, running}}, nil
+	case "pending", model.ReverifyConclusionInconclusive:
+		confirmed["reverify_conclusion"] = bson.M{"$in": bson.A{model.ReverifyConclusionFixed, model.ReverifyConclusionStillVuln}}
+		exclude := bson.A{idle, running, confirmed}
+		if value == model.ReverifyConclusionInconclusive {
+			exclude = append(exclude, bson.M{"reverify_conclusion": bson.M{"$in": bson.A{model.ReverifyConclusionUnreachable, model.ReverifyConclusionReachableUntested}}})
+		}
+		return bson.M{"$nor": exclude}, nil
+	default:
+		return nil, xerr.NewParamError("复验状态无效")
+	}
+}
+
+// vulListFilter 同时用于表格、统计与分页导出。
+func vulListFilter(req *types.VulListReq) (bson.M, error) {
 	filter := bson.M{}
-	// 如果提供了通用 Query 且未显式指定 Authority/Host，则按多个字段模糊匹配
-	if req.Query != "" && req.Authority == "" && req.Host == "" {
+	if req.Query != "" {
 		q := regexp.QuoteMeta(req.Query)
 		filter["$or"] = []bson.M{
 			{"authority": bson.M{"$regex": q, "$options": "i"}},
@@ -43,7 +72,9 @@ func (l *VulListLogic) VulList(req *types.VulListReq) (resp *types.VulListResp, 
 			{"vul_name": bson.M{"$regex": q, "$options": "i"}},
 		}
 	}
-	if req.Authority != "" {
+	if req.Timeline && req.Authority != "" {
+		filter["authority"] = req.Authority
+	} else if req.Authority != "" {
 		authQuery := req.Authority
 		if strings.HasPrefix(authQuery, "http://") {
 			authQuery = strings.TrimPrefix(authQuery, "http://")
@@ -54,7 +85,7 @@ func (l *VulListLogic) VulList(req *types.VulListReq) (resp *types.VulListResp, 
 		filter["authority"] = bson.M{"$regex": authQuery, "$options": "i"}
 	}
 	if req.Severity != "" {
-		filter["severity"] = req.Severity
+		filter["$expr"] = bson.M{"$eq": bson.A{model.NormalizedVulSeverityExpr(), model.NormalizeVulSeverity(req.Severity)}}
 	}
 	if req.Source != "" {
 		filter["source"] = req.Source
@@ -66,23 +97,49 @@ func (l *VulListLogic) VulList(req *types.VulListReq) (resp *types.VulListResp, 
 	if req.TargetId != "" {
 		targetType, targetValue, decodeErr := model.DecodeTargetID(req.TargetId)
 		if decodeErr != nil {
-			return nil, decodeErr
+			return nil, xerr.NewParamError("目标编号无效")
 		}
 		appendBSONAndCondition(filter, bson.M{"host": hostFilterForTarget(targetType, targetValue)})
 	}
-	if req.Port > 0 {
+	if req.Port > 0 || (req.Timeline && req.Host != "") {
 		filter["port"] = req.Port
 	}
 	// Phase 5: 敏感信息/敏感目录页面通过下列 3 个字段做服务端固定过滤。
 	if req.IsRisk != nil {
-		filter["is_risk"] = *req.IsRisk
+		if *req.IsRisk {
+			filter["is_risk"] = true
+		} else {
+			filter["is_risk"] = bson.M{"$ne": true}
+		}
 	}
 	if req.RiskSource != "" {
 		filter["risk_source"] = req.RiskSource
 	}
 	// T1.3: 按生命周期状态过滤（不传时行为不变）
-	if req.Status != "" {
-		filter["status"] = req.Status
+	if req.Status == model.VulStatusOpen {
+		// 与工作台口径一致，缺失状态或未明确处置的记录均需处理。
+		filter["status"] = bson.M{"$nin": []string{model.VulStatusFixed, model.VulStatusIgnored, model.VulStatusFalsePositive}}
+	}
+	if req.Status == model.VulStatusFixed || req.Status == "marked_fixed" {
+		filter["status"] = model.VulStatusFixed
+		appendBSONAndCondition(filter, bson.M{"$expr": bson.M{"$eq": bson.A{model.MarkedFixedExpr(), req.Status == "marked_fixed"}}})
+	} else if req.Status != "" {
+		appendBSONAndCondition(filter, bson.M{"$expr": bson.M{"$eq": bson.A{model.EffectiveVulStatusExpr(time.Now()), req.Status}}})
+	}
+	// “复验无结论”包含目标不可达、未执行和无法判定，兼容缺少 verify_pending 的早期记录。
+	reviews := []string{req.ReverifyStatus}
+	if req.VerifyPending {
+		reviews = append(reviews, "pending")
+	}
+	for _, review := range reviews {
+		if review == "" {
+			continue
+		}
+		condition, err := vulReverifyFilter(review)
+		if err != nil {
+			return nil, err
+		}
+		appendBSONAndCondition(filter, condition)
 	}
 	// T4.3: 快速筛选——"🆕 新发现"：first_seen_time 在窗口内（口径与 dashboard/changes 的 riskNewInWindow 一致，默认 7 天）
 	if req.IsNew {
@@ -93,9 +150,8 @@ func (l *VulListLogic) VulList(req *types.VulListReq) (resp *types.VulListResp, 
 		cutoff := time.Now().AddDate(0, 0, -days)
 		filter["first_seen_time"] = bson.M{"$gte": cutoff}
 	}
-	// T4.3: 快速筛选——"待确认"：目标不可达、待复验确认
-	if req.VerifyPending {
-		filter["verify_pending"] = true
+	if req.CriticalOrHigh {
+		appendBSONAndCondition(filter, bson.M{"$expr": bson.M{"$in": bson.A{model.NormalizedVulSeverityExpr(), bson.A{"critical", "high"}}}})
 	}
 	if req.HighRiskOnly {
 		appendBSONAndCondition(filter, bson.M{"$or": highRiskVulnerabilityClause()})
@@ -109,16 +165,27 @@ func (l *VulListLogic) VulList(req *types.VulListReq) (resp *types.VulListResp, 
 			escaped := regexp.QuoteMeta(kw)
 			orClauses = append(orClauses,
 				bson.M{"vul_name": bson.M{"$regex": escaped, "$options": "i"}},
-				bson.M{"tags": kw},
+				bson.M{"tags": bson.M{"$regex": escaped, "$options": "i"}},
 			)
 		}
 		if len(orClauses) > 0 {
-			// 与已有 $or（通用 Query 模糊）冲突时后者优先，避免语义错乱：
-			// 已有 Query 时不再叠加 keyword $or，让调用方二选一。
-			if _, exists := filter["$or"]; !exists {
-				filter["$or"] = orClauses
-			}
+			appendBSONAndCondition(filter, bson.M{"$or": orClauses})
 		}
+	}
+	return filter, nil
+}
+
+func displayVulStatus(status string) string {
+	if status == model.VulStatusFixed || status == model.VulStatusIgnored {
+		return status
+	}
+	return model.VulStatusOpen
+}
+
+func (l *VulListLogic) VulList(req *types.VulListReq) (resp *types.VulListResp, err error) {
+	filter, err := vulListFilter(req)
+	if err != nil {
+		return nil, err
 	}
 
 	var total int64
@@ -152,7 +219,7 @@ func (l *VulListLogic) VulList(req *types.VulListReq) (resp *types.VulListResp, 
 			Url:              v.Url,
 			PocFile:          v.PocFile,
 			Source:           v.Source,
-			Severity:         v.Severity,
+			Severity:         model.NormalizeVulSeverity(v.Severity),
 			Result:           v.Result,
 			VulName:          v.VulName,
 			Tags:             v.Tags,
@@ -162,7 +229,9 @@ func (l *VulListLogic) VulList(req *types.VulListReq) (resp *types.VulListResp, 
 			MatcherName:      v.MatcherName,
 			ExtractedResults: v.ExtractedResults,
 			// T1.3: 状态字段
-			Status:         v.Status,
+			Status:         model.EffectiveVulStatus(&v, time.Now()),
+			Disposition:    v.Disposition,
+			VerifyPending:  v.VerifyPending,
 			FixedAt:        formatTimeIfNotZero(v.FixedAt),
 			LastVerifiedAt: formatTimeIfNotZero(v.LastVerifiedAt),
 			// 单条复验状态与结论
@@ -179,6 +248,16 @@ func (l *VulListLogic) VulList(req *types.VulListReq) (resp *types.VulListResp, 
 		if !v.LastSeenTime.IsZero() {
 			vul.LastSeenTime = v.LastSeenTime.Local().Format("2006-01-02 15:04:05")
 		}
+		if req.Timeline {
+			for _, event := range v.ResolutionEvents {
+				if event.At.IsZero() || event.Status == "" {
+					continue
+				}
+				vul.ResolutionEvents = append(vul.ResolutionEvents, types.RiskTimelineEvent{
+					Status: event.Status, At: event.At.Local().Format(time.DateTime),
+				})
+			}
+		}
 		list = append(list, vul)
 	}
 
@@ -190,24 +269,6 @@ func (l *VulListLogic) VulList(req *types.VulListReq) (resp *types.VulListResp, 
 		Total:    int(total),
 		List:     list,
 	}, nil
-}
-
-// severityRank 将严重度字符串映射为可排序等级（T4.3）
-func severityRank(s string) int {
-	switch s {
-	case "critical":
-		return 5
-	case "high":
-		return 4
-	case "medium":
-		return 3
-	case "low":
-		return 2
-	case "info":
-		return 1
-	default:
-		return 0
-	}
 }
 
 // VulLogic 漏洞管理逻辑
@@ -225,36 +286,48 @@ func NewVulLogic(ctx context.Context, svcCtx *svc.ServiceContext) *VulLogic {
 	}
 }
 
-func (l *VulLogic) VulDelete(req *types.VulDeleteReq) (resp *types.BaseResp, err error) {
-	vulModel := l.svcCtx.GetVulModel()
-	count, err := vulModel.Delete(l.ctx, req.Id)
-	if err != nil {
-		return &types.BaseResp{Code: 500, Msg: "删除失败: " + err.Error()}, nil
+func InvalidateVulStats(store *svc.ServiceContext) {
+	if store.QueryCache != nil {
+		store.QueryCache.Delete("vul_stat")
+		store.QueryCache.Delete(dashboardSummaryCacheKey)
 	}
-	if count == 0 {
-		return &types.BaseResp{Code: 404, Msg: "漏洞不存在"}, nil
-	}
-	return &types.BaseResp{Code: 0, Msg: "删除成功"}, nil
 }
 
-func (l *VulLogic) VulBatchDelete(req *types.VulBatchDeleteReq) (resp *types.BaseResp, err error) {
-	vulModel := l.svcCtx.GetVulModel()
-	deleted, err := vulModel.BatchDelete(l.ctx, req.Ids)
-	if err != nil {
-		return &types.BaseResp{Code: 500, Msg: "删除失败: " + err.Error()}, nil
-	}
-
-	return &types.BaseResp{Code: 0, Msg: "成功删除 " + strconv.FormatInt(deleted, 10) + " 条记录"}, nil
+func (l *VulLogic) VulDelete(req *types.VulDeleteReq) (resp *types.VulDeleteResp, err error) {
+	return l.deleteRisks([]string{req.Id}), nil
 }
 
-func (l *VulLogic) VulClear() (resp *types.BaseResp, err error) {
-	vulModel := l.svcCtx.GetVulModel()
-	deleted, err := vulModel.Clear(l.ctx)
-	if err != nil {
-		return &types.BaseResp{Code: 500, Msg: "清空失败: " + err.Error()}, nil
-	}
+func (l *VulLogic) VulBatchDelete(req *types.VulBatchDeleteReq) (resp *types.VulDeleteResp, err error) {
+	return l.deleteRisks(req.Ids), nil
+}
 
-	return &types.BaseResp{Code: 0, Msg: "成功清空 " + strconv.FormatInt(deleted, 10) + " 条漏洞"}, nil
+func (l *VulLogic) deleteRisks(ids []string) *types.VulDeleteResp {
+	result := func(code int, msg string, deleted int64) *types.VulDeleteResp {
+		return &types.VulDeleteResp{
+			BaseResp:     types.BaseResp{Code: code, Msg: msg},
+			DeletedCount: deleted, RequestedCount: len(ids),
+		}
+	}
+	if len(ids) == 0 {
+		return result(400, "请选择要删除的风险记录", 0)
+	}
+	if _, err := model.ParseRecordIDs(ids); err != nil {
+		return result(400, "记录标识无效或重复，未执行删除", 0)
+	}
+	// A write can fail after earlier records have already been removed.
+	defer InvalidateVulStats(l.svcCtx)
+	deleted, err := l.svcCtx.GetVulModel().BatchDelete(l.ctx, ids)
+	if err != nil {
+		l.Errorf("[VulDelete] risk cleanup interrupted (%d/%d): %T", deleted, len(ids), err)
+		return result(500, fmt.Sprintf("清理中断，已确认删除 %d/%d 条，请刷新核对剩余记录", deleted, len(ids)), deleted)
+	}
+	if deleted == 0 {
+		return result(404, "选中的风险记录已不存在，本次未删除记录", 0)
+	}
+	if deleted != int64(len(ids)) {
+		return result(207, fmt.Sprintf("部分记录已不存在，已删除 %d/%d 条，请刷新核对", deleted, len(ids)), deleted)
+	}
+	return result(0, fmt.Sprintf("成功删除 %d 条记录", deleted), deleted)
 }
 
 // VulStatLogic 漏洞统计逻辑
@@ -272,40 +345,54 @@ func NewVulStatLogic(ctx context.Context, svcCtx *svc.ServiceContext) *VulStatLo
 	}
 }
 
-func (l *VulStatLogic) VulStat() (resp *types.VulStatResp, err error) {
-	// 聚合统计走 60s 缓存（带 singleflight 防击穿），扫描完成可主动失效
-	cacheKey := "vul_stat"
-	cached, cacheErr := l.svcCtx.QueryCache.GetOrSetWithTTL(cacheKey, 60*time.Second, func() (interface{}, error) {
+func (l *VulStatLogic) VulStat(req *types.VulListReq) (resp *types.VulStatResp, err error) {
+	filter, err := vulListFilter(req)
+	if err != nil {
+		return nil, err
+	}
+	load := func() (interface{}, error) {
 		now := time.Now()
 
 		vulModel := l.svcCtx.GetVulModel()
-		stats, statErr := vulModel.AggregateStats(l.ctx, now)
+		stats, statErr := vulModel.AggregateFilteredStats(l.ctx, now, filter)
 		if statErr != nil {
-			l.Logger.Errorf("[VulStat] aggregation failed: %v", statErr)
+			l.Logger.Errorf("[VulStat] aggregation failed: %T", statErr)
 			return nil, statErr
 		}
 
 		return &types.VulStatResp{
-			Code:         0,
-			Msg:          "success",
-			Total:        int(stats.Total),
-			Critical:     int(stats.Critical),
-			High:         int(stats.High),
-			Medium:       int(stats.Medium),
-			Low:          int(stats.Low),
-			Info:         int(stats.Info),
-			Week:         int(stats.Week),
-			Month:        int(stats.Month),
-			Open:         int(stats.Open),
-			Fixed:        int(stats.Fixed),
-			Ignored:      int(stats.Ignored),
+			Code:        0,
+			Msg:         "success",
+			Total:       int(stats.Total),
+			Critical:    int(stats.Critical),
+			High:        int(stats.High),
+			Medium:      int(stats.Medium),
+			Low:         int(stats.Low),
+			Info:        int(stats.Info),
+			Unknown:     int(stats.Unknown),
+			Week:        int(stats.Week),
+			Month:       int(stats.Month),
+			Open:        int(stats.Open),
+			Fixed:       int(stats.Fixed - stats.MarkedFixed),
+			MarkedFixed: int(stats.MarkedFixed),
+			Ignored:     int(stats.Ignored),
+			Accepted:    int(stats.Accepted), Deferred: int(stats.Deferred), FalsePositive: int(stats.FalsePositive),
 			OpenCritical: int(stats.OpenCritical),
 			OpenHigh:     int(stats.OpenHigh),
 			OpenMedium:   int(stats.OpenMedium),
 			OpenLow:      int(stats.OpenLow),
 			OpenInfo:     int(stats.OpenInfo),
+			OpenUnknown:  int(stats.OpenUnknown),
 		}, nil
-	})
+	}
+	// 仅缓存无筛选的全局数据，避免目标或查询条件串用全局快照。
+	var cached interface{}
+	var cacheErr error
+	if len(filter) == 0 && l.svcCtx.QueryCache != nil {
+		cached, cacheErr = l.svcCtx.QueryCache.GetOrSetWithTTL("vul_stat", 60*time.Second, load)
+	} else {
+		cached, cacheErr = load()
+	}
 	if cacheErr != nil {
 		return &types.VulStatResp{Code: 500, Msg: "统计查询失败"}, nil
 	}
@@ -335,16 +422,27 @@ func (l *VulDetailLogic) VulDetail(req *types.VulDetailReq) (resp *types.VulDeta
 		return &types.VulDetailResp{Code: 400, Msg: "漏洞ID不能为空"}, nil
 	}
 
-	var vul *model.Vul
-
-	vulModel := l.svcCtx.GetVulModel()
-	vul, err = vulModel.FindById(l.ctx, req.Id)
-
+	if _, err := primitive.ObjectIDFromHex(req.Id); err != nil {
+		return &types.VulDetailResp{Code: 400, Msg: "记录编号无效"}, nil
+	}
+	vul, err := l.svcCtx.GetVulModel().FindById(l.ctx, req.Id)
+	if err != nil {
+		// Database messages may contain connection details or private data.
+		l.Errorf("stored record lookup failed (%T)", err)
+		return &types.VulDetailResp{Code: 503, Msg: "记录暂时无法读取，请稍后重试"}, nil
+	}
 	if vul == nil {
 		return &types.VulDetailResp{Code: 404, Msg: "漏洞不存在"}, nil
 	}
 
-	// 构建漏洞详情
+	return &types.VulDetailResp{
+		Code: 0, Msg: "success", Data: VulnerabilityItem(vul, time.Now()),
+	}, nil
+}
+
+// VulnerabilityItem builds the console and MCP view from an already scoped record.
+// Use the same review date as the caller's status filter.
+func VulnerabilityItem(vul *model.Vul, now time.Time) *types.VulDetail {
 	detail := &types.VulDetail{
 		Id:         vul.Id.Hex(),
 		Authority:  vul.Authority,
@@ -353,7 +451,7 @@ func (l *VulDetailLogic) VulDetail(req *types.VulDetailReq) (resp *types.VulDeta
 		Url:        vul.Url,
 		PocFile:    vul.PocFile,
 		Source:     vul.Source,
-		Severity:   vul.Severity,
+		Severity:   model.NormalizeVulSeverity(vul.Severity),
 		Result:     vul.Result,
 		VulName:    vul.VulName,
 		Tags:       vul.Tags,
@@ -368,7 +466,9 @@ func (l *VulDetailLogic) VulDetail(req *types.VulDetailReq) (resp *types.VulDeta
 		// 时间追踪
 		ScanCount: vul.ScanCount,
 		// T1.3: 状态字段
-		Status:           vul.Status,
+		Status:           model.EffectiveVulStatus(vul, now),
+		Disposition:      vul.Disposition,
+		VerifyPending:    vul.VerifyPending,
 		FixedAt:          formatTimeIfNotZero(vul.FixedAt),
 		LastVerifiedAt:   formatTimeIfNotZero(vul.LastVerifiedAt),
 		FixConfirmSource: vul.FixConfirmSource,
@@ -400,11 +500,7 @@ func (l *VulDetailLogic) VulDetail(req *types.VulDetailReq) (resp *types.VulDeta
 		}
 	}
 
-	return &types.VulDetailResp{
-		Code: 0,
-		Msg:  "success",
-		Data: detail,
-	}, nil
+	return detail
 }
 
 // VulUpdateStatusLogic 漏洞状态批量更新（T1.3）
@@ -422,44 +518,30 @@ func NewVulUpdateStatusLogic(ctx context.Context, svcCtx *svc.ServiceContext) *V
 	}
 }
 
-// VulUpdateStatus 批量更新漏洞生命周期状态（open/fixed/ignored）。
-// 校验状态合法性；对所有相关 workspace 执行批量更新并汇总实际修改条数。
+// VulUpdateStatus 校验整批编号和处置依据，返回实际修改条数。
 func (l *VulUpdateStatusLogic) VulUpdateStatus(req *types.VulUpdateStatusReq) (resp *types.VulUpdateStatusResp, err error) {
 	if len(req.Ids) == 0 {
 		return &types.VulUpdateStatusResp{Code: 400, Msg: "请选择要更新的漏洞"}, nil
 	}
-	// 校验状态合法性（防止非法字符串写入）
-	var valid bool
-	switch req.Status {
-	case model.VulStatusOpen, model.VulStatusFixed, model.VulStatusIgnored:
-		valid = true
+	if _, err := model.ParseRecordIDs(req.Ids); err != nil {
+		return &types.VulUpdateStatusResp{Code: 400, Msg: "漏洞ID无效或重复"}, nil
 	}
-	if !valid {
-		return &types.VulUpdateStatusResp{Code: 400, Msg: "非法的漏洞状态: " + req.Status}, nil
+	decision := model.RiskDisposition{Actor: middleware.GetUserId(l.ctx), Owner: req.Owner, Remark: req.Remark, ReviewDate: req.ReviewDate, ApprovalRef: req.ApprovalRef}
+	now := time.Now()
+	if err := decision.Validate(req.Status, now); err != nil {
+		return &types.VulUpdateStatusResp{Code: 400, Msg: err.Error()}, nil
 	}
-
-	source := model.VulFixSourceManual
-	vulModel := l.svcCtx.GetVulModel()
-	var totalUpdated int64
-	switch req.Status {
-	case model.VulStatusFixed:
-		totalUpdated, err = vulModel.MarkFixed(l.ctx, req.Ids, source)
-	case model.VulStatusOpen:
-		totalUpdated, err = vulModel.MarkOpen(l.ctx, req.Ids, source)
-	case model.VulStatusIgnored:
-		totalUpdated, err = vulModel.MarkIgnored(l.ctx, req.Ids)
-	}
+	// 批量写入中断时，部分记录的状态可能已经改变。
+	defer InvalidateVulStats(l.svcCtx)
+	totalUpdated, err := l.svcCtx.GetVulModel().RecordDisposition(l.ctx, req.Ids, req.Status, decision, now)
 	if err != nil {
-		l.Logger.Errorf("[VulUpdateStatus] update failed: %v", err)
+		l.Logger.Errorf("[VulUpdateStatus] update failed: %T", err)
 		return &types.VulUpdateStatusResp{
 			Code:    500,
-			Msg:     "状态更新失败: " + err.Error(),
+			Msg:     "状态更新失败，请刷新后核对",
 			Updated: int(totalUpdated),
 		}, nil
 	}
-
-	// 失效漏洞统计缓存，使工作台安全评分即时反映状态变更
-	l.svcCtx.QueryCache.Delete("vul_stat")
 
 	return &types.VulUpdateStatusResp{
 		Code:    0,

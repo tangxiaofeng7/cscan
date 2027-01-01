@@ -8,23 +8,33 @@
         <el-radio-button value="critical">{{ t('vul.critical') }}</el-radio-button>
         <el-radio-button value="high">{{ t('vul.high') }}</el-radio-button>
         <el-radio-button value="medium">{{ t('vul.medium') }}</el-radio-button>
+        <el-radio-button value="openHigh">{{ t('dashboard.criticalRisks') }} · {{ t('vul.statusOpen') }}</el-radio-button>
         <el-radio-button value="open">{{ t('vul.statusOpen') }}</el-radio-button>
         <el-radio-button value="fixed">{{ t('vul.filterFixed') }}</el-radio-button>
+        <el-radio-button value="marked_fixed">{{ t('vul.statusMarkedFixed') }}</el-radio-button>
         <el-radio-button value="pending">{{ t('vul.pending') }}</el-radio-button>
         <el-radio-button value="ignored">{{ t('vul.statusIgnored') }}</el-radio-button>
+        <el-radio-button v-for="state in decisions" :key="state" :value="state">{{ t('vul.' + state) }}</el-radio-button>
       </el-radio-group>
     </div>
 
     <ProTable
       ref="proTableRef"
       api="/vul/list"
+      global-clear-api="/vul/clear/review"
+      :record-label="$t('asset.attackSurface.tabs.vuln')"
       statApi="/vul/stat"
       batchDeleteApi="/vul/batchDelete"
+      :record-busy="recordBusy"
+      batchDeleteConfirm="vul.confirmBatchDelete"
       rowKey="id"
       :columns="vulColumns"
       :searchItems="vulSearchItems"
       :statLabels="statLabels"
       :extraParams="mergedExtraParams"
+      :format-export-filter="formatExportFilter"
+      :applied-filters="appliedFilters"
+      @filters-applied="emit('filters-applied', $event)"
       :sync-url="props.syncUrl"
       selection
       :searchPlaceholder="$t('vul.targetPlaceholder')"
@@ -33,8 +43,8 @@
     >
       <!-- 自定义导出（5种命令） -->
       <template #toolbar-left>
-        <el-dropdown @command="handleExport">
-          <el-button type="success" size="default">
+        <el-dropdown :disabled="!proTableRef?.queryReady" @command="handleExport">
+          <el-button type="success" size="default" :disabled="!proTableRef?.queryReady">
             {{ $t('common.export') }}<el-icon class="el-icon--right"><ArrowDown /></el-icon>
           </el-button>
           <template #dropdown>
@@ -47,14 +57,6 @@
             </el-dropdown-menu>
           </template>
         </el-dropdown>
-      </template>
-
-      <template #toolbar-right>
-        <el-button plain @click="proTableRef?.loadData()">
-          <el-icon><RefreshRight /></el-icon>
-          {{ $t('common.refresh') }}
-        </el-button>
-        <el-button type="danger" plain @click="handleClear">{{ $t('vul.clearData') }}</el-button>
       </template>
 
       <!-- 漏洞名称（含新发现标记） -->
@@ -74,26 +76,19 @@
 
       <!-- 生命周期状态（T1.3） -->
       <template #status="{ row }">
-        <el-tag :type="getStatusType(row.status)" size="small">{{ getStatusLabel(row.status) }}</el-tag>
+        <el-tag :type="getStatusType(row)" size="small">{{ displayedStatus(row) }}</el-tag>
+        <div v-if="row.disposition?.reviewDate" class="review-date">
+          {{ row.status === 'open' ? t('vul.dueForReview') : row.disposition.reviewDate }}
+        </div>
       </template>
 
-      <!-- 复验待确认标记（T3.3）：目标不可达时置位 -->
-      <template #verifyPending="{ row }">
-        <el-tag v-if="row.verifyPending" type="warning" size="small">{{ t('vul.pending') }}</el-tag>
-        <span v-else style="color: var(--el-text-color-secondary)">-</span>
+      <template #reverifyAt="{ row }">
+        {{ row.reverifyAt || row.lastVerifiedAt || '-' }}
       </template>
 
       <!-- 复验状态（单条复验闭环） -->
       <template #reverifyStatus="{ row }">
-        <el-tag v-if="reverifyingMap[row.id] || row.reverifyStatus === 'reverifying'" type="warning" size="small" effect="light" style="display:inline-flex;align-items:center;white-space:nowrap">
-          <el-icon class="is-loading" style="margin-right:4px"><Loading /></el-icon>{{ t('vul.reverifyReverifying') }}
-        </el-tag>
-        <template v-else-if="row.reverifyStatus === 'done' && row.reverifyConclusion">
-          <el-tag :type="getReverifyConclusionType(row.reverifyConclusion)" size="small">
-            {{ getReverifyConclusionLabel(row.reverifyConclusion) }}
-          </el-tag>
-        </template>
-        <span v-else style="color: var(--el-text-color-secondary)">-</span>
+        <ReverifyTag :result="reverifyResult(row)" />
       </template>
 
       <!-- POC标签 -->
@@ -108,21 +103,21 @@
       <template #operation="{ row }">
         <div class="operation-cell">
           <el-button type="primary" link size="small" @click="showDetail(row)">{{ $t('common.detail') }}</el-button>
-          <el-button type="success" link size="small" @click="handleMarkFixed(row)" v-if="row.status !== 'fixed'">{{ $t('vul.markFixed') }}</el-button>
-          <el-button type="info" link size="small" @click="handleReopen(row)" v-if="row.status === 'fixed' || row.status === 'ignored'">{{ $t('vul.reopen') }}</el-button>
+          <el-button type="success" link size="small" :loading="savingStatus.has(row.id)" :disabled="statusBlocked" @click="handleMarkFixed(row)" v-if="canManage && row.status !== 'fixed'">{{ $t('vul.markFixed') }}</el-button>
+          <el-button type="info" link size="small" :loading="savingStatus.has(row.id)" :disabled="statusBlocked" @click="handleReopen(row)" v-if="canManage && row.status && row.status !== 'open'">{{ $t('vul.reopen') }}</el-button>
           <el-dropdown trigger="click" @command="(cmd) => handleOperation(cmd, row)">
             <el-button link size="small" type="primary">
               {{ $t('common.more') }}<el-icon class="el-icon--right"><ArrowDown /></el-icon>
             </el-button>
             <template #dropdown>
               <el-dropdown-menu>
-                <el-dropdown-item v-if="row.status !== 'ignored'" command="markIgnored">
-                  <el-icon><CircleClose /></el-icon>{{ $t('vul.markIgnored') }}
+                <el-dropdown-item v-for="state in canManage ? decisions : []" :key="state" :command="state" :disabled="actionBlocked">
+                  {{ t('vul.' + state) }}
                 </el-dropdown-item>
-                <el-dropdown-item command="reverify">
+                <el-dropdown-item command="reverify" :disabled="reverifyBlocked(row)">
                   <el-icon><RefreshRight /></el-icon>{{ $t('vul.reverify') }}
                 </el-dropdown-item>
-                <el-dropdown-item command="delete" divided>
+                <el-dropdown-item v-if="canManage" command="delete" divided :disabled="actionBlocked">
                   <span class="dropdown-danger"><el-icon><Delete /></el-icon>{{ $t('common.delete') }}</span>
                 </el-dropdown-item>
               </el-dropdown-menu>
@@ -131,10 +126,14 @@
         </div>
       </template>
     </ProTable>
+    <RiskDecisionDialog ref="decisionDialog" @changed="afterDecision" />
 
     <!-- 详情侧边栏 -->
-    <el-drawer v-model="detailVisible" :title="$t('vul.vulDetail')" size="50%" direction="rtl">
-      <el-descriptions :column="2" border>
+    <AppDrawer v-model="detailVisible" :title="$t('vul.vulDetail')" size="max(560px, 50vw)" read-only>
+      <el-alert v-if="detailFailed" type="warning" :closable="false" :title="label('riskDetailError')">
+        <el-button link @click="showDetail(currentVul)">{{ t('asset.attackSurface.retry') }}</el-button>
+      </el-alert>
+      <RecordDescriptions>
         <el-descriptions-item :label="$t('vul.vulName')" :span="2">{{ currentVul.vulName }}</el-descriptions-item>
         <el-descriptions-item :label="$t('vul.severity')">
           <el-tag :type="getSeverityType(currentVul.severity)">{{ getSeverityLabel(currentVul.severity) }}</el-tag>
@@ -148,19 +147,22 @@
         <el-descriptions-item :label="$t('vul.discoveryTime')">{{ currentVul.createTime }}</el-descriptions-item>
         <el-descriptions-item :label="$t('common.updateTime')">{{ currentVul.updateTime }}</el-descriptions-item>
         <el-descriptions-item :label="$t('vul.status')">
-          <el-tag :type="getStatusType(currentVul.status)" size="small">{{ getStatusLabel(currentVul.status) }}</el-tag>
+          <el-tag :type="getStatusType(currentVul)" size="small">{{ displayedStatus(currentVul) }}</el-tag>
         </el-descriptions-item>
+        <template v-if="currentVul.disposition">
+          <el-descriptions-item v-for="field in decisionFields" :key="field.key" :label="t('vul.' + field.label)">
+            {{ currentVul.disposition[field.key] }}
+          </el-descriptions-item>
+        </template>
         <el-descriptions-item :label="$t('vul.fixedAt')" v-if="currentVul.fixedAt">{{ currentVul.fixedAt }}</el-descriptions-item>
         <el-descriptions-item :label="$t('vul.fixConfirmSource')" v-if="currentVul.fixConfirmSource">{{ currentVul.fixConfirmSource }}</el-descriptions-item>
+        <el-descriptions-item v-if="!detailFailed && typeof currentVul.remediation === 'string' && currentVul.remediation.trim()"
+          :label="t('vul.remediation')" :span="2">
+          <span class="remediation">{{ currentVul.remediation }}</span>
+        </el-descriptions-item>
         <!-- 复验信息（单条复验闭环） -->
         <el-descriptions-item :label="$t('vul.reverifyStatus')">
-          <el-tag v-if="reverifyingMap[currentVul.id] || currentVul.reverifyStatus === 'reverifying'" type="warning" size="small" effect="light" style="display:inline-flex;align-items:center;white-space:nowrap">
-            <el-icon class="is-loading" style="margin-right:4px"><Loading /></el-icon>{{ $t('vul.reverifyReverifying') }}
-          </el-tag>
-          <el-tag v-else-if="currentVul.reverifyStatus === 'done' && currentVul.reverifyConclusion" :type="getReverifyConclusionType(currentVul.reverifyConclusion)" size="small">
-            {{ getReverifyConclusionLabel(currentVul.reverifyConclusion) }}
-          </el-tag>
-          <span v-else style="color: var(--el-text-color-secondary)">-</span>
+          <ReverifyTag :result="reverifyResult(currentVul)" />
         </el-descriptions-item>
         <el-descriptions-item :label="$t('vul.reverifyAt')" v-if="currentVul.reverifyAt">{{ currentVul.reverifyAt }}</el-descriptions-item>
         <el-descriptions-item :label="$t('vul.reverifyBy')" v-if="currentVul.reverifyBy">{{ currentVul.reverifyBy }}</el-descriptions-item>
@@ -168,18 +170,17 @@
         <el-descriptions-item :label="$t('vul.verifyResult')" :span="2">
           <pre class="result-pre">{{ currentVul.result }}</pre>
         </el-descriptions-item>
-      </el-descriptions>
+      </RecordDescriptions>
       <!-- JSFinder 专属：匹配规则与风险内容 -->
       <template v-if="currentVul.source === 'jsfinder' && (currentVul.matcherName || (currentVul.extractedResults && currentVul.extractedResults.length))">
         <el-divider content-position="left">{{ $t('jsfinder.matchRuleAndRisk') }}</el-divider>
-        <el-descriptions :column="1" border>
+        <RecordDescriptions :columns="1">
           <el-descriptions-item :label="$t('jsfinder.matcherName')" v-if="currentVul.matcherName">
             <div class="matcher-detail">
               <div class="matcher-name">
                 <el-tag type="primary" size="small" effect="dark">{{ currentVul.matcherName }}</el-tag>
               </div>
               <div v-if="getMatcherDetail(currentVul.matcherName)" class="matcher-description">
-                <span class="matcher-label">正则:</span>
                 <code class="matcher-regex">{{ getMatcherDetail(currentVul.matcherName) }}</code>
               </div>
             </div>
@@ -189,7 +190,7 @@
               <mark v-for="(r, idx) in currentVul.extractedResults" :key="idx" class="highlight-inline">{{ r }}</mark>
             </div>
           </el-descriptions-item>
-        </el-descriptions>
+        </RecordDescriptions>
       </template>
       <!-- JSFinder 专属：风险标签 -->
       <template v-if="currentVul.source === 'jsfinder' && currentVul.tags && currentVul.tags.length">
@@ -201,37 +202,50 @@
       <!-- 证据区块（通用 + JSFinder 证据） -->
       <template v-if="currentVul.evidence || (currentVul.source === 'jsfinder' && (currentVul.matcherName || (currentVul.extractedResults && currentVul.extractedResults.length)))">
         <el-divider content-position="left">{{ $t('vul.evidence') }}</el-divider>
-        <el-descriptions :column="1" border>
+        <el-alert v-if="!detailFailed && currentVul.evidence?.responseTruncated === true"
+          type="warning" show-icon :closable="false" :title="t('vul.responseTruncated')" />
+        <RecordDescriptions :columns="1">
           <el-descriptions-item :label="$t('vul.requestContent')" v-if="currentVul.evidence?.request">
             <pre class="result-pre">{{ currentVul.evidence.request }}</pre>
           </el-descriptions-item>
           <el-descriptions-item :label="$t('vul.responseContent')" v-if="currentVul.evidence?.response">
-            <pre class="result-pre" v-html="highlightExtracted(currentVul.evidence.response, currentVul.source === 'jsfinder' ? currentVul.extractedResults : null)"></pre>
+            <pre class="result-pre" v-html="DOMPurify.sanitize(highlightExtracted(currentVul.evidence.response, currentVul.source === 'jsfinder' ? currentVul.extractedResults : null))"></pre>
           </el-descriptions-item>
-        </el-descriptions>
+        </RecordDescriptions>
       </template>
-    </el-drawer>
+    </AppDrawer>
   </div>
 </template>
 
 <script setup>
-import { ref, computed, reactive, onBeforeUnmount } from 'vue'
+import AppDrawer from '@/components/common/AppDrawer.vue'
+import { ref, computed, reactive, watch, onBeforeUnmount } from 'vue'
+import DOMPurify from 'dompurify'
 import { useI18n } from 'vue-i18n'
-import { ElMessage, ElMessageBox } from 'element-plus'
-import { ArrowDown, Loading, CircleClose, RefreshRight, Delete } from '@element-plus/icons-vue'
+import RecordDescriptions from './RecordDescriptions.vue'
+import ReverifyTag from './ReverifyTag.vue'
+import { useInventoryText } from '@/i18n/review-inventory'
+import { ElMessageBox } from 'element-plus'
+import { feedback } from '@/utils/feedback'
+import { ArrowDown, RefreshRight, Delete } from '@element-plus/icons-vue'
+import RiskDecisionDialog from './RiskDecisionDialog.vue'
+import { decisionStatuses as decisions, riskFilters, statuses, reverifyLabels, reverifyOptions } from './riskFilters'
 import request from '@/api/request'
-import { updateVulStatus } from '@/api/asset'
+import { useRiskDisposition } from './riskDisposition'
 import { reverifyVul } from '@/api/vul'
 import { getWorkerList } from '@/api/task'
 import ProTable from '@/components/common/ProTable.vue'
-import { fetchAllPages } from '@/utils/pagedRequest'
+import { csvErrorMessage, csvRecords, csvList, downloadInventoryCsv } from './inventoryCsv'
 
 const { t } = useI18n()
-const emit = defineEmits(['data-changed'])
+const label = useInventoryText()
+const emit = defineEmits(['data-changed', 'status-change', 'filters-applied'])
 
 // 允许父页面（如敏感信息/敏感目录页）注入固定过滤参数：
 // { isRisk: true, riskSource: 'auto:info-leak', keywordAny: [...] }
 const props = defineProps({
+  initialStatus: { type: String, default: '' },
+  appliedFilters: Object,
   extraParams: {
     type: Object,
     default: () => ({})
@@ -245,13 +259,61 @@ const props = defineProps({
 const proTableRef = ref(null)
 const detailVisible = ref(false)
 const currentVul = ref({})
+const detailFailed = ref(false)
+let detailSequence = 0
+watch(detailVisible, open => {
+  if (!open) ++detailSequence
+}, { flush: 'sync' })
 
 // 单条复验：记录正在复验中的漏洞 id（用于列表与详情的状态展示）
-const reverifyingMap = reactive({})
-const reverifyTimers = {}
+const reverifyingMap = reactive(Object.create(null))
+const reverifyTimers = new Map()
+const confirming = reactive(new Set())
+const stoppedChecks = reactive(new Map())
+let disposed = false
+
+function awaitingReverify(row) {
+  return row.reverifyStatus === 'reverifying' || !!reverifyingMap[row.id] || stoppedChecks.has(row.id)
+}
+
+function reverifyBlocked(row) {
+  return disposed || !row.id || awaitingReverify(row) || confirming.has(row.id)
+}
+
+function reverifyFinished(row) {
+  return row?.reverifyStatus === 'done' || row?.reverifyStatus === 'failed'
+}
+
+// 只在重新读取列表或详情后同步，避免把提交前的旧结论当成本次结果。
+function syncReverify(row) {
+  const id = row.id
+  if (row.reverifyStatus === 'reverifying') {
+    stoppedChecks.delete(id)
+    startReverifyPoll(row)
+  } else if (reverifyFinished(row) && awaitingReverify(row)) {
+    stoppedChecks.delete(id)
+    stopReverifyPoll(id)
+    return true
+  }
+  return false
+}
+
+watch(() => proTableRef.value?.tableData, rows => {
+  for (const row of rows ?? []) {
+    if (syncReverify(row) && detailVisible.value && currentVul.value.id === row.id) showDetail(row)
+  }
+})
 
 // T4.3: 快速筛选状态
-const activeFilter = ref('all')
+const decisionDialog = ref()
+const decisionFields = computed(() => [
+  { key: 'owner', label: 'decisionOwner' }, { key: 'remark', label: 'decisionReason' },
+  { key: 'approvalRef', label: 'approvalRef' }, { key: 'reviewDate', label: 'reviewDate' }
+].filter(field => currentVul.value?.disposition?.[field.key]))
+const activeFilter = ref(riskFilters.includes(props.initialStatus) ? props.initialStatus : 'all')
+watch(() => props.initialStatus, value => {
+  activeFilter.value = riskFilters.includes(value) ? value : 'all'
+})
 // 新发现窗口（天），与 dashboard/changes 默认窗口一致
 const NEW_WINDOW_DAYS = 7
 
@@ -266,16 +328,12 @@ const filterParams = computed(() => {
       return { severity: 'high' }
     case 'medium':
       return { severity: 'medium' }
-    case 'open':
-      return { status: 'open' }
-    case 'fixed':
-      return { status: 'fixed' }
+    case 'openHigh':
+      return { status: 'open', criticalOrHigh: true }
     case 'pending':
       return { verifyPending: true }
-    case 'ignored':
-      return { status: 'ignored' }
     default:
-      return {}
+      return statuses.includes(activeFilter.value) ? { status: activeFilter.value } : {}
   }
 })
 
@@ -287,8 +345,13 @@ const mergedExtraParams = computed(() => ({
 }))
 
 function onFilterChange() {
-  // extraParams 变化会触发 ProTable 重新拉取
-  proTableRef.value?.loadData()
+  // 清除与快速筛选冲突的高级选项，由 ProTable 在收到新参数后从第一页加载。
+  const form = proTableRef.value?.searchForm
+  if (form && filterParams.value.status) delete form.status
+  if (form && (filterParams.value.severity || filterParams.value.criticalOrHigh)) delete form.severity
+  if (form && !reverifyOptions(activeFilter.value).includes(form.reverifyStatus)) delete form.reverifyStatus
+  // 快捷切换同时查询当前面板，刷新链接必须记录同一份条件。
+  emit('status-change', activeFilter.value === 'all' ? '' : activeFilter.value, form && { ...form })
 }
 
 // T4.3: 判断某行是否为"新发现"（first_seen_time 在窗口内，与 riskNewInWindow 口径一致）
@@ -309,23 +372,26 @@ const statLabels = computed(() => ({
   medium: t('vul.medium'),
   low: t('vul.low'),
   info: t('vul.info'),
+  unknown: t('vul.unknown'),
   open: t('vul.statusOpen'),
   fixed: t('vul.statusFixed'),
-  ignored: t('vul.statusIgnored')
+  markedFixed: t('vul.statusMarkedFixed'),
+  ignored: t('vul.statusIgnored'),
+  accepted: t('vul.accepted'), deferred: t('vul.deferred'), falsePositive: t('vul.false_positive')
 }))
 
 const vulColumns = computed(() => [
   { label: t('vul.vulName'), prop: 'vulName', slot: 'vulName', minWidth: 220, showOverflowTooltip: false },
   { label: t('vul.severity'), prop: 'severity', slot: 'severity', width: 90 },
-  { label: t('vul.status'), prop: 'status', slot: 'status', width: 90 },
+  { label: t('vul.status'), prop: 'status', slot: 'status', width: 165 },
   { label: t('vul.firstSeen'), prop: 'firstSeenTime', width: 160, showOverflowTooltip: false },
   { label: t('vul.target'), prop: 'authority', minWidth: 150 },
   { label: 'URL', prop: 'url', minWidth: 250, showOverflowTooltip: false },
   { label: t('vul.discoveryTime'), prop: 'createTime', width: 160, showOverflowTooltip: false },
-  { label: t('vul.lastVerifiedAt'), prop: 'lastVerifiedAt', width: 160, showOverflowTooltip: false },
+  { label: t('vul.lastVerifiedAt'), prop: 'lastVerifiedAt', slot: 'reverifyAt', width: 160, showOverflowTooltip: false },
   { label: t('vul.reverifyStatus'), prop: 'reverifyStatus', slot: 'reverifyStatus', width: 150 },
   { label: t('common.updateTime'), prop: 'updateTime', width: 160, showOverflowTooltip: false },
-  { label: t('common.operation'), slot: 'operation', width: 170, fixed: 'right' }
+  { label: t('common.operation'), slot: 'operation', width: 210, fixed: 'right' }
 ])
 
 const vulSearchItems = computed(() => [
@@ -347,13 +413,15 @@ const vulSearchItems = computed(() => [
     label: t('vul.status'),
     prop: 'status',
     type: 'select',
-    options: [
-      { label: t('vul.statusOpen'), value: 'open' },
-      { label: t('vul.statusFixed'), value: 'fixed' },
-      { label: t('vul.statusIgnored'), value: 'ignored' }
-    ]
+    options: statuses.map(value => ({ label: getStatusLabel(value), value }))
+  },
+  {
+    label: t('vul.reverifyStatus'),
+    prop: 'reverifyStatus',
+    type: 'select',
+    options: reverifyOptions(activeFilter.value).map(value => ({ label: reverifyLabel(value), value }))
   }
-])
+].filter(item => !(item.prop in filterParams.value) && !(item.prop === 'severity' && filterParams.value.criticalOrHigh)))
 
 function getSeverityType(severity) {
   const map = { critical: 'danger', high: 'danger', medium: 'warning', low: 'info', info: 'info', unknown: 'info' }
@@ -373,86 +441,183 @@ function getSeverityLabel(severity) {
 }
 
 // T1.3：生命周期状态展示
-function getStatusType(status) {
-  const map = { open: 'danger', fixed: 'success', ignored: 'info' }
-  return map[status] || 'danger' // 缺失 status 视为 open
+function markedFixed(row) {
+  return row.status === 'fixed' && (row.verifyPending || awaitingReverify(row) ||
+    row.reverifyStatus === 'failed' || (row.reverifyStatus === 'done' && row.reverifyConclusion !== 'fixed'))
+}
+
+function displayedStatus(row) {
+  return markedFixed(row) ? t('vul.statusMarkedFixed') : getStatusLabel(row.status)
+}
+
+function getStatusType(row) {
+  if (markedFixed(row)) return 'info'
+  const map = { open: 'danger', fixed: 'success', ignored: 'info', false_positive: 'info', deferred: 'warning', accepted: 'warning' }
+  return map[row.status] || 'danger' // 缺失 status 视为 open
 }
 
 function getStatusLabel(status) {
+  if (decisions.includes(status)) return t('vul.' + status)
   const map = {
     open: t('vul.statusOpen'),
     fixed: t('vul.statusFixed'),
+    marked_fixed: t('vul.statusMarkedFixed'),
     ignored: t('vul.statusIgnored')
   }
   return map[status] || t('vul.statusOpen') // 缺失 status 视为 open
 }
 
+function setDetail(detail) {
+  currentVul.value = {
+    ...detail,
+    matcherName: detail.evidence?.matcherName ?? detail.matcherName,
+    extractedResults: detail.evidence?.extractedResults ?? detail.extractedResults,
+  }
+  detailFailed.value = false
+}
+
 async function showDetail(row) {
+  const seq = ++detailSequence
   try {
     const res = await request.post('/vul/detail', { id: row.id })
-    currentVul.value = res.code === 0 && res.data ? res.data : row
-  } catch (e) { currentVul.value = row }
+    if (seq !== detailSequence) return
+    if (res?.code !== 0 || res.data?.id !== row.id) throw res
+    setDetail(res.data)
+    if (syncReverify(res.data)) afterDecision()
+  } catch (error) {
+    if (seq !== detailSequence) return
+    if ([401, 403].includes(error?.response?.status || error?.code) || error?.message === 'Unauthorized') {
+      currentVul.value = {}
+      detailVisible.value = false
+      feedback.error(t('asset.attackSurface.dataForbidden'))
+      return
+    }
+    currentVul.value = row
+    detailFailed.value = true
+  }
   detailVisible.value = true
 }
 
+const canManage = computed(() => proTableRef.value?.canDelete === true)
+const deleting = ref(false)
+const savingStatus = reactive(new Set())
+const saveDisposition = useRiskDisposition()
+const recordBusy = computed(() => deleting.value || savingStatus.size > 0 || !!decisionDialog.value?.visible)
+const statusBlocked = computed(() => !canManage.value || !proTableRef.value?.queryReady ||
+  proTableRef.value.bulkBusy || deleting.value || !!decisionDialog.value?.visible)
+const actionBlocked = computed(() => statusBlocked.value || savingStatus.size > 0)
+let pageVersion = 0
+let pendingSaves = 0
+let refreshPending
+watch(() => proTableRef.value?.queryReady, ready => {
+  if (ready) return
+  pageVersion++
+  deleting.value = false
+  savingStatus.clear()
+  pendingSaves = 0
+  refreshPending = null
+}, { flush: 'sync' })
+
+function captureRisk(row) {
+  const record = proTableRef.value.captureRecord(row)
+  const version = pageVersion
+  const status = row?.status
+  return { ...record, version, current: () => version === pageVersion && record.current() && row.status === status }
+}
+
 async function handleDelete(row) {
+  if (actionBlocked.value) return
+  const { id, authorized, current, version } = captureRisk(row)
+  if (!current()) return
+  deleting.value = true
   try {
-    await ElMessageBox.confirm(t('vul.confirmDeleteVul'), t('common.tip'), { type: 'warning' })
-    const res = await request.post('/vul/delete', { id: row.id })
-    if (res.code === 0) {
-      ElMessage.success(t('common.deleteSuccess'))
-      proTableRef.value?.loadData()
-      emit('data-changed')
-    }
-  } catch (e) {
-    // cancelled
+    const confirmed = await ElMessageBox.confirm(t('vul.confirmDeleteVul'), t('common.tip'),
+      { type: 'warning', autofocus: false }).then(() => true, () => false)
+    if (!confirmed || !authorized()) return
+    if (!current() || proTableRef.value.bulkBusy) return feedback.warning(t('common.selectionChanged'))
+    const response = await request.post('/vul/delete', { id }, { silentError: true })
+    if (!current()) return
+    const res = response?.code === 0 && response.data !== undefined ? response.data : response
+    if (res?.code === 0 && res.deletedCount === 1 && res.requestedCount === 1) feedback.success(t('common.deleteSuccess'))
+    else if (res?.code === 404) feedback.error(t('common.deleteMissing'))
+    else if (res?.code === 403) return feedback.error(t('error.forbidden'))
+    else if (res?.code === 400) return feedback.error(t('common.deleteFailed'))
+    else feedback.warning(t('common.deleteUnconfirmed'))
+  } catch (error) {
+    if (!current() || error?.sessionExpiredHandled) return
+    if (error?.response?.status === 403) return feedback.error(t('error.forbidden'))
+    feedback.warning(t('common.deleteUnconfirmed'))
+  } finally {
+    if (version === pageVersion) deleting.value = false
   }
+  if (current()) await afterDecision()
 }
 
 // T1.3：漏洞生命周期状态变更（open / fixed / ignored）
 async function handleMarkFixed(row) {
-  await changeVulStatus([row.id], 'fixed')
+  await changeVulStatus(row, 'fixed')
 }
 
-async function handleMarkIgnored(row) {
-  await changeVulStatus([row.id], 'ignored')
+function afterDecision() {
+  const refresh = proTableRef.value?.loadData()
+  emit('data-changed')
+  return refresh
 }
 
 async function handleReopen(row) {
-  await changeVulStatus([row.id], 'open')
+  await changeVulStatus(row, 'open')
 }
 
 function handleOperation(cmd, row) {
+  if (decisions.includes(cmd)) {
+    if (actionBlocked.value) return
+    return decisionDialog.value.open(row, cmd, captureRisk(row))
+  }
   const actions = {
-    markIgnored: handleMarkIgnored,
     reverify: handleReverify,
     delete: handleDelete
   }
   actions[cmd]?.(row)
 }
 
-async function changeVulStatus(ids, status) {
+async function changeVulStatus(row, status) {
+  if (statusBlocked.value || savingStatus.has(row?.id)) return
+  const record = captureRisk(row)
+  if (!record.current()) return
+  savingStatus.add(record.id)
+  pendingSaves++
   try {
-    const res = await updateVulStatus({ ids, status })
-    if (res.code === 0) {
-      ElMessage.success(t('vul.statusUpdated', { count: res.updated }))
-      proTableRef.value?.loadData()
-      emit('data-changed')
-    } else {
-      ElMessage.error(res.msg || t('vul.statusUpdateFailed'))
+    if (await saveDisposition(record, { status }) && record.current()) refreshPending = record.current
+  } finally {
+    // 不同记录可以同时保存，等本页最后一条结束再统一刷新。
+    if (record.version === pageVersion && --pendingSaves === 0) {
+      savingStatus.clear()
+      const refresh = refreshPending
+      refreshPending = null
+      if (refresh?.()) await afterDecision()
     }
-  } catch (e) {
-    ElMessage.error(t('vul.statusUpdateFailed'))
   }
 }
 
-// 单条漏洞复验：下发复验任务到 worker，并轮询结果形成闭环
 async function handleReverify(row) {
+  if (reverifyBlocked(row)) return
+  const id = row.id
+  confirming.add(id)
+  const cancelled = () => disposed || row.id !== id || awaitingReverify(row)
+  try {
+    await confirmReverify(row, cancelled)
+  } finally {
+    confirming.delete(id)
+  }
+}
+
+async function confirmReverify(row, cancelled) {
   try {
     await ElMessageBox.confirm(t('vul.confirmReverify'), t('vul.reverify'), { type: 'warning' })
   } catch (e) {
     return // 用户取消
   }
+  if (cancelled()) return
 
   // 检查是否有在线 Worker
   try {
@@ -460,173 +625,174 @@ async function handleReverify(row) {
     const workerData = workerRes.data || workerRes
     const onlineWorkers = (workerData.list || []).filter(w => w.status === 'running')
     if (onlineWorkers.length === 0) {
-      ElMessage.warning(t('vul.noWorkerOnline'))
+      feedback.warning(t('vul.noWorkerOnline'))
       return
     }
   } catch (e) {
-    ElMessage.warning(t('vul.noWorkerOnline'))
+    feedback.warning(t('vul.noWorkerOnline'))
     return
   }
 
   try {
+    if (cancelled()) return
     const res = await reverifyVul({ ids: [row.id] })
+    if (cancelled()) return
     if (res.code !== 0) {
-      ElMessage.error(res.msg || t('vul.reverifyFail'))
+      feedback.error(res.msg || t('vul.reverifyFail'))
       return
     }
-    ElMessage.success(t('vul.reverifyStarted'))
+    feedback.success(t('vul.reverifyStarted'))
     startReverifyPoll(row)
   } catch (e) {
-    ElMessage.error(t('vul.reverifyFail'))
+    feedback.error(t('vul.reverifyFail'))
   }
 }
 
-// 启动复验结果轮询：每 3 秒查询一次漏洞详情，直到复验完成
+// 只限制本页的等待时间。停止读取不代表后台已结束，也不能据此再次提交。
 function startReverifyPoll(row) {
   const id = row.id
+  if (!id || disposed || reverifyTimers.has(id) || stoppedChecks.has(id)) return
+  const wait = { timer: null, deadline: null }
+  reverifyTimers.set(id, wait)
   reverifyingMap[id] = true
+  wait.deadline = setTimeout(() => {
+    if (reverifyTimers.get(id) !== wait) return
+    stopReverifyPoll(id)
+    stoppedChecks.set(id, 'reverifyTimeout')
+    feedback.warning(t('vul.reverifyWaitExpired'))
+  }, 60_000)
   const poll = async () => {
+    if (reverifyTimers.get(id) !== wait) return
+    let data
     try {
       const res = await request.post('/vul/detail', { id })
-      const data = res.code === 0 && res.data ? res.data : null
-      if (data && data.reverifyStatus === 'done') {
-        // 复验完成，合并最新数据并刷新列表
-        if (detailVisible.value && currentVul.value.id === id) {
-          Object.assign(currentVul.value, data)
-        }
-        ElMessage.success(t('vul.reverifyDone', {
-          conclusion: getReverifyConclusionLabel(data.reverifyConclusion)
-        }))
-        stopReverifyPoll(id)
-        proTableRef.value?.loadData()
-        emit('data-changed')
-      } else {
-        // 仍在进行中，继续轮询
-        reverifyTimers[id] = setTimeout(poll, 3000)
-      }
-    } catch (e) {
-      // 查询失败时停止轮询，避免死循环
-      stopReverifyPoll(id)
+      if (res.code === 0 && res.data?.id === id) data = res.data
+    } catch {
+      // 统一处理网络错误和无有效详情的响应。
     }
+    if (reverifyTimers.get(id) !== wait) return
+    if (data?.reverifyStatus === 'reverifying') {
+      wait.timer = setTimeout(poll, 3000)
+      return
+    }
+    stopReverifyPoll(id)
+    if (!reverifyFinished(data)) {
+      stoppedChecks.set(id, 'reverifyReadError')
+      feedback.warning(t('vul.reverifyQueryFailed'))
+      return
+    }
+    if (detailVisible.value && currentVul.value.id === id) {
+      setDetail(data)
+    }
+    const result = reverifyResult(data)
+    if (result.type === 'warning') {
+      feedback.warning(t('vul.reverifyPending', { reason: result.label }))
+    } else {
+      const message = data.status
+        ? t('vul.reverifyDone', { conclusion: result.label, status: getStatusLabel(data.status) })
+        : result.label
+      if (result.type === 'danger') feedback.warning(message)
+      else feedback.success(message)
+    }
+    afterDecision()
   }
-  reverifyTimers[id] = setTimeout(poll, 3000)
+  wait.timer = setTimeout(poll, 3000)
 }
 
 function stopReverifyPoll(id) {
-  if (reverifyTimers[id]) {
-    clearTimeout(reverifyTimers[id])
-    delete reverifyTimers[id]
+  const wait = reverifyTimers.get(id)
+  if (wait) {
+    clearTimeout(wait.timer)
+    clearTimeout(wait.deadline)
+    reverifyTimers.delete(id)
   }
   delete reverifyingMap[id]
 }
 
-function getReverifyConclusionType(conclusion) {
-  const map = {
-    fixed: 'success',
-    still_vuln: 'danger',
-    unreachable: 'warning',
-    reachable_untested: 'info'
-  }
-  return map[conclusion] || 'info'
+function reverifyLabel(value) {
+  return t('vul.' + reverifyLabels[value])
 }
 
-function getReverifyConclusionLabel(conclusion) {
-  const map = {
-    fixed: t('vul.reverifyConclusionFixed'),
-    still_vuln: t('vul.reverifyConclusionStillVuln'),
-    unreachable: t('vul.reverifyConclusionUnreachable'),
-    reachable_untested: t('vul.reverifyConclusionUntested')
+function reverifyResult(row) {
+  const stopped = stoppedChecks.get(row.id)
+  if (stopped) return { type: 'warning', label: t('vul.' + stopped) }
+  if (reverifyingMap[row.id] || row.reverifyStatus === 'reverifying') {
+    return { type: 'warning', label: reverifyLabel('reverifying'), loading: true }
   }
-  return map[conclusion] || conclusion
+  if (!row.reverifyStatus && !row.verifyPending) return { type: 'info', label: reverifyLabel('idle') }
+  if (row.reverifyStatus === 'done' && !row.verifyPending) {
+    if (row.reverifyConclusion === 'fixed') return { type: 'success', label: reverifyLabel('fixed') }
+    if (row.reverifyConclusion === 'still_vuln') return { type: 'danger', label: reverifyLabel('still_vuln') }
+  }
+  const reason = ['unreachable', 'reachable_untested'].includes(row.reverifyConclusion) ? row.reverifyConclusion : 'inconclusive'
+  return { type: 'warning', label: reverifyLabel(reason), note: row.reverifyMessage }
 }
 
 onBeforeUnmount(() => {
+  disposed = true
+  ++detailSequence
   // 组件卸载时清理复验轮询定时器
-  Object.values(reverifyTimers).forEach((timer) => clearTimeout(timer))
+  for (const id of reverifyTimers.keys()) stopReverifyPoll(id)
 })
 
-async function handleClear() {
-  try {
-    await ElMessageBox.confirm(t('vul.confirmClearAll'), t('common.warning'), {
-      type: 'error',
-      confirmButtonText: t('vul.confirmClearBtn'),
-      cancelButtonText: t('common.cancel')
-    })
-    const res = await request.post('/vul/clear', {})
-    if (res.code === 0) {
-      ElMessage.success(res.msg || t('vul.clearSuccess'))
-      proTableRef.value?.loadData()
-      emit('data-changed')
-    } else {
-      ElMessage.error(res.msg || t('vul.clearFailed'))
-    }
-  } catch (e) {
-    if (e !== 'cancel') {
-      console.error('清空漏洞失败:', e)
-    }
+function formatExportFilter(key, value) {
+  switch (key) {
+    case 'status': return getStatusLabel(value)
+    case 'reverifyStatus': return t('vul.reverifyStatus') + ' · ' + reverifyLabel(value)
+    case 'severity': return getSeverityLabel(value)
+    case 'isNew': return t('vul.filterNew')
+    case 'criticalOrHigh': return t('dashboard.criticalRisks')
+    case 'verifyPending': return t('vul.pending')
+    case 'targetId':
+    case 'authority': return t('vul.target') + ' · ' + value
+    case 'query': return t('common.search') + ' · ' + value
+    default: return t('asset.assetInventoryTab.filters') + ' · ' + value
   }
 }
 
 async function handleExport(command) {
-  let data = []
-  let filename = ''
-  const fetchExportRows = () => fetchAllPages('/vul/list', (page, pageSize) => ({
-    ...(proTableRef.value?.searchForm || {}),
-    ...mergedExtraParams.value,
-    page,
-    pageSize,
-  }))
+  const table = proTableRef.value
+  if (!table?.queryReady) return
+  let data
+  let filename
 
   if (command === 'selected-target' || command === 'selected-url') {
     if (selectedRows.value.length === 0) {
-      ElMessage.warning(t('vul.pleaseSelectVuls'))
+      feedback.warning(t('vul.pleaseSelectVuls'))
       return
     }
     data = selectedRows.value
     filename = command === 'selected-target' ? 'vul_targets_selected.txt' : 'vul_urls_selected.txt'
   } else if (command === 'csv') {
-    ElMessage.info(t('asset.gettingAllData'))
     try {
-      data = await fetchExportRows()
-    } catch (e) { ElMessage.error(t('asset.getDataFailed')); return }
+      data = await table.fetchAllExportRows()
+      if (data === null || table !== proTableRef.value || !table.queryReady) return
+      if (!Array.isArray(data) || data.length !== table.pagination.total) throw new Error('Incomplete export')
+    } catch (e) { feedback.error(t('asset.getDataFailed')); return }
 
-    if (data.length === 0) { ElMessage.warning(t('asset.noDataToExport')); return }
+    if (data.length === 0) { feedback.warning(t('asset.noDataToExport')); return }
 
-    const headers = ['VulName', 'Severity', 'Target', 'URL', 'POC', 'Tags', 'Status', 'Result', 'CreateTime', 'UpdateTime']
-    const csvRows = [headers.join(',')]
-    for (const row of data) {
-      csvRows.push([
-        escapeCsvField(row.vulName || ''),
-        escapeCsvField(row.severity || ''),
-        escapeCsvField(row.authority || ''),
-        escapeCsvField(row.url || ''),
-        escapeCsvField(row.pocFile || ''),
-        escapeCsvField((row.tags || []).join(';')),
-        escapeCsvField(row.status || ''),
-        escapeCsvField(row.result || ''),
-        escapeCsvField(row.createTime || ''),
-        escapeCsvField(row.updateTime || '')
-      ].join(','))
+    try {
+      const headers = ['VulName', 'Severity', 'Target', 'URL', 'POC', 'Tags', 'Status', 'Result', 'CreateTime', 'UpdateTime']
+      const rows = csvRecords(data, row => [
+        row.vulName, row.severity, row.authority, row.url, row.pocFile,
+        csvList(row.tags ?? []), row.status || 'open', row.result, row.createTime, row.updateTime
+      ])
+      downloadInventoryCsv(`vulnerabilities_${new Date().toISOString().slice(0, 10)}.csv`, headers, rows)
+      feedback.success(t('asset.exportSuccess', { count: data.length }))
+    } catch (error) {
+      feedback.error(csvErrorMessage(t, error))
     }
-    const BOM = '\uFEFF'
-    const blob = new Blob([BOM + csvRows.join('\n')], { type: 'text/csv;charset=utf-8' })
-    const url = URL.createObjectURL(blob)
-    const link = document.createElement('a')
-    link.href = url
-    link.download = `vulnerabilities_${new Date().toISOString().slice(0, 10)}.csv`
-    document.body.appendChild(link); link.click(); document.body.removeChild(link)
-    URL.revokeObjectURL(url)
-    ElMessage.success(t('asset.exportSuccess', { count: data.length }))
     return
   } else {
-    ElMessage.info(t('asset.gettingAllData'))
     try {
-      data = await fetchExportRows()
-    } catch (e) { ElMessage.error(t('asset.getDataFailed')); return }
+      data = await proTableRef.value.fetchAllExportRows()
+      if (!data) return
+    } catch (e) { feedback.error(t('asset.getDataFailed')); return }
     filename = command === 'all-target' ? 'vul_targets_all.txt' : 'vul_urls_all.txt'
   }
 
-  if (data.length === 0) { ElMessage.warning(t('asset.noDataToExport')); return }
+  if (data.length === 0) { feedback.warning(t('asset.noDataToExport')); return }
 
   const seen = new Set()
   const exportData = []
@@ -639,7 +805,7 @@ async function handleExport(command) {
       if (row.url && !seen.has(row.url)) { seen.add(row.url); exportData.push(row.url) }
     }
   }
-  if (exportData.length === 0) { ElMessage.warning(t('asset.noDataToExport')); return }
+  if (exportData.length === 0) { feedback.warning(t('asset.noDataToExport')); return }
 
   const blob = new Blob([exportData.join('\n')], { type: 'text/plain;charset=utf-8' })
   const url = URL.createObjectURL(blob)
@@ -647,20 +813,13 @@ async function handleExport(command) {
   link.href = url; link.download = filename
   document.body.appendChild(link); link.click(); document.body.removeChild(link)
   URL.revokeObjectURL(url)
-  ElMessage.success(t('asset.exportSuccess', { count: exportData.length }))
-}
-
-function escapeCsvField(field) {
-  if (field == null) return ''
-  const str = String(field)
-  if (str.includes(',') || str.includes('"') || str.includes('\n') || str.includes('\r')) {
-    return '"' + str.replace(/"/g, '""') + '"'
-  }
-  return str
+  feedback.success(t('asset.exportSuccess', { count: exportData.length }))
 }
 
 function refresh() {
-  proTableRef.value?.loadData()
+  const table = proTableRef.value
+  table?.handleSearch?.cancel?.()
+  return table?.loadData()
 }
 
 const jsfinderTagMap = {
@@ -794,15 +953,25 @@ defineExpose({ refresh })
 </script>
 
 <style scoped lang="scss">
+.remediation {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .vul-view {
   height: 100%;
 
   .vul-filter-tabs {
-    margin-bottom: 16px;
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 4px;
+    margin-bottom: var(--ui-gap);
+    overflow-x: auto;
+    scrollbar-width: thin;
+    padding-block: 2px;
+
+    .el-radio-group {
+      flex-wrap: nowrap;
+      width: max-content;
+      max-width: none;
+    }
   }
 
   .vul-name-cell {
@@ -848,19 +1017,13 @@ defineExpose({ refresh })
 
   .operation-cell {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 4px;
     white-space: nowrap;
   }
 
-  // 鼠标悬停右侧固定操作栏时，将其层级提升到 table tooltip 之上，
-  // 确保能优先捕获鼠标事件并隐藏 tooltip，保护操作按钮不被遮挡。
-  // Element Plus 2.4 用 sticky 列（el-table-fixed-column--right），旧版用 .el-table__fixed-right。
-  :deep(.el-table-fixed-column--right), :deep(.el-table__fixed-right) {
-    &:hover {
-      z-index: 9999 !important;
-    }
-  }
+  .review-date { font-size: 12px; color: var(--el-text-color-secondary); }
 
   .dropdown-danger {
     color: var(--el-color-danger);
@@ -921,12 +1084,6 @@ defineExpose({ refresh })
       background: hsl(var(--muted) / 0.3);
       border-radius: 4px;
       font-size: 12px;
-
-      .matcher-label {
-        color: hsl(var(--muted-foreground));
-        font-weight: 500;
-        flex-shrink: 0;
-      }
 
       .matcher-regex {
         font-family: 'Consolas', 'Monaco', monospace;
