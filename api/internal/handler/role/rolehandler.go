@@ -4,6 +4,7 @@ import (
 	"net/http"
 
 	"cscan/api/internal/logic"
+	"cscan/api/internal/middleware"
 	"cscan/api/internal/svc"
 	"cscan/api/internal/types"
 	"cscan/pkg/response"
@@ -28,8 +29,8 @@ func RoleListHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 func RoleDetailHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.RoleReq
-		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+		if !middleware.ReadManagementWrite(w, r, &req) {
+			response.ParamError(w, "角色参数格式错误")
 			return
 		}
 
@@ -47,8 +48,8 @@ func RoleDetailHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 func RoleCreateHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.RoleCreateReq
-		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+		if !middleware.ReadManagementWrite(w, r, &req) {
+			response.ParamError(w, "角色参数格式错误")
 			return
 		}
 
@@ -66,8 +67,8 @@ func RoleCreateHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 func RoleUpdateHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.RoleUpdateReq
-		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+		if !middleware.ReadManagementWrite(w, r, &req) {
+			response.ParamError(w, "角色参数格式错误")
 			return
 		}
 
@@ -85,8 +86,8 @@ func RoleUpdateHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 func RoleDeleteHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.RoleReq
-		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+		if !middleware.ReadManagementWrite(w, r, &req) {
+			response.ParamError(w, "角色参数格式错误")
 			return
 		}
 

@@ -46,15 +46,11 @@ func (l *LoginLogic) Login(req *types.LoginReq) (resp *types.LoginResp, err erro
 	if verifyErr != nil {
 		// 基础设施错误（MongoDB 故障、context 超时等）必须与认证失败区分开。
 		// 不能返回 401 "用户名或密码错误"，否则会误导用户。
-		l.Logger.Errorf("login verify failed: username=%s err=%v", req.Username, verifyErr)
+		l.Errorf("login verify failed: err=%T", verifyErr)
 		return nil, ErrAuthServiceUnavailable
 	}
 	if !ok {
 		// 认证失败：进一步区分"待审核"/"已禁用"/"密码错误"
-		user, findErr := l.svcCtx.UserModel.FindByUsername(verifyCtx, req.Username)
-		if findErr != nil {
-			l.Logger.Errorf("login find user failed: username=%s err=%v", req.Username, findErr)
-		}
 		if user != nil {
 			if user.Status == "pending" {
 				return &types.LoginResp{
@@ -77,21 +73,18 @@ func (l *LoginLogic) Login(req *types.LoginReq) (resp *types.LoginResp, err erro
 
 	// 更新登录时间（非关键路径，失败不影响登录）
 	if err := l.svcCtx.UserModel.UpdateLoginTime(l.ctx, user.Id.Hex()); err != nil {
-		l.Logger.Errorf("更新登录时间失败: %v", err)
+		l.Errorf("更新登录时间失败: %T", err)
 	}
 
 	// 确定用户角色，默认为 user
-	role := user.Role
-	if role == "" {
-		role = model.RoleUser
-	}
+	role := user.EffectiveRole()
 
 	// 生成JWT Token
 	now := time.Now().Unix()
 	accessExpire := l.svcCtx.Config.Auth.AccessExpire
-	token, err := l.generateToken(user.Id.Hex(), user.Username, role, now, accessExpire)
+	token, err := l.generateToken(user, now, accessExpire)
 	if err != nil {
-		l.Logger.Errorf("generate token failed: username=%s err=%v", req.Username, err)
+		l.Errorf("generate token failed: err=%T", err)
 		return nil, err
 	}
 
@@ -108,13 +101,14 @@ func (l *LoginLogic) Login(req *types.LoginReq) (resp *types.LoginResp, err erro
 	}, nil
 }
 
-func (l *LoginLogic) generateToken(userId, username, role string, iat, expire int64) (string, error) {
+func (l *LoginLogic) generateToken(user *model.User, iat, expire int64) (string, error) {
 	claims := jwt.MapClaims{
-		"userId":   userId,
-		"username": username,
-		"role":     role,
-		"iat":      iat,
-		"exp":      iat + expire,
+		"userId":         user.Id.Hex(),
+		"username":       user.Username,
+		"role":           user.EffectiveRole(),
+		"sessionVersion": user.SessionVersion,
+		"iat":            iat,
+		"exp":            iat + expire,
 	}
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
 	return token.SignedString([]byte(l.svcCtx.Config.Auth.AccessSecret))

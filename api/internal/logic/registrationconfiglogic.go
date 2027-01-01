@@ -6,25 +6,16 @@ import (
 
 	"cscan/api/internal/svc"
 	"cscan/api/internal/types"
-	"cscan/pkg/xerr"
 
 	"github.com/zeromicro/go-zero/core/logx"
-	"go.mongodb.org/mongo-driver/bson"
-	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
 const registrationConfigKey = "registration_config"
 
-// loadRegistrationConfig 读取注册配置；未配置或读取失败时返回默认值（关闭注册 + 需审核）
-func loadRegistrationConfig(ctx context.Context, svcCtx *svc.ServiceContext) types.RegistrationConfig {
-	collection := svcCtx.MongoClient.Database(svcCtx.Config.Mongo.DbName).Collection("system_config")
-	var result struct {
-		Config types.RegistrationConfig `bson:"config"`
-	}
-	if err := collection.FindOne(ctx, bson.M{"key": registrationConfigKey}).Decode(&result); err != nil {
-		return types.RegistrationConfig{Enabled: false, RequireApproval: true}
-	}
-	return result.Config
+// 仅未配置时使用默认值。数据库不可用或旧记录不完整时，不得把默认值当作已保存状态。
+func loadRegistrationConfig(ctx context.Context, svcCtx *svc.ServiceContext) (types.RegistrationConfig, bool, error) {
+	setting, err := loadManagedSetting(ctx, svcCtx, registrationConfigKey)
+	return setting.registration, setting.revision != settingAbsent && err == nil, err
 }
 
 // RegistrationConfigGetLogic 获取注册配置
@@ -43,15 +34,17 @@ func NewRegistrationConfigGetLogic(ctx context.Context, svcCtx *svc.ServiceConte
 }
 
 func (l *RegistrationConfigGetLogic) Get() (*types.RegistrationConfigResp, error) {
-	config := loadRegistrationConfig(l.ctx, l.svcCtx)
-	if config.UpdateTime == "" {
-		config.UpdateTime = time.Now().Format("2006-01-02 15:04:05")
+	setting, err := loadManagedSetting(l.ctx, l.svcCtx, registrationConfigKey)
+	if err != nil {
+		return &types.RegistrationConfigResp{Code: 500, Msg: "注册配置读取失败"}, nil
 	}
 
 	return &types.RegistrationConfigResp{
-		Code:   0,
-		Msg:    "success",
-		Config: &config,
+		Code:       0,
+		Msg:        "success",
+		Configured: setting.revision != settingAbsent,
+		Revision:   setting.revision,
+		Config:     &setting.registration,
 	}, nil
 }
 
@@ -77,21 +70,18 @@ func (l *RegistrationConfigSaveLogic) Save(req *types.RegistrationConfigSaveReq)
 		UpdateTime:      time.Now().Format("2006-01-02 15:04:05"),
 	}
 
-	collection := l.svcCtx.MongoClient.Database(l.svcCtx.Config.Mongo.DbName).Collection("system_config")
-	filter := bson.M{"key": registrationConfigKey}
-	update := bson.M{
-		"$set": bson.M{
-			"key":    registrationConfigKey,
-			"config": config,
-		},
+	revision, code := saveManagedSetting(l.ctx, l.svcCtx, registrationConfigKey, req.Revision, config)
+	if code == 409 {
+		return &types.RegistrationConfigResp{Code: 409, Msg: "注册配置已变化，请重新加载"}, nil
 	}
-	if _, err := collection.UpdateOne(l.ctx, filter, update, options.Update().SetUpsert(true)); err != nil {
-		return nil, xerr.NewServerError("保存注册配置失败: " + err.Error())
+	if code != 0 {
+		return &types.RegistrationConfigResp{Code: code, Msg: "保存注册配置失败"}, nil
 	}
-
 	return &types.RegistrationConfigResp{
-		Code:   0,
-		Msg:    "保存成功",
-		Config: &config,
+		Code:       0,
+		Msg:        "保存成功",
+		Configured: true,
+		Revision:   revision,
+		Config:     &config,
 	}, nil
 }

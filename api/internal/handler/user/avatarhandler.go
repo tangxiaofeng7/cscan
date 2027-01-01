@@ -1,7 +1,7 @@
 package user
 
 import (
-	"errors"
+	"io"
 	"net/http"
 
 	"cscan/api/internal/logic"
@@ -11,7 +11,6 @@ import (
 	"cscan/pkg/response"
 	"cscan/pkg/xerr"
 
-	"github.com/zeromicro/go-zero/core/logx"
 	"github.com/zeromicro/go-zero/rest/httpx"
 )
 
@@ -19,24 +18,34 @@ import (
 // 管理员在用户管理中为任意用户上传头像；普通用户也可上传自己的头像。
 func UserAvatarUploadHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		// 限制单次上传体积（5MB）
-		if err := r.ParseMultipartForm(5 << 20); err != nil {
+		if middleware.GetUserId(r.Context()) == "" {
+			response.ErrorWithCode(w, xerr.Unauthorized, "未认证")
+			return
+		}
+		// ParseMultipartForm 的参数只控制内存使用量，另行限制整个请求体。
+		const maxRequest = 5 << 20
+		r.Body = http.MaxBytesReader(w, r.Body, maxRequest)
+		if r.ContentLength > maxRequest || r.ParseMultipartForm(maxRequest) != nil {
 			response.ParamError(w, "头像文件过大或格式错误")
 			return
 		}
 
-		file, header, err := r.FormFile("file")
-		if err != nil {
-			response.ParamError(w, "请上传头像文件")
+		defer r.MultipartForm.RemoveAll()
+		files := r.MultipartForm.File["file"]
+		if len(files) != 1 || len(r.MultipartForm.File) != 1 {
+			response.ParamError(w, "请上传一个头像文件")
 			return
 		}
-		defer file.Close()
+		// 表单解析在 MIME 结束边界停下。发布前用同一个 MaxBytesReader 读完请求体。
+		if _, err := io.Copy(io.Discard, r.Body); err != nil {
+			response.ParamError(w, "头像文件过大或格式错误")
+			return
+		}
 
 		l := logic.NewUserAvatarUploadLogic(r.Context(), svcCtx)
-		resp, err := l.Upload(header)
+		resp, err := l.Upload(files[0])
 		if err != nil {
-			logx.Errorf("[UserAvatarUpload] upload failed: %v", err)
-			response.ErrorWithCode(w, xerr.ServerError, err.Error())
+			response.Error(w, err)
 			return
 		}
 		httpx.OkJson(w, resp)
@@ -46,15 +55,14 @@ func UserAvatarUploadHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 // UserUpdateAvatarHandler 更新当前登录用户的头像（自助）
 func UserUpdateAvatarHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		var req types.UserUpdateAvatarReq
-		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
-			return
-		}
-
 		userId := middleware.GetUserId(r.Context())
 		if userId == "" {
-			response.Error(w, errors.New("未认证"))
+			response.ErrorWithCode(w, xerr.Unauthorized, "未认证")
+			return
+		}
+		var req types.UserUpdateAvatarReq
+		if !middleware.ReadManagementWrite(w, r, &req) {
+			response.ParamError(w, "头像参数格式错误")
 			return
 		}
 

@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"cscan/internal/model"
 
@@ -16,11 +17,11 @@ import (
 func buildMW(lookup map[string]lookupResult) *AuthMiddleware {
 	mw := NewAuthMiddleware("test-secret")
 	mw.UserModel = nil
-	mw.PATLookup = func(ctx context.Context, token string) (primitive.ObjectID, string, string, primitive.ObjectID, []string, error) {
+	mw.PATLookup = func(ctx context.Context, token string) (PATIdentity, error) {
 		if r, ok := lookup[token]; ok {
-			return r.userId, r.role, r.status, r.tokenId, r.scopes, nil
+			return PATIdentity{UserID: r.userId, Role: r.role, Status: r.status, TokenID: r.tokenId, Scopes: r.scopes}, nil
 		}
-		return primitive.NilObjectID, "", "", primitive.NilObjectID, nil, nil
+		return PATIdentity{}, nil
 	}
 	mw.PATRecorder = nil
 	return mw
@@ -32,6 +33,39 @@ type lookupResult struct {
 	status  string
 	tokenId primitive.ObjectID
 	scopes  []string
+}
+
+func TestPATRateLimitUsesIndependentPrivateKeys(t *testing.T) {
+	tokens := []string{"cscan_pat_same_test_prefix_1234567890_first", "cscan_pat_same_test_prefix_1234567890_second"}
+	records := make(map[string]lookupResult)
+	for _, token := range tokens {
+		records[token] = lookupResult{
+			userId: primitive.NewObjectID(), role: "user", status: model.StatusEnable, tokenId: primitive.NewObjectID(),
+		}
+	}
+	limiter := NewTokenRateLimiter(1, 5*time.Second)
+	t.Cleanup(limiter.Stop)
+	h := buildMW(records).WithRateLimiter(limiter).Handle(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	request := func(token string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodPost, "/api/v1/user/profile/get", nil)
+		r.Header.Set("Authorization", "Bearer "+token)
+		w := httptest.NewRecorder()
+		h(w, r)
+		return w
+	}
+	for _, token := range tokens {
+		assert.Equal(t, http.StatusOK, request(token).Code)
+		limited := request(token)
+		assert.Equal(t, http.StatusTooManyRequests, limited.Code)
+		assert.Equal(t, "5", limited.Header().Get("Retry-After"))
+	}
+	limiter.mu.Lock()
+	defer limiter.mu.Unlock()
+	for key := range limiter.buckets {
+		assert.NotContains(t, key, model.PATPrefix)
+	}
 }
 
 func TestPATRoute_Success(t *testing.T) {
@@ -68,6 +102,42 @@ func TestPATRoute_UnknownToken_Unauthorized(t *testing.T) {
 	handler.ServeHTTP(rec, req)
 
 	assert.Equal(t, http.StatusUnauthorized, rec.Code)
+}
+
+func TestBearerHeaderAndPeerAddress(t *testing.T) {
+	const token = "cscan_pat_example"
+	mw := buildMW(map[string]lookupResult{token: {userId: primitive.NewObjectID(), tokenId: primitive.NewObjectID(), status: model.StatusEnable}})
+	handler := mw.Handle(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
+	for _, tc := range []struct {
+		name    string
+		headers []string
+		want    int
+	}{
+		{"URL alone", nil, 401},
+		{"ambiguous", []string{"Bearer " + token, "Bearer " + token}, 401},
+		{"wrong scheme", []string{"Basic " + token}, 401},
+		{"valid header", []string{"bearer  " + token}, 200},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest("GET", "/api/v1/user/profile/get?token="+token, nil)
+			for _, h := range tc.headers {
+				r.Header.Add("Authorization", h)
+			}
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, r)
+			assert.Equal(t, tc.want, rec.Code)
+		})
+	}
+	for remote, want := range map[string]string{
+		"[2001:db8::2]:1234": "2001:db8::2", "2001:db8::2": "2001:db8::2",
+		"[::ffff:192.0.2.10]:1234": "192.0.2.10", "192.0.2.1:80": "192.0.2.1", "bad-host": "",
+	} {
+		r := httptest.NewRequest("GET", "/", nil)
+		r.RemoteAddr = remote
+		r.Header.Set("X-Real-IP", "198.51.100.7")
+		r.Header.Set("X-Forwarded-For", "198.51.100.1, 198.51.100.2")
+		assert.Equal(t, want, clientIP(r), remote)
+	}
 }
 
 func TestPATRoute_DisabledToken_Unauthorized(t *testing.T) {
@@ -122,8 +192,8 @@ func TestPATRoute_NoAuth_Unauthorized(t *testing.T) {
 func TestPATRoute_NilRecorder_NoPanic(t *testing.T) {
 	uid := primitive.NewObjectID()
 	mw := NewAuthMiddleware("test-secret")
-	mw.PATLookup = func(ctx context.Context, token string) (primitive.ObjectID, string, string, primitive.ObjectID, []string, error) {
-		return uid, "user", model.StatusEnable, primitive.NewObjectID(), nil, nil
+	mw.PATLookup = func(ctx context.Context, token string) (PATIdentity, error) {
+		return PATIdentity{UserID: uid, Role: "user", Status: model.StatusEnable, TokenID: primitive.NewObjectID()}, nil
 	}
 	mw.PATRecorder = nil
 

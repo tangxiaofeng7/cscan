@@ -2,9 +2,8 @@ package middleware
 
 import (
 	"context"
-	"encoding/json"
-	"fmt"
 	"net/http"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -18,16 +17,30 @@ import (
 type ContextKey string
 
 const (
-	UserIdKey   ContextKey = "userId"
-	UsernameKey ContextKey = "username"
-	RoleKey     ContextKey = "role"
-	TokenIdKey  ContextKey = "tokenId"
+	UserIdKey         ContextKey = "userId"
+	UsernameKey       ContextKey = "username"
+	RoleKey           ContextKey = "role"
+	TokenIdKey        ContextKey = "tokenId"
+	patScopesKey      ContextKey = "patScopes"
+	patGrantKey       ContextKey = "patGrant"
+	sessionVersionKey ContextKey = "sessionVersion"
+	peerIPKey         ContextKey = "peerIp"
 )
 
-// PATLookup 由调用方注入的 PAT 认证回调。
-// 入参为 token 明文，返回 (userId, role, status, tokenId, scopes, error)；
-// token 不存在/失效时返回 (primitive.NilObjectID, "", "", primitive.NilObjectID, nil, nil)。
-type PATLookup func(ctx context.Context, token string) (userId primitive.ObjectID, role, status string, tokenId primitive.ObjectID, scopes []string, err error)
+type PATIdentity struct {
+	UserID, TokenID primitive.ObjectID
+	Role, Status    string
+	SessionVersion  int64
+	Scopes          []string
+	Grant           *model.APIGrant
+}
+
+type PATLookup func(ctx context.Context, token string) (PATIdentity, error)
+
+func TokenGrant(ctx context.Context) *model.APIGrant {
+	grant, _ := ctx.Value(patGrantKey).(*model.APIGrant)
+	return grant
+}
 
 // PATUsageRecorder 异步记录 PAT 使用信息的回调（可不提供）
 type PATUsageRecorder func(ctx context.Context, tokenId primitive.ObjectID, ip string)
@@ -36,13 +49,24 @@ type PATUsageRecorder func(ctx context.Context, tokenId primitive.ObjectID, ip s
 // 入参为角色名，返回该角色是否具备管理员接口权限。
 type RoleAdminLookup func(ctx context.Context, role string) bool
 
+// SessionLookup reads the current account for every browser session request.
+type SessionLookup func(context.Context, primitive.ObjectID) (*model.User, error)
+
+type sessionClaims struct {
+	jwt.RegisteredClaims
+	UserID         string `json:"userId"`
+	Role           string `json:"role"`
+	SessionVersion int64  `json:"sessionVersion"`
+}
+
 type AuthMiddleware struct {
-	AccessSecret string
-	UserModel    *model.UserModel
-	PATLookup    PATLookup
-	PATRecorder  PATUsageRecorder
-	RateLimiter  *TokenRateLimiter // PAT 认证限流器（可选）
-	RoleAdmin    RoleAdminLookup   // 管理员角色判定（可选，未注入时仅认内置 admin/superadmin）
+	AccessSecret  string
+	UserModel     *model.UserModel
+	PATLookup     PATLookup
+	PATRecorder   PATUsageRecorder
+	RateLimiter   *TokenRateLimiter // PAT 认证限流器（可选）
+	RoleAdmin     RoleAdminLookup   // 管理员角色判定（可选，未注入时仅认内置 admin/superadmin）
+	sessionLookup SessionLookup
 }
 
 func NewAuthMiddleware(accessSecret string) *AuthMiddleware {
@@ -71,22 +95,26 @@ func (m *AuthMiddleware) WithRoleAdmin(lookup RoleAdminLookup) *AuthMiddleware {
 	return m
 }
 
+func (m *AuthMiddleware) WithSessionLookup(lookup SessionLookup) *AuthMiddleware {
+	m.sessionLookup = lookup
+	return m
+}
+
 func (m *AuthMiddleware) Handle(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		// Audit the direct peer, ignoring arbitrary text in forwarding headers.
+		if host := clientIP(r); host != "" {
+			r = r.WithContext(context.WithValue(r.Context(), peerIPKey, host))
+		}
 		var tokenStr string
 
-		authHeader := r.Header.Get("Authorization")
-		if authHeader != "" {
-			parts := strings.SplitN(authHeader, " ", 2)
-			if len(parts) == 2 && parts[0] == "Bearer" {
-				tokenStr = parts[1]
+		if headers := r.Header.Values("Authorization"); len(headers) == 1 {
+			if scheme, value, ok := strings.Cut(headers[0], " "); ok && strings.EqualFold(scheme, "Bearer") {
+				tokenStr = strings.TrimSpace(value)
 			}
 		}
-		if tokenStr == "" {
-			tokenStr = r.URL.Query().Get("token")
-		}
 
-		if tokenStr == "" {
+		if tokenStr == "" || strings.ContainsAny(tokenStr, ", \t\r\n") {
 			unauthorized(w, "未提供认证信息")
 			return
 		}
@@ -102,12 +130,10 @@ func (m *AuthMiddleware) Handle(next http.HandlerFunc) http.HandlerFunc {
 		}
 
 		// JWT 路径
-		token, err := jwt.Parse(tokenStr, func(token *jwt.Token) (interface{}, error) {
-			if _, ok := token.Method.(*jwt.SigningMethodHMAC); !ok {
-				return nil, fmt.Errorf("unexpected signing method: %v", token.Header["alg"])
-			}
+		var claims sessionClaims
+		token, err := jwt.ParseWithClaims(tokenStr, &claims, func(token *jwt.Token) (interface{}, error) {
 			return []byte(m.AccessSecret), nil
-		})
+		}, jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}))
 		if err != nil || !token.Valid {
 			// 区分过期 / 签名错误 / 其他无效，便于前端精准引导用户重新登录
 			if ve, ok := err.(*jwt.ValidationError); ok {
@@ -124,25 +150,39 @@ func (m *AuthMiddleware) Handle(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 
-		claims, ok := token.Claims.(jwt.MapClaims)
-		if !ok {
-			unauthorized(w, "Token解析失败")
+		uid, err := primitive.ObjectIDFromHex(claims.UserID)
+		if err != nil || uid.IsZero() || claims.Role == "" || claims.ExpiresAt == nil || claims.SessionVersion < 0 {
+			unauthorized(w, "登录信息无效，请重新登录")
 			return
 		}
-
-		ctx := r.Context()
-		if userId, ok := claims["userId"].(string); ok {
-			ctx = context.WithValue(ctx, UserIdKey, userId)
+		if m.sessionLookup == nil {
+			sessionUnavailable(w)
+			return
 		}
-		if username, ok := claims["username"].(string); ok {
-			ctx = context.WithValue(ctx, UsernameKey, username)
+		readCtx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+		user, err := m.sessionLookup(readCtx, uid)
+		cancel()
+		if err != nil {
+			sessionUnavailable(w)
+			return
 		}
-		if role, ok := claims["role"].(string); ok {
-			ctx = context.WithValue(ctx, RoleKey, role)
+		// Legacy accounts and JWTs both start at version zero. Sensitive changes
+		// increase the version in the same write, even if a role is later restored.
+		if user == nil || user.Id != uid || user.Status != model.StatusEnable ||
+			user.SessionVersion != claims.SessionVersion || user.EffectiveRole() != claims.Role {
+			unauthorized(w, "登录已失效，请重新登录")
+			return
 		}
-
+		ctx := context.WithValue(r.Context(), UserIdKey, uid.Hex())
+		ctx = context.WithValue(ctx, UsernameKey, user.Username)
+		ctx = context.WithValue(ctx, RoleKey, user.EffectiveRole())
+		ctx = context.WithValue(ctx, sessionVersionKey, user.SessionVersion)
 		next(w, r.WithContext(ctx))
 	}
+}
+
+func sessionUnavailable(w http.ResponseWriter) {
+	response.StatusError(w, http.StatusServiceUnavailable, "认证服务暂时不可用，请稍后重试")
 }
 
 func (m *AuthMiddleware) handlePAT(w http.ResponseWriter, r *http.Request, tokenStr string, next http.HandlerFunc) {
@@ -150,29 +190,25 @@ func (m *AuthMiddleware) handlePAT(w http.ResponseWriter, r *http.Request, token
 
 	// PAT 认证限流：防止暴力破解
 	if m.RateLimiter != nil {
-		clientKey := tokenStr // 使用 token 本身作为限流 key
-		if len(clientKey) > 32 {
-			clientKey = clientKey[:32] // 避免 key 过长
-		}
-		b := m.RateLimiter.bucket(clientKey)
-		if !b.allow() {
-			w.Header().Set("Retry-After", "60")
-			w.WriteHeader(http.StatusTooManyRequests)
-			response.ErrorWithCode(w, http.StatusTooManyRequests, "PAT认证请求过于频繁")
+		if retry := m.RateLimiter.take("pat:" + model.HashPAT(tokenStr)); retry > 0 {
+			rateLimited(w, retry, "PAT认证请求过于频繁")
 			return
 		}
 	}
 
-	uid, role, status, tokenId, scopes, err := m.PATLookup(ctx, tokenStr)
+	lookupCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	identity, err := m.PATLookup(lookupCtx, tokenStr)
+	cancel()
 	if err != nil {
+		sessionUnavailable(w)
+		return
+	}
+	uid, tokenId, role, scopes := identity.UserID, identity.TokenID, identity.Role, identity.Scopes
+	if uid.IsZero() || tokenId.IsZero() {
 		unauthorized(w, "Token无效或已过期")
 		return
 	}
-	if uid.IsZero() {
-		unauthorized(w, "Token无效或已过期")
-		return
-	}
-	if status != model.StatusEnable {
+	if identity.Status != model.StatusEnable {
 		unauthorized(w, "Token已失效")
 		return
 	}
@@ -188,11 +224,20 @@ func (m *AuthMiddleware) handlePAT(w http.ResponseWriter, r *http.Request, token
 	newCtx := context.WithValue(ctx, UserIdKey, uid.Hex())
 	newCtx = context.WithValue(newCtx, UsernameKey, "")
 	newCtx = context.WithValue(newCtx, RoleKey, role)
+	newCtx = context.WithValue(newCtx, sessionVersionKey, identity.SessionVersion)
 	newCtx = context.WithValue(newCtx, TokenIdKey, tokenId.Hex())
+	newCtx = context.WithValue(newCtx, patScopesKey, scopes)
+	if grant := identity.Grant; grant != nil {
+		if len(grant.OrgIDs) == 0 || len(grant.Routes) == 0 {
+			forbidden(w, "令牌没有可用的组织授权")
+			return
+		}
+		newCtx = context.WithValue(newCtx, patGrantKey, grant)
+	}
 
 	// 异步记录使用信息，避免阻塞请求
 	if m.PATRecorder != nil {
-		ip := clientIP(r)
+		ip := GetPeerIP(ctx)
 		go func(id primitive.ObjectID, ipStr string) {
 			recCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
@@ -204,39 +249,34 @@ func (m *AuthMiddleware) handlePAT(w http.ResponseWriter, r *http.Request, token
 }
 
 func clientIP(r *http.Request) string {
-	if v := r.Header.Get("X-Forwarded-For"); v != "" {
-		if idx := strings.Index(v, ","); idx > 0 {
-			return strings.TrimSpace(v[:idx])
-		}
-		return strings.TrimSpace(v)
+	// API 也可直接访问，未配置受信代理时只记录连接对端，不能采信客户端转发头。
+	if peer, err := netip.ParseAddrPort(r.RemoteAddr); err == nil {
+		return peer.Addr().Unmap().WithZone("").String()
 	}
-	if v := r.Header.Get("X-Real-IP"); v != "" {
-		return strings.TrimSpace(v)
+	if peer, err := netip.ParseAddr(r.RemoteAddr); err == nil {
+		return peer.Unmap().WithZone("").String()
 	}
-	// 截掉端口
-	host := r.RemoteAddr
-	if idx := strings.LastIndex(host, ":"); idx > 0 {
-		host = host[:idx]
-	}
-	return strings.TrimSpace(host)
+	return ""
 }
 
 func unauthorized(w http.ResponseWriter, msg string) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusUnauthorized)
-	json.NewEncoder(w).Encode(map[string]interface{}{
-		"code": 401,
-		"msg":  msg,
-	})
+	response.StatusError(w, http.StatusUnauthorized, msg)
 }
 
 func forbidden(w http.ResponseWriter, msg string) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusForbidden)
-	json.NewEncoder(w).Encode(map[string]interface{}{
-		"code": 403,
-		"msg":  msg,
-	})
+	response.StatusError(w, http.StatusForbidden, msg)
+}
+
+func GetPeerIP(ctx context.Context) string {
+	address, _ := ctx.Value(peerIPKey).(string)
+	return address
+}
+
+// Bind issuance to the session authenticated at request entry. A concurrent
+// password or role change must never upgrade a pending issuance to a new version.
+func GetSessionVersion(ctx context.Context) int64 {
+	version, _ := ctx.Value(sessionVersionKey).(int64)
+	return version
 }
 
 // GetUserId 从Context获取用户ID
