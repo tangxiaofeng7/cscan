@@ -3,9 +3,7 @@ package onlineapi
 import (
 	"context"
 	"encoding/base64"
-	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -102,27 +100,22 @@ func (c *FofaClient) Search(ctx context.Context, query string, page, size int) (
 
 	req, err := http.NewRequestWithContext(ctx, "GET", apiURL, nil)
 	if err != nil {
-		return nil, err
-	}
-
-	resp, err := c.client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("FOFA 请求构造失败")
 	}
 
 	var result FofaResult
-	if err := json.Unmarshal(body, &result); err != nil {
+	if err := readProviderJSON(c.client, req, &result); err != nil {
 		return nil, err
 	}
 
 	if result.Error {
-		return nil, fmt.Errorf("fofa error: %s", result.ErrMsg)
+		if strings.HasPrefix(result.ErrMsg, "[820031]") {
+			return nil, fmt.Errorf("FOFA 配额不足")
+		}
+		if strings.Contains(result.ErrMsg, "45012") {
+			return nil, fmt.Errorf("FOFA 请求过于频繁 (45012)")
+		}
+		return nil, fmt.Errorf("FOFA 拒绝请求")
 	}
 
 	return &result, nil

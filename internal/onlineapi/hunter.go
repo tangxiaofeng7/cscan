@@ -3,9 +3,7 @@ package onlineapi
 import (
 	"context"
 	"encoding/base64"
-	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"time"
@@ -37,7 +35,7 @@ type HunterResponse struct {
 // HunterData Hunter数据
 type HunterData struct {
 	AccountType  string        `json:"account_type"`
-	Total        int           `json:"total"`
+	Total        *int          `json:"total"`
 	Time         int           `json:"time"`
 	Arr          []HunterAsset `json:"arr"`
 	ConsumeQuota string        `json:"consume_quota"`
@@ -101,27 +99,19 @@ func (c *HunterClient) Search(ctx context.Context, query string, page, size int,
 
 	req, err := http.NewRequestWithContext(ctx, "GET", apiURL, nil)
 	if err != nil {
-		return nil, err
-	}
-
-	resp, err := c.client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("Hunter 请求构造失败")
 	}
 
 	var result HunterResponse
-	if err := json.Unmarshal(body, &result); err != nil {
+	if err := readProviderJSON(c.client, req, &result); err != nil {
 		return nil, err
 	}
 
+	if result.Code == 40204 {
+		return nil, fmt.Errorf("Hunter 配额不足")
+	}
 	if result.Code != 200 {
-		return nil, fmt.Errorf("hunter error: %s", result.Message)
+		return nil, fmt.Errorf("Hunter 拒绝请求")
 	}
 
 	return &result, nil

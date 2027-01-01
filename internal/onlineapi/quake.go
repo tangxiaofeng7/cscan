@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"strconv"
 	"time"
@@ -65,14 +64,6 @@ func (c *QuakeCode) IsSuccess() bool {
 	return c.StrVal == "" || c.StrVal == "0"
 }
 
-// Error 获取错误信息
-func (c *QuakeCode) Error() string {
-	if c.IsInt {
-		return fmt.Sprintf("%d", c.IntVal)
-	}
-	return c.StrVal
-}
-
 // QuakeResponse Quake响应
 type QuakeResponse struct {
 	Code    QuakeCode     `json:"code"`
@@ -103,19 +94,16 @@ func (d *QuakeDataList) UnmarshalJSON(data []byte) error {
 		d.IsExhausted = true // 标记配额用尽
 		return nil
 	}
-	// 其他情况返回空数组
-	d.Items = []QuakeData{}
-	d.IsExhausted = false
-	return nil
+	return fmt.Errorf("Quake 结果列表类型无效")
 }
 
 // QuakeMeta Quake元数据
 type QuakeMeta struct {
 	Pagination struct {
-		Count     int `json:"count"`
-		PageIndex int `json:"page_index"`
-		PageSize  int `json:"page_size"`
-		Total     int `json:"total"`
+		Count     int  `json:"count"`
+		PageIndex int  `json:"page_index"`
+		PageSize  int  `json:"page_size"`
+		Total     *int `json:"total"`
 	} `json:"pagination"`
 }
 
@@ -250,30 +238,22 @@ func (c *QuakeClient) Search(ctx context.Context, query string, page, size int) 
 
 	req, err := http.NewRequestWithContext(ctx, "POST", "https://quake.360.net/api/v3/search/quake_service", bytes.NewReader(data))
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("Quake 请求构造失败")
 	}
 
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-QuakeToken", c.apiKey)
 
-	resp, err := c.client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, err
-	}
-
 	var result QuakeResponse
-	if err := json.Unmarshal(body, &result); err != nil {
+	if err := readProviderJSON(c.client, req, &result); err != nil {
 		return nil, err
 	}
 
+	if result.Code.StrVal == "q3005" {
+		return nil, fmt.Errorf("Quake 配额不足")
+	}
 	if !result.Code.IsSuccess() {
-		return nil, fmt.Errorf("quake error [%s]: %s", result.Code.Error(), result.Message)
+		return nil, fmt.Errorf("Quake 拒绝请求")
 	}
 
 	return &result, nil

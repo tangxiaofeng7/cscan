@@ -2,15 +2,18 @@ package onlineapi
 
 import (
 	"context"
+	"fmt"
+	"net"
 	"net/http"
-	"time"
+	"strings"
+	"unicode"
 
 	"cscan/api/internal/logic"
+	"cscan/api/internal/middleware"
 	"cscan/api/internal/svc"
 	"cscan/api/internal/types"
 	"cscan/pkg/response"
 
-	"github.com/zeromicro/go-zero/core/logx"
 	"github.com/zeromicro/go-zero/rest/httpx"
 )
 
@@ -19,7 +22,7 @@ func OnlineSearchHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.OnlineSearchReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -38,8 +41,25 @@ func OnlineImportHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.OnlineImportReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
+		}
+
+		// Reject the entire batch before publishing a receipt or creating background state.
+		switch req.Platform {
+		case "fofa", "hunter", "quake":
+		default:
+			response.ParamError(w, "不支持的平台")
+			return
+		}
+		for i, row := range req.Assets {
+			if row.Port < 1 || row.Port > 65535 ||
+				(row.IP != "" && net.ParseIP(row.IP) == nil) ||
+				strings.IndexFunc(row.Host, unicode.IsSpace) >= 0 ||
+				strings.IndexFunc(row.Host, unicode.IsControl) >= 0 {
+				response.ParamError(w, fmt.Sprintf("第 %d 条记录的地址或端口无效，整批未提交", i+1))
+				return
+			}
 		}
 
 		// 复制资产数据，避免请求结束后数据被回收
@@ -48,61 +68,41 @@ func OnlineImportHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 		req.Assets = assets
 
 		// 生成taskId并初始化任务状态（原子写入，避免竞态）
-		taskId := logic.SubmitImportTask(req.Platform, "current", len(req.Assets))
+		state := logic.SubmitImportTask(r.Context(), req.Platform, "current", len(req.Assets))
+		if state == nil {
+			response.StatusError(w, http.StatusUnauthorized, "未认证")
+			return
+		}
 
 		// 立即返回taskId
 		httpx.OkJson(w, &types.OnlineImportTaskSubmitResp{
 			Code:   0,
 			Msg:    "导入任务已提交，后台处理中",
-			TaskId: taskId,
+			TaskId: state.TaskId,
 		})
 
-		// 异步执行导入
-		go func() {
-			defer func() {
-				if rec := recover(); rec != nil {
-					logx.Errorf("OnlineImport async panic: %v", rec)
-					if v, ok := logic.GetOnlineImportTaskState(taskId); ok {
-						v.Status = "failed"
-						v.ErrorMsg = "导入过程发生异常"
-						v.EndTime = time.Now()
-					}
-				}
-			}()
-
-			bgCtx := context.Background()
-			l := logic.NewOnlineAPILogic(bgCtx, svcCtx)
-			state, _ := logic.GetOnlineImportTaskState(taskId)
-
+		go state.Run(func() (int, string, error) {
+			l := logic.NewOnlineAPILogic(context.Background(), svcCtx)
 			resp, err := l.Import(&req, state)
 			if err != nil {
-				logx.Errorf("OnlineImport async failed: %v", err)
-				state.Status = "failed"
-				state.ErrorMsg = err.Error()
-				state.EndTime = time.Now()
-				return
+				return 500, "", err
 			}
-			if resp.Code != 0 {
-				logx.Errorf("OnlineImport async error: code=%d msg=%s", resp.Code, resp.Msg)
-				state.Status = "failed"
-				state.ErrorMsg = resp.Msg
-				state.EndTime = time.Now()
-				return
-			}
-
-			state.Status = "completed"
-			state.EndTime = time.Now()
-			logx.Infof("OnlineImport async success: %s", resp.Msg)
-		}()
+			return resp.Code, resp.Msg, nil
+		})
 	}
+}
+
+func readReceiptID(w http.ResponseWriter, r *http.Request, id *string) bool {
+	return r.URL.RawQuery == "" && !r.URL.ForceQuery &&
+		middleware.ReadSettingsObject(w, r, map[string]any{"taskId": id}, "taskId")
 }
 
 // OnlineImportProgressHandler 查询导入任务进度
 func OnlineImportProgressHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.OnlineImportTaskProgressReq
-		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+		if !readReceiptID(w, r, &req.TaskId) {
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -120,8 +120,8 @@ func OnlineImportProgressHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 func OnlineImportResultHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.OnlineImportTaskResultReq
-		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+		if !readReceiptID(w, r, &req.TaskId) {
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -152,8 +152,8 @@ func APIConfigListHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 func APIConfigSaveHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.APIConfigSaveReq
-		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+		if !middleware.ReadManagementWrite(w, r, &req) {
+			response.ParamError(w, "API 配置参数格式错误")
 			return
 		}
 
@@ -172,60 +172,31 @@ func OnlineImportAllHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.OnlineImportAllReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
 		// 生成taskId并初始化任务状态（原子写入，避免竞态）
-		taskId := logic.SubmitImportTask(req.Platform, "all", 0)
+		state := logic.SubmitImportTask(r.Context(), req.Platform, "all", max(0, req.ExpectedTotal))
+		if state == nil {
+			response.StatusError(w, http.StatusUnauthorized, "未认证")
+			return
+		}
 
 		// 立即返回taskId
 		httpx.OkJson(w, &types.OnlineImportTaskSubmitResp{
 			Code:   0,
 			Msg:    "导入任务已提交，后台处理中",
-			TaskId: taskId,
+			TaskId: state.TaskId,
 		})
 
-		// 异步执行导入
-		go func() {
-			defer func() {
-				if rec := recover(); rec != nil {
-					logx.Errorf("OnlineImportAll async panic: %v", rec)
-					if v, ok := logic.GetOnlineImportTaskState(taskId); ok {
-						v.Status = "failed"
-						v.ErrorMsg = "导入过程发生异常"
-						v.EndTime = time.Now()
-					}
-				}
-			}()
-
-			bgCtx := context.Background()
-			l := logic.NewOnlineAPILogic(bgCtx, svcCtx)
-			state, _ := logic.GetOnlineImportTaskState(taskId)
-
+		go state.Run(func() (int, string, error) {
+			l := logic.NewOnlineAPILogic(context.Background(), svcCtx)
 			resp, err := l.ImportAll(&req, state)
 			if err != nil {
-				logx.Errorf("OnlineImportAll async failed: %v", err)
-				state.Status = "failed"
-				state.ErrorMsg = err.Error()
-				state.EndTime = time.Now()
-				return
+				return 500, "", err
 			}
-			if resp.Code != 0 {
-				logx.Errorf("OnlineImportAll async error: code=%d msg=%s", resp.Code, resp.Msg)
-				state.Status = "failed"
-				state.ErrorMsg = resp.Msg
-				state.EndTime = time.Now()
-				return
-			}
-
-			state.Status = "completed"
-			state.TotalFetched = resp.TotalFetched
-			state.TotalPages = resp.TotalPages
-			state.EndTime = time.Now()
-			logx.Infof("OnlineImportAll async success: fetched=%d import=%d pages=%d",
-				resp.TotalFetched, resp.TotalImport, resp.TotalPages)
-		}()
+			return resp.Code, resp.Msg, nil
+		})
 	}
 }
-

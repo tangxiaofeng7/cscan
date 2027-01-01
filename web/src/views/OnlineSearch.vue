@@ -8,73 +8,85 @@
             <el-icon :size="18" :class="persistentTask.status === 'running' ? 'rotating' : ''">
               <Loading v-if="persistentTask.status === 'running'" />
               <CircleCheck v-else-if="persistentTask.status === 'completed'" color="#67c23a" />
+              <WarningFilled v-else-if="persistentTask.status === 'partial'" color="var(--el-color-warning)" />
               <CircleClose v-else-if="persistentTask.status === 'failed'" color="#f56c6c" />
             </el-icon>
             <span class="persistent-task-title">
-              {{ persistentTask.status === 'running' ? '资产导入进行中' : persistentTask.status === 'completed' ? '资产导入已完成' : '资产导入失败' }}
+              {{ statusText(persistentTask.status) }}
             </span>
             <el-tag size="small" :type="getPlatformTagType(persistentTask.platform)">
               {{ getPlatformLabel(persistentTask.platform) }}
             </el-tag>
             <el-tag size="small" type="info">
-              {{ persistentTask.importType === 'all' ? '导入全部' : '导入当前页' }}
+              {{ t(persistentTask.importType === 'all' ? 'onlineSearch.importAll' : 'onlineSearch.importCurrent') }}
             </el-tag>
           </div>
           <div v-if="persistentTask.status === 'running'" class="persistent-task-progress">
             <el-progress
-              :percentage="persistentTask.total > 0 ? Math.min(99, Math.floor(persistentTask.completed / persistentTask.total * 100)) : 0"
+              v-if="progress.total"
+              :percentage="progress.percent"
               :stroke-width="8"
               style="width: 280px;"
             />
-            <span class="persistent-task-stat">{{ persistentTask.completed }}/{{ persistentTask.total || '?' }}</span>
+            <span v-if="progress.total" class="persistent-task-stat">
+              {{ progress.estimated ? '≈' : '' }}{{ progress.completed }}/{{ progress.total }}
+            </span>
+            <span v-else class="persistent-task-stat">
+              {{ progress.completed === null ? t('onlineSearch.importStatus.unknown') :
+                t('onlineSearch.progressUnknown', { count: progress.completed }) }}
+            </span>
           </div>
-          <div v-else-if="persistentTask.status === 'completed'" class="persistent-task-result">
-            <el-tag type="success" size="small">成功导入 {{ persistentTask.imported }} 条</el-tag>
-            <el-tag v-if="persistentTask.skipped > 0" type="warning" size="small" style="margin-left: 4px;">跳过 {{ persistentTask.skipped }} 条</el-tag>
+          <div v-else class="persistent-task-result">
+            <el-tag type="info" size="small">{{ t('onlineSearch.importInserted', { count: persistentTask.imported }) }}</el-tag>
+            <el-tag v-if="persistentTask.repaired" type="info" size="small">{{ t('onlineSearch.importRepaired', { count: persistentTask.repaired }) }}</el-tag>
+            <el-tag v-if="persistentTask.skipped" type="info" size="small">{{ t('onlineSearch.importDetails.skipped', { count: persistentTask.skipped }) }}</el-tag>
+            <el-tag v-if="persistentTask.status !== 'completed'" :type="resultType(persistentTask.status)" size="small">{{ remainingText(persistentTask) }}</el-tag>
           </div>
           <div class="persistent-task-actions">
-            <el-button v-if="persistentTask.status === 'completed' || persistentTask.status === 'failed'" type="primary" size="small" @click="showImportResultDialog">
-              查看结果
+            <el-button v-if="['completed', 'partial', 'failed'].includes(persistentTask.status)" type="primary" size="small" @click="showImportResultDialog">
+              {{ t('onlineSearch.importDetails.view') }}
             </el-button>
             <el-button type="info" size="small" text @click="dismissPersistentTask">
               <el-icon><Close /></el-icon>
             </el-button>
           </div>
         </div>
+        <el-alert
+          v-if="pollWarning || persistentTask.errorMsg"
+          :title="pollWarning ? t('onlineSearch.pollRetry') : diagnosticText(persistentTask.errorMsg)"
+          :type="persistentTask.status === 'failed' ? 'error' : 'warning'"
+          :closable="false" show-icon class="import-diagnostic"
+        />
       </el-card>
     </div>
 
     <!-- 搜索区域 -->
     <el-card class="search-card">
-      <el-form :model="store.searchForm" inline>
+      <el-form :model="store.searchForm" label-position="top" class="query-form">
         <el-form-item :label="$t('onlineSearch.dataSource')">
-          <el-select v-model="store.searchForm.source" style="width: 120px" @change="handleSourceChange">
+          <el-select v-model="store.searchForm.source" @change="handleSourceChange">
             <el-option label="Fofa" value="fofa" />
             <el-option label="Hunter" value="hunter" />
             <el-option label="Quake" value="quake" />
           </el-select>
         </el-form-item>
-        <el-form-item :label="$t('onlineSearch.queryStatement')" style="flex: 1">
+        <el-form-item :label="$t('onlineSearch.queryStatement')" class="query-input">
           <el-input
             v-model="store.searchForm.query"
             :placeholder="$t('onlineSearch.queryPlaceholder')"
-            style="width: 400px"
             @keyup.enter="handleSearch"
           />
         </el-form-item>
         <el-form-item :label="$t('onlineSearch.quantity')">
-          <el-select v-model="store.searchForm.size" style="width: 100px">
-            <el-option :value="10" label="10" />
-            <el-option :value="50" label="50" />
-            <el-option :value="100" label="100" />
-            <el-option v-if="store.searchForm.source === 'fofa'" :value="500" label="500" />
+          <el-select v-model="store.searchForm.size">
+            <el-option v-for="size in pageSizes" :key="size" :value="size" :label="String(size)" />
           </el-select>
         </el-form-item>
-        <el-form-item>
+        <el-form-item class="query-actions">
           <el-button type="primary" :loading="loading" @click="handleSearch">{{ $t('onlineSearch.search') }}</el-button>
-          <el-button @click="handleImport" :disabled="!tableData.length || importTaskRunning" :loading="importLoading">{{ $t('onlineSearch.importCurrent') }}</el-button>
-          <el-button type="success" @click="handleImportAll" :disabled="!total || importTaskRunning" :loading="importAllLoading">{{ $t('onlineSearch.importAll') }}</el-button>
-          <el-button type="warning" :icon="Timer" @click="openCronDialog" :disabled="!total">{{ $t('onlineSearch.cronDialog.createTaskBtn') }}</el-button>
+          <el-button @click="handleImport" :disabled="!tableData.length || !canImport(importRevision)" :loading="importLoading">{{ $t('onlineSearch.importCurrent') }}</el-button>
+          <el-button @click="handleImportAll" :disabled="!total || !canImport(importRevision)" :loading="importAllLoading">{{ $t('onlineSearch.importAll') }}</el-button>
+          <el-button :icon="Timer" @click="openCronDialog" :disabled="!total">{{ $t('onlineSearch.cronDialog.createTaskBtn') }}</el-button>
           <el-button @click="showHelpDialog">{{ $t('onlineSearch.syntaxHelp') }}</el-button>
         </el-form-item>
       </el-form>
@@ -94,7 +106,11 @@
     </el-card>
 
     <!-- 结果表格 -->
-    <el-card class="result-card">
+    <el-card v-if="stalePagination" class="result-card">
+      <span>{{ t('onlineSearch.stalePage') }}</span>
+      <el-button class="reset-pagination" link type="primary" @click="resetPagination">{{ t('onlineSearch.resetPage') }}</el-button>
+    </el-card>
+    <el-card v-else class="result-card">
       <template #header>
         <div class="card-header">
           <span>{{ $t('onlineSearch.searchResult') }}</span>
@@ -103,7 +119,6 @@
       </template>
 
       <el-table :data="tableData" v-loading="loading" stripe max-height="500">
-        <el-table-column type="selection" width="50" />
         <el-table-column prop="host" :label="$t('onlineSearch.host')" min-width="250" show-overflow-tooltip />
         <el-table-column prop="ip" :label="$t('onlineSearch.ip')" width="140" />
         <el-table-column prop="port" :label="$t('onlineSearch.port')" width="80" />
@@ -129,7 +144,7 @@
     </el-card>
 
     <!-- 语法帮助对话框 -->
-    <el-dialog v-model="helpDialogVisible" :title="$t('onlineSearch.syntaxHelp')" width="650px">
+    <AppDrawer v-model="helpDialogVisible" :title="$t('onlineSearch.syntaxHelp')" size="650px" read-only>
       <el-tabs v-model="helpTab">
         <el-tab-pane label="Fofa" name="fofa">
           <div class="syntax-help">
@@ -164,54 +179,54 @@
           </div>
         </el-tab-pane>
       </el-tabs>
-    </el-dialog>
+    </AppDrawer>
 
     <!-- 导入结果对话框 -->
-    <el-dialog v-model="importResultDialogVisible" title="导入结果" width="600px">
+    <AppDrawer v-model="importResultDialogVisible" :title="t('onlineSearch.importDetails.title')" size="600px" read-only>
       <div v-if="importResult" class="import-result">
         <el-descriptions :column="2" border>
-          <el-descriptions-item label="任务状态">
-            <el-tag :type="importResult.status === 'completed' ? 'success' : importResult.status === 'failed' ? 'danger' : 'info'">
-              {{ importResult.status === 'completed' ? '已完成' : importResult.status === 'failed' ? '失败' : importResult.status }}
-            </el-tag>
+          <el-descriptions-item :label="t('onlineSearch.importDetails.status')">
+            <el-tag :type="resultType(importResult.status)">{{ statusText(importResult.status) }}</el-tag>
           </el-descriptions-item>
-          <el-descriptions-item label="数据平台">
+          <el-descriptions-item :label="t('onlineSearch.importDetails.platform')">
             {{ getPlatformLabel(importResult.platform) }}
           </el-descriptions-item>
-          <el-descriptions-item label="导入类型">
-            {{ importResult.importType === 'all' ? '导入全部' : '导入当前页' }}
+          <el-descriptions-item :label="t('onlineSearch.importDetails.type')">
+            {{ t(importResult.importType === 'all' ? 'onlineSearch.importAll' : 'onlineSearch.importCurrent') }}
           </el-descriptions-item>
-          <el-descriptions-item label="开始时间">
+          <el-descriptions-item :label="t('task.startTime')">
             {{ importResult.startTime }}
           </el-descriptions-item>
-          <el-descriptions-item label="结束时间">
+          <el-descriptions-item :label="t('task.endTime')">
             {{ importResult.endTime || '-' }}
           </el-descriptions-item>
-          <el-descriptions-item label="耗时">
+          <el-descriptions-item :label="t('onlineSearch.importDetails.duration')">
             {{ formatDuration(importResult.startTime, importResult.endTime) }}
           </el-descriptions-item>
-          <el-descriptions-item label="成功导入">
-            <span class="result-success">{{ importResult.imported }} 条</span>
+          <el-descriptions-item :label="t('onlineSearch.importDetails.written')">
+            <span>{{ t('onlineSearch.importInserted', { count: importResult.imported }) }}</span>
+            <span v-if="importResult.repaired">{{ locale === 'zh-CN' ? '，' : ', ' }}{{ t('onlineSearch.importRepaired', { count: importResult.repaired }) }}</span>
           </el-descriptions-item>
-          <el-descriptions-item label="跳过(空主机/重复)">
-            <span class="result-warning">{{ importResult.skipped }} 条</span>
+          <el-descriptions-item :label="t('onlineSearch.importDetails.skippedReason')">
+            <span class="result-warning">{{ t('onlineSearch.importDetails.records', { count: importResult.skipped }) }}</span>
           </el-descriptions-item>
-          <el-descriptions-item v-if="importResult.importType === 'all'" label="API获取总数">
-            {{ importResult.totalFetched }} 条
+          <el-descriptions-item v-if="importResult.importType === 'all'" :label="t('onlineSearch.importDetails.fetched')">
+            {{ t('onlineSearch.importDetails.records', { count: importResult.totalFetched }) }}
           </el-descriptions-item>
-          <el-descriptions-item v-if="importResult.importType === 'all'" label="遍历页数">
-            {{ importResult.totalPages }} 页
+          <el-descriptions-item v-if="importResult.importType === 'all'" :label="t('onlineSearch.importDetails.visited')">
+            {{ t('onlineSearch.importDetails.pages', { count: importResult.totalPages }) }}
           </el-descriptions-item>
         </el-descriptions>
-        <el-alert v-if="importResult.errorMsg" type="error" :title="importResult.errorMsg" show-icon style="margin-top: 16px;" />
+        <el-alert v-if="importResult.status !== 'completed'" :type="importResult.status === 'partial' ? 'warning' : 'error'"
+          :title="remainingText(importResult)" :description="diagnosticText(importResult.errorMsg)" :closable="false" show-icon class="import-diagnostic" />
       </div>
       <template #footer>
-        <el-button @click="importResultDialogVisible = false">关闭</el-button>
+        <el-button @click="importResultDialogVisible = false">{{ t('common.close') }}</el-button>
       </template>
-    </el-dialog>
+    </AppDrawer>
 
     <!-- 创建定时任务对话框 -->
-    <el-dialog v-model="cronDialogVisible" :title="$t('onlineSearch.cronDialog.title')" width="560px" @close="resetCronForm">
+    <AppDrawer v-model="cronDialogVisible" :title="$t('onlineSearch.cronDialog.title')" size="560px" :locked="cronSubmitting" @close="resetCronForm">
       <el-form ref="cronFormRef" :model="cronForm" :rules="cronRules" label-width="110px">
         <el-form-item :label="$t('onlineSearch.cronDialog.taskName')" prop="name">
           <el-input v-model="cronForm.name" :placeholder="$t('onlineSearch.cronDialog.enterTaskName')" />
@@ -256,23 +271,26 @@
         </el-form-item>
       </el-form>
       <template #footer>
-        <el-button @click="cronDialogVisible = false">{{ $t('common.cancel') }}</el-button>
+        <el-button :disabled="cronSubmitting" @click="cronDialogVisible = false">{{ $t('common.cancel') }}</el-button>
         <el-button type="primary" :loading="cronSubmitting" @click="handleCronSubmit">{{ $t('common.confirm') }}</el-button>
       </template>
-    </el-dialog>
+    </AppDrawer>
   </div>
 </template>
 
 <script setup>
-import { ref, reactive, computed, onMounted, onBeforeUnmount } from 'vue'
+import AppDrawer from '@/components/common/AppDrawer.vue'
+import { sessionCache } from '@/utils/sessionPrivacy'
+import { ref, reactive, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { ElMessage, ElMessageBox } from 'element-plus'
-import { Timer, Loading, CircleCheck, CircleClose, Close } from '@element-plus/icons-vue'
+import { ElMessageBox } from 'element-plus'
+import { feedback } from '@/utils/feedback'
+import { Timer, Loading, CircleCheck, CircleClose, Close, WarningFilled } from '@element-plus/icons-vue'
 import request from '@/api/request'
 import { saveSpaceEngineCronTask } from '@/api/crontask'
 import { useOnlineSearchStore } from '@/stores/onlineSearch'
 
-const { t } = useI18n()
+const { t, locale, getLocaleMessage } = useI18n()
 const store = useOnlineSearchStore()
 
 const loading = ref(false)
@@ -286,19 +304,83 @@ const importTaskRunning = computed(() => {
   return persistentTask.value && persistentTask.value.status === 'running'
 })
 const persistentTask = ref(null)
+// 暂缺总数时只在视图内估算，不回写缓存或参与完成判断。
+const progress = computed(previous => {
+  const task = persistentTask.value
+  if (task?.status !== 'running') return null
+  const completed = Number.isSafeInteger(task.completed) && task.completed >= 0 ? task.completed : null
+  const missing = task.total == null || task.total === 0
+  const total = missing && previous?.task === task ? previous.total : task.total
+  if (completed === null || !Number.isSafeInteger(total) || total <= 0 || completed > total) return { completed }
+  return { task, completed, total, estimated: missing || task.estimated, percent: Math.min(99, Math.floor(completed / total * 100)) }
+})
 const importResultDialogVisible = ref(false)
 const importResult = ref(null)
 let importPollTimer = null
-const ONLINE_IMPORT_STORAGE_KEY = 'cscan_online_import_task'
+let resultRequest = 0
+const pollWarning = ref('')
+const importCache = sessionCache('onlineImport')
+
+// 旧回执可能只有状态和行计数。只有可核对的新增、补齐和跳过之和才能证明导入完整。
+function checkedReceipt(task) {
+  if (task.status !== 'completed') return task
+  const { total, imported, skipped = 0, repaired = 0, failed = 0, remaining = 0, failedPage = 0,
+    estimated = false, completed = total, errorMsg = '' } = task
+  const count = n => Number.isSafeInteger(n) && n >= 0
+  const confirmed = [imported, skipped, repaired].every(count) ? imported + skipped + repaired : null
+  const known = count(total) && count(confirmed)
+  if (known && confirmed === total && completed === total &&
+      failed === 0 && remaining === 0 && failedPage === 0 && estimated === false && errorMsg === '') return task
+  const gap = Math.max(count(failed) ? failed : 0, count(remaining) ? remaining : 0, known ? total - confirmed : 0)
+  return {
+    ...task, status: confirmed > 0 ? 'partial' : 'failed', remaining: gap,
+    errorMsg: t('onlineSearch.importConflict')
+  }
+}
+
+function applyReceipt(task, receipt) {
+  const { status, total, completed, imported, skipped, failed, failedPage, repaired, estimated, remaining, errorMsg } = receipt
+  Object.assign(task, { status, total, completed, imported, skipped, failed, failedPage, repaired, estimated, remaining, errorMsg })
+  saveImportTaskToStorage()
+}
+
+function statusText(status) {
+  const key = ['running', 'completed', 'partial', 'failed'].includes(status) ? status : 'unknown'
+  return t('onlineSearch.importStatus.' + key)
+}
+
+function feedbackText(message, fallback) {
+  if (!message || (locale.value === 'en-US' && /\p{Script=Han}/u.test(message))) return t(fallback)
+  return message
+}
+
+function diagnosticText(message) {
+  if (!message) return ''
+  // 缓存里可能保留的是切换语言前生成的本地提示。
+  const previous = getLocaleMessage(locale.value === 'en-US' ? 'zh-CN' : 'en-US').onlineSearch
+  for (const key of ['importConflict', 'pollExpired']) {
+    if (previous?.[key] === message) return t('onlineSearch.' + key)
+  }
+  return feedbackText(message, 'onlineSearch.importDetails.incomplete')
+}
+
+function resultType(status) {
+  return status === 'completed' ? 'success' : status === 'partial' ? 'warning' : 'danger'
+}
+
+function remainingText(task) {
+  if (!(task.remaining > 0)) return t('onlineSearch.importUnknown')
+  return t(task.estimated ? 'onlineSearch.importEstimated' : 'onlineSearch.importRemaining', { count: task.remaining })
+}
 
 const platformMap = { fofa: 'Fofa', hunter: 'Hunter', quake: 'Quake' }
-const platformTagTypeMap = { fofa: '', hunter: 'success', quake: 'warning' }
+const platformTagTypeMap = { hunter: 'success', quake: 'warning' }
 
 function getPlatformLabel(platform) {
   return platformMap[platform] || platform
 }
 function getPlatformTagType(platform) {
-  return platformTagTypeMap[platform] || ''
+  return platformTagTypeMap[platform] || 'primary'
 }
 
 function formatDuration(startStr, endStr) {
@@ -312,36 +394,36 @@ function formatDuration(startStr, endStr) {
   const end = parseTime(endStr)
   const diffMs = end - start
   if (diffMs < 0) return '-'
-  if (diffMs < 1000) return diffMs + ' 毫秒'
+  if (diffMs < 1000) return t('onlineSearch.importDetails.milliseconds', { ms: diffMs })
   const totalSec = Math.floor(diffMs / 1000)
   const ms = diffMs % 1000
   if (totalSec < 60) {
-    return ms > 0 ? totalSec + ' 秒 ' + ms + ' 毫秒' : totalSec + ' 秒'
+    return t(ms > 0 ? 'onlineSearch.importDetails.secondsMs' : 'onlineSearch.importDetails.seconds', { sec: totalSec, ms })
   }
   const min = Math.floor(totalSec / 60)
   const sec = totalSec % 60
-  if (min < 60) return min + ' 分 ' + sec + ' 秒'
+  if (min < 60) return t('onlineSearch.importDetails.minutesSeconds', { min, sec })
   const hour = Math.floor(min / 60)
   const remMin = min % 60
-  return hour + ' 时 ' + remMin + ' 分'
+  return t('onlineSearch.importDetails.hoursMinutes', { hour, min: remMin })
 }
 
 function saveImportTaskToStorage() {
   if (persistentTask.value) {
-    localStorage.setItem(ONLINE_IMPORT_STORAGE_KEY, JSON.stringify(persistentTask.value))
+    importCache.set(JSON.stringify(persistentTask.value))
   } else {
-    localStorage.removeItem(ONLINE_IMPORT_STORAGE_KEY)
+    importCache.remove()
   }
 }
 
 function loadImportTaskFromStorage() {
   try {
-    const saved = localStorage.getItem(ONLINE_IMPORT_STORAGE_KEY)
+    const saved = importCache.get()
     if (saved) {
       const task = JSON.parse(saved)
-      if (task && task.taskId) {
-        persistentTask.value = task
-        startImportPolling()
+      if (typeof task?.taskId === 'string' && task.taskId.trim()) {
+        persistentTask.value = checkedReceipt(task)
+        if (task.status === 'running') startImportPolling()
       }
     }
   } catch (e) {
@@ -350,73 +432,81 @@ function loadImportTaskFromStorage() {
 }
 
 function dismissPersistentTask() {
+  importResult.value = null
+  importResultDialogVisible.value = false
   persistentTask.value = null
-  if (importPollTimer) {
-    clearInterval(importPollTimer)
-    importPollTimer = null
-  }
-  localStorage.removeItem(ONLINE_IMPORT_STORAGE_KEY)
+  stopImportPolling()
+  importCache.remove()
+}
+
+function stopImportPolling() {
+  clearTimeout(importPollTimer)
+  importPollTimer = null
+  pollWarning.value = ''
 }
 
 function startImportPolling() {
-  if (importPollTimer) clearInterval(importPollTimer)
-  importPollTimer = setInterval(async () => {
-    if (!persistentTask.value || !persistentTask.value.taskId) {
-      clearInterval(importPollTimer)
-      importPollTimer = null
-      return
-    }
+  stopImportPolling()
+  const taskId = persistentTask.value.taskId
+  const current = () => importPollTimer !== null && persistentTask.value?.taskId === taskId && importCache.isCurrent()
+  const poll = async () => {
+    if (!current()) return
     try {
-      const res = await request.post('/onlineapi/import/progress', { taskId: persistentTask.value.taskId })
-      if (res.code === 0) {
-        persistentTask.value = {
-          ...persistentTask.value,
-          status: res.status,
-          total: res.total,
-          completed: res.completed,
-          imported: res.imported,
-          skipped: res.skipped,
-          platform: res.platform,
-          importType: res.importType,
-        }
-
-        if (res.status === 'running') {
-          saveImportTaskToStorage()
-        } else if (res.status === 'completed') {
-          clearInterval(importPollTimer)
-          importPollTimer = null
-          saveImportTaskToStorage()
-          ElMessage.success(`资产导入完成，成功导入 ${res.imported} 条`)
-        } else if (res.status === 'failed') {
-          clearInterval(importPollTimer)
-          importPollTimer = null
-          saveImportTaskToStorage()
-          ElMessage.error('资产导入失败: ' + (res.errorMsg || '未知错误'))
-        }
-      } else if (res.code === 404) {
-        clearInterval(importPollTimer)
-        importPollTimer = null
-        persistentTask.value = null
-        localStorage.removeItem(ONLINE_IMPORT_STORAGE_KEY)
+      const res = await request.post('/onlineapi/import/progress', { taskId })
+      if (!current()) return
+      if (res.code === 404) {
+        stopImportPolling()
+        persistentTask.value.status = 'unknown'
+        persistentTask.value.errorMsg = t('onlineSearch.pollExpired')
+        importCache.remove()
+        return
       }
-    } catch (e) {
-      console.error('Poll import progress error:', e)
+      if (res.code !== 0 || res.taskId !== taskId || !['running', 'completed', 'partial', 'failed'].includes(res.status)) {
+        throw new Error('Invalid import receipt')
+      }
+      pollWarning.value = ''
+      const receipt = checkedReceipt(res)
+      applyReceipt(persistentTask.value, receipt)
+      const { status } = receipt
+      if (status !== 'running') {
+        stopImportPolling()
+        if (status === 'completed') feedback.success(statusText(status))
+        else if (status === 'partial') feedback.warning(statusText(status))
+        else feedback.error(statusText(status))
+        return
+      }
+    } catch {
+      if (!current()) return
+      pollWarning.value = t('onlineSearch.pollRetry')
     }
-  }, 1500)
+    importPollTimer = setTimeout(poll, 1500)
+  }
+  importPollTimer = setTimeout(poll, 1500)
 }
 
 async function showImportResultDialog() {
-  if (!persistentTask.value || !persistentTask.value.taskId) return
+  const task = persistentTask.value
+  if (!task?.taskId || !importCache.isCurrent()) return
+  const requestId = ++resultRequest
+  const current = () => requestId === resultRequest && persistentTask.value === task && importCache.isCurrent()
   try {
-    const res = await request.post('/onlineapi/import/result', { taskId: persistentTask.value.taskId })
-    if (res.code === 0) {
-      importResult.value = res
-      importResultDialogVisible.value = true
-    } else {
-      ElMessage.error(res.msg || '获取结果失败')
+    const res = await request.post('/onlineapi/import/result', { taskId: task.taskId }, { silentError: true })
+    if (!current()) return
+    if (res?.code !== 0 || res.taskId !== task.taskId || !['completed', 'partial', 'failed'].includes(res.status)) {
+      feedback.error(t('onlineSearch.importResultUnavailable'))
+      return
     }
-  } catch (e) {
-    ElMessage.error('获取结果失败: ' + e.message)
+    const detail = checkedReceipt(res)
+    // 同一任务的已知失败不能被另一份成功回执覆盖。
+    if (detail.status === 'completed' && task.status !== 'completed') {
+      importResult.value = { ...detail, ...task }
+    } else {
+      applyReceipt(task, detail)
+      importResult.value = detail
+    }
+    importResultDialogVisible.value = true
+  } catch (error) {
+    if (current() && !error?.sessionExpiredHandled) feedback.error(t('onlineSearch.importResultUnavailable'))
   }
 }
 
@@ -482,7 +572,7 @@ const cronRules = {
 
 function openCronDialog() {
   if (!total.value) {
-    ElMessage.warning(t('onlineSearch.cronDialog.searchFirst'))
+    feedback.warning(t('onlineSearch.cronDialog.searchFirst'))
     return
   }
   cronForm.name = buildDefaultTaskName()
@@ -514,10 +604,10 @@ async function handleCronSubmit() {
       }
       const res = await saveSpaceEngineCronTask(payload)
       if (res.code === 0) {
-        ElMessage.success(t('onlineSearch.cronDialog.createSuccess'))
+        feedback.success(t('onlineSearch.cronDialog.createSuccess'), 'space-plan-save')
         cronDialogVisible.value = false
       } else {
-        ElMessage.error(res.msg || t('onlineSearch.cronDialog.createFailed'))
+        feedback.error(res.msg || t('onlineSearch.cronDialog.createFailed'), 'space-plan-save')
       }
     } finally {
       cronSubmitting.value = false
@@ -528,6 +618,36 @@ async function handleCronSubmit() {
 // 使用 store 中的数据
 const tableData = computed(() => store.tableData)
 const total = computed(() => store.total)
+const pageSizes = [10, 50, 100]
+const stalePagination = ref(store.searchForm.page > 1)
+
+function resetPagination() {
+  store.tableData = []
+  store.total = 0
+  store.searchForm.page = 1
+  stalePagination.value = false
+}
+
+// 只允许确认本页本轮的列表。即使改回原值，也不能沿用旧确认。
+let searchRevision = 0
+const importRevision = ref(0)
+function invalidateImports() {
+  searchRevision++
+  importRevision.value = 0
+}
+watch([
+  () => store.searchForm.source, () => store.searchForm.query, () => store.searchForm.size
+], ([, , size], [, , oldSize]) => {
+  invalidateImports()
+  if (store.searchForm.page > 1 || (size !== oldSize && total.value > 0)) stalePagination.value = true
+}, { flush: 'sync' })
+watch(() => store.searchForm.page, invalidateImports, { flush: 'sync' })
+// 共享列表被其他入口替换后，旧确认不能沿用。
+watch([tableData, total], () => { importRevision.value = 0 }, { flush: 'sync', deep: true })
+
+function canImport(revision) {
+  return revision !== 0 && revision === importRevision.value && !importTaskRunning.value && importCache.isCurrent()
+}
 
 const quickQueries = computed(() => [
   { label: t('onlineSearch.ipSearch'), query: 'ip="1.1.1.1"' },
@@ -538,11 +658,22 @@ const quickQueries = computed(() => [
 ])
 
 async function handleSearch() {
-  if (!store.searchForm.query) {
-    ElMessage.warning(t('onlineSearch.enterQuery'))
+  if (loading.value || !importCache.isCurrent()) return
+  if (!pageSizes.includes(store.searchForm.size)) {
+    feedback.warning(t('onlineSearch.pageSizeExceeded'))
+    return
+  }
+  if (stalePagination.value) {
+    feedback.warning(t('onlineSearch.stalePage'))
+    return
+  }
+  if (typeof store.searchForm.query !== 'string' || !store.searchForm.query.trim()) {
+    feedback.warning(t('onlineSearch.enterQuery'))
     return
   }
 
+  invalidateImports()
+  const revision = searchRevision
   loading.value = true
   try {
     const res = await request.post('/onlineapi/search', {
@@ -551,10 +682,12 @@ async function handleSearch() {
       page: store.searchForm.page,
       pageSize: store.searchForm.size
     })
+    if (revision !== searchRevision || !importCache.isCurrent()) return
     if (res.code === 0) {
       store.saveState(store.searchForm, res.list || [], res.total || 0)
+      if (revision === searchRevision) importRevision.value = revision
     } else {
-      ElMessage.error(res.msg || t('onlineSearch.searchFailed'))
+      feedback.error(feedbackText(res.msg, 'onlineSearch.searchFailed'))
     }
   } finally {
     loading.value = false
@@ -573,8 +706,11 @@ function handleSourceChange() {
 }
 
 function handleImport() {
+  const revision = importRevision.value
+  if (!tableData.value.length || !canImport(revision)) return
   ElMessageBox.confirm(t('onlineSearch.confirmImportCurrent', { count: tableData.value.length }), t('common.tip'))
     .then(async () => {
+      if (!tableData.value.length || !canImport(revision)) return
       importLoading.value = true
       try {
         const res = await request.post('/onlineapi/import', {
@@ -595,9 +731,9 @@ function handleImport() {
           }
           saveImportTaskToStorage()
           startImportPolling()
-          ElMessage.success(res.msg || '导入任务已提交')
+          feedback.success(feedbackText(res.msg, 'onlineSearch.importSubmitted'))
         } else {
-          ElMessage.error(res.msg || t('onlineSearch.importFailed'))
+          feedback.error(feedbackText(res.msg, 'onlineSearch.importFailed'))
         }
       } finally {
         importLoading.value = false
@@ -608,10 +744,12 @@ function handleImport() {
 
 function handleImportAll() {
   if (!store.searchForm.query) {
-    ElMessage.warning(t('onlineSearch.enterQueryFirst'))
+    feedback.warning(t('onlineSearch.enterQueryFirst'))
     return
   }
 
+  const revision = importRevision.value
+  if (!total.value || !canImport(revision)) return
   const estimatedCount = total.value
 
   ElMessageBox.confirm(
@@ -620,9 +758,11 @@ function handleImportAll() {
     { type: 'warning' }
   )
     .then(async () => {
+      if (!total.value || !canImport(revision)) return
       importAllLoading.value = true
       try {
         const res = await request.post('/onlineapi/importAll', {
+          expectedTotal: estimatedCount,
           platform: store.searchForm.source,
           query: store.searchForm.query,
           pageSize: store.searchForm.source === 'fofa' ? 500 : 100,
@@ -642,9 +782,9 @@ function handleImportAll() {
           }
           saveImportTaskToStorage()
           startImportPolling()
-          ElMessage.success(res.msg || '导入任务已提交')
+          feedback.success(feedbackText(res.msg, 'onlineSearch.importSubmitted'))
         } else {
-          ElMessage.error(res.msg || t('onlineSearch.importFailed'))
+          feedback.error(feedbackText(res.msg, 'onlineSearch.importFailed'))
         }
       } finally {
         importAllLoading.value = false
@@ -662,89 +802,59 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
-  if (importPollTimer) {
-    clearInterval(importPollTimer)
-    importPollTimer = null
-  }
+  invalidateImports()
+  resultRequest++
+  stopImportPolling()
 })
 </script>
 
-<style scoped>
+<style lang="scss" scoped>
+@use "./settings/lists";
+
 .online-search-page {
-  .persistent-task-bar {
-    margin-bottom: 12px;
-  }
-  .persistent-task-card {
-    border-radius: 8px;
-    border-left: 4px solid var(--el-color-primary);
-    :deep(.el-card__body) {
-      padding: 12px 16px;
-    }
-  }
-  .persistent-task-content {
-    display: flex;
-    align-items: center;
-    gap: 16px;
-    flex-wrap: wrap;
-  }
-  .persistent-task-info {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex: 1;
-    min-width: 0;
-  }
-  .persistent-task-title {
-    font-weight: 600;
-    font-size: 14px;
-    white-space: nowrap;
-  }
-  .persistent-task-progress {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-  }
-  .persistent-task-stat {
-    font-size: 13px;
-    color: var(--el-text-color-secondary);
-    white-space: nowrap;
-    min-width: 60px;
-  }
-  .persistent-task-result {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-  }
-  .persistent-task-actions {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    flex-shrink: 0;
-  }
-  .rotating {
-    animation: rotating 1.5s linear infinite;
-  }
-  @keyframes rotating {
-    from { transform: rotate(0deg); }
-    to { transform: rotate(360deg); }
-  }
+  @include lists.progress;
+
+  .import-diagnostic { margin-top: 12px; overflow-wrap: anywhere; }
 
   .search-card {
-    margin-bottom: 20px;
+    margin-bottom: var(--ui-gap);
+
+    .query-form {
+      display: grid;
+      grid-template-columns: 150px minmax(0, 1fr) 124px;
+      gap: 14px;
+      .el-form-item { margin: 0; min-width: 0; }
+      .query-actions {
+        grid-column: 1 / -1;
+        :deep(.el-form-item__content) { gap: 8px; }
+        .el-button { margin-left: 0; }
+      }
+
+      @media (max-width: 760px) {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 12px;
+        .query-input { grid-row: 2; grid-column: 1 / -1; }
+        .query-actions .el-button { flex: 1; padding-inline: 10px; }
+      }
+    }
 
     .quick-search {
-      margin-top: 10px;
-      padding-top: 10px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      margin-top: 16px;
+      padding-top: 14px;
       border-top: 1px solid var(--el-border-color);
 
       .label {
         color: var(--el-text-color-regular);
-        margin-right: 10px;
+        font-size: 13px;
       }
 
       .quick-tag {
         cursor: pointer;
-        margin-right: 8px;
+        max-width: 100%;
 
         &:hover {
           background: var(--el-color-primary);
@@ -761,6 +871,8 @@ onBeforeUnmount(() => {
       display: flex;
       justify-content: space-between;
       align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
 
       .total {
         color: var(--el-text-color-secondary);
@@ -776,6 +888,7 @@ onBeforeUnmount(() => {
 
   .syntax-help {
     p {
+      overflow-wrap: anywhere;
       margin: 8px 0;
       line-height: 1.6;
 
@@ -804,10 +917,6 @@ onBeforeUnmount(() => {
   }
 
   .import-result {
-    .result-success {
-      color: var(--el-color-success);
-      font-weight: 600;
-    }
     .result-warning {
       color: var(--el-color-warning);
       font-weight: 600;
