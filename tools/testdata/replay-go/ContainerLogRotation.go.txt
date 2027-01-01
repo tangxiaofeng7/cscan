@@ -1,0 +1,35 @@
+package svc
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+func TestReplayContainerLogRotation(t *testing.T) {
+	const day, name = "2026-12-27", "cscan_sample"
+	root := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(root, day), 0700))
+	for suffix, line := range map[string]string{
+		"":   "2026-12-27T00:00:00+08:00 first\n",
+		".1": "2026-12-27T00:00:01+08:00 second\n",
+		".2": "2026-12-27T00:00:02+08:00 third\n",
+	} {
+		require.NoError(t, os.WriteFile(filepath.Join(root, day, name+suffix+".log"), []byte(line), 0600))
+	}
+	for range 2 {
+		collector := &LogCollector{logDir: root}
+		lines, total, err := collector.ReadLog(day, name, 2)
+		require.NoError(t, err)
+		require.Equal(t, 3, total)
+		require.Len(t, lines, 2)
+		require.Contains(t, lines[0], "second")
+		require.Contains(t, lines[1], "third")
+		files, err := collector.ListContainersForDate(day)
+		require.NoError(t, err)
+		require.Len(t, files, 1)
+		require.Equal(t, name, files[0].Name)
+	}
+}

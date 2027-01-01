@@ -1,0 +1,77 @@
+package logic
+
+import (
+	"encoding/json"
+	"testing"
+	"time"
+
+	"cscan/api/internal/svc"
+	"cscan/api/internal/types"
+	"cscan/internal/model"
+	"cscan/pkg/cache"
+
+	"github.com/stretchr/testify/require"
+	"go.mongodb.org/mongo-driver/bson"
+)
+
+func TestReplayOrgManagement(t *testing.T) {
+	ctx, db := replayDatabase(t)
+	s := &svc.ServiceContext{MongoDB: db, OrganizationModel: model.NewOrganizationModel(db), QueryCache: cache.NewLocalCache(time.Minute)}
+	defer s.QueryCache.Stop()
+	save := func(input map[string]string) int {
+		raw, err := json.Marshal(input)
+		require.NoError(t, err)
+		var req types.OrganizationSaveReq
+		require.NoError(t, json.Unmarshal(raw, &req))
+		res, err := NewOrganizationSaveLogic(ctx, s).OrganizationSave(&req)
+		require.NoError(t, err)
+		return res.Code
+	}
+	require.Zero(t, save(map[string]string{"name": "Team A"}))
+	require.Equal(t, 409, save(map[string]string{"name": "team a"}))
+	require.Equal(t, 409, save(map[string]string{"name": "Ｔｅａｍ　Ａ"}))
+	orgs, err := s.OrganizationModel.Find(ctx, bson.M{}, 1, 10)
+	require.NoError(t, err)
+	require.Len(t, orgs, 1)
+	id := orgs[0].Id.Hex()
+	revision := func() string {
+		var result struct{ Revision string }
+		require.NoError(t, db.Collection("organization").FindOne(ctx, bson.M{"_id": orgs[0].Id}).Decode(&result))
+		require.NotEmpty(t, result.Revision)
+		return result.Revision
+	}
+	first := revision()
+	for i, want := range []int{0, 409} {
+		code := save(map[string]string{"name": "Team A", "id": id, "revision": first, "description": []string{"first", "second"}[i]})
+		require.Equal(t, want, code)
+	}
+	latest := revision()
+	require.NotEqual(t, first, latest)
+	remove := func(name, rev string) int {
+		raw, err := json.Marshal(map[string]string{"id": id, "confirmName": name, "revision": rev})
+		require.NoError(t, err)
+		var req types.OrganizationDeleteReq
+		require.NoError(t, json.Unmarshal(raw, &req))
+		res, err := NewOrganizationDeleteLogic(ctx, s).OrganizationDelete(&req)
+		require.NoError(t, err)
+		return res.Code
+	}
+	require.Equal(t, 409, remove("Team A", first))
+	require.Equal(t, 400, remove("other", latest))
+	for _, name := range []string{"asset", "maintask", "cron_task", "asset_history", "user_tokens"} {
+		link := bson.M{"org_id": id}
+		if name == "user_tokens" {
+			link = bson.M{"mcp_org_ids": bson.A{id}}
+		}
+		c := db.Collection(name)
+		row, err := c.InsertOne(ctx, link)
+		require.NoError(t, err)
+		require.Equal(t, 409, remove("Team A", latest), name)
+		_, err = c.DeleteOne(ctx, bson.M{"_id": row.InsertedID})
+		require.NoError(t, err)
+	}
+	require.Zero(t, remove("Team A", latest))
+	n, err := db.Collection("organization").CountDocuments(ctx, bson.M{})
+	require.NoError(t, err)
+	require.Zero(t, n)
+}

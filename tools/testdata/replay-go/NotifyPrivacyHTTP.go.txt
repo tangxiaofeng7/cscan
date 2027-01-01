@@ -1,0 +1,61 @@
+package notify
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+const replayMarker = "private-notify-fixture"
+
+type replayTransport struct{ code int }
+
+func (r *replayTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL.Host != "notify.invalid" {
+		return nil, errors.New("unexpected destination")
+	}
+	if r.code == 0 {
+		return nil, errors.New(replayMarker)
+	}
+	return &http.Response{StatusCode: r.code, Status: replayMarker, Body: io.NopCloser(strings.NewReader(replayMarker))}, nil
+}
+
+type replayPayload struct{}
+
+func (replayPayload) MarshalJSON() ([]byte, error) { return nil, errors.New(replayMarker) }
+
+func TestReplayNotifyPrivacyHTTP(t *testing.T) {
+	previous := http.DefaultTransport
+	defer func() { http.DefaultTransport = previous }()
+	transport := &replayTransport{}
+	http.DefaultTransport = transport
+	ctx := context.Background()
+	target := "https://notify.invalid/" + replayMarker + "?key=" + replayMarker
+	check := func(t *testing.T, err error, want string) {
+		t.Helper()
+		require.Error(t, err)
+		require.NotContains(t, err.Error(), replayMarker)
+		require.Contains(t, err.Error(), want)
+		require.Nil(t, errors.Unwrap(err))
+	}
+	t.Run("payload", func(t *testing.T) { check(t, postJSON(ctx, target, replayPayload{}), "payload") })
+	for name, send := range map[string]func(string) error{
+		"json":    func(url string) error { return postJSON(ctx, url, struct{}{}) },
+		"webhook": func(url string) error { return NewWebhookProvider(WebhookConfig{URL: url}).Send(ctx, &NotifyResult{}) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			transport.code = 403
+			check(t, send(target), "403")
+			transport.code = 0
+			check(t, send(target), "request failed")
+			check(t, send("https://notify.invalid/"+replayMarker+"%zz"), "invalid")
+			transport.code = 204
+			require.NoError(t, send(target))
+		})
+	}
+}

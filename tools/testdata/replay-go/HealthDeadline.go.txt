@@ -1,0 +1,60 @@
+package handler
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"cscan/api/internal/svc"
+	"github.com/alicebob/miniredis/v2"
+	"github.com/redis/go-redis/v9"
+	"github.com/stretchr/testify/require"
+	"github.com/zeromicro/go-zero/rest"
+	"go.mongodb.org/mongo-driver/event"
+	"go.mongodb.org/mongo-driver/mongo/integration/mtest"
+	"go.mongodb.org/mongo-driver/mongo/options"
+)
+
+func TestReplayHealthDeadline(t *testing.T) {
+	var budget time.Duration
+	var calls int
+	monitor := &event.CommandMonitor{Started: func(ctx context.Context, e *event.CommandStartedEvent) {
+		if e.CommandName == "ping" {
+			calls++
+			if deadline, ok := ctx.Deadline(); ok {
+				budget = time.Until(deadline)
+			}
+		}
+	}}
+	mt := mtest.New(t, mtest.NewOptions().ClientType(mtest.Mock).ClientOptions(options.Client().SetMonitor(monitor)))
+	mt.Run("registered route", func(mt *mtest.T) {
+		local := miniredis.RunT(mt.T)
+		redisClient := redis.NewClient(&redis.Options{Addr: local.Addr(), MaxRetries: -1})
+		defer redisClient.Close()
+		store := &svc.ServiceContext{MongoDB: mt.DB, MongoClient: mt.Client, RedisClient: redisClient}
+		// Only read the handler table. Never start a listener.
+		server, err := rest.NewServer(rest.RestConf{})
+		require.NoError(mt, err)
+		RegisterHandlers(server, store)
+		var routes int
+		for _, route := range server.Routes() {
+			if route.Path != "/health" && route.Path != "/api/v1/health" {
+				continue
+			}
+			routes++
+			calls, budget = 0, 0
+			mt.AddMockResponses(mtest.CreateCommandErrorResponse(mtest.CommandError{Code: 2, Message: "private fixture"}))
+			rec := httptest.NewRecorder()
+			route.Handler(rec, httptest.NewRequest(http.MethodGet, route.Path, nil))
+			require.Equal(mt, 503, rec.Code)
+			require.Equal(mt, 1, calls)
+			require.Positive(mt, budget)
+			require.LessOrEqual(mt, budget, 2*time.Second)
+			require.Equal(mt, "no-store", rec.Header().Get("Cache-Control"))
+			require.NotContains(mt, rec.Body.String(), "private fixture")
+		}
+		require.Equal(mt, 2, routes)
+	})
+}

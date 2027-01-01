@@ -1,0 +1,31 @@
+package sync
+
+import (
+	"os"
+	"testing"
+
+	"cscan/internal/model"
+	"github.com/stretchr/testify/require"
+	"go.mongodb.org/mongo-driver/bson"
+)
+
+func TestReplayDictionaryOwnership(t *testing.T) {
+	if _, err := os.Stat("/app/rules"); !os.IsNotExist(err) {
+		t.Skip("requires isolated fixture directory")
+	}
+	t.Chdir(t.TempDir())
+	require.NoError(t, os.MkdirAll("rules/url", 0700))
+	require.NoError(t, os.WriteFile("rules/url/shared.txt", []byte("factory"), 0600))
+	ctx, db := replayDatabase(t)
+	store := db.Collection("dirscan_dict")
+	key := bson.M{"name": "shared"}
+	_, err := store.InsertOne(ctx, bson.M{"name": "shared", "content": "edited", "is_builtin": false})
+	require.NoError(t, err)
+	before, err := store.FindOne(ctx, key).Raw()
+	require.NoError(t, err)
+	s := &SyncMethods{dirscanDictModel: model.NewDirScanDictModel(db)}
+	s.initBuiltinDirScanDicts(ctx)
+	after, err := store.FindOne(ctx, key).Raw()
+	require.NoError(t, err)
+	require.Equal(t, before, after, "startup overwrote a user-owned record")
+}

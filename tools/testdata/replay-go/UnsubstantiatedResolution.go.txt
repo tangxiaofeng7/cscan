@@ -1,0 +1,32 @@
+package logic
+
+import (
+	"testing"
+	"time"
+
+	"cscan/internal/model"
+	"github.com/stretchr/testify/require"
+	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/bson/primitive"
+)
+
+func TestReplayUnsubstantiatedResolution(t *testing.T) {
+	ctx, db := replayDatabase(t)
+	store := model.NewVulModel(db)
+	c := db.Collection("vul")
+	id := primitive.NewObjectID()
+	_, err := c.InsertOne(ctx, bson.M{"_id": id, "status": "open"})
+	require.NoError(t, err)
+	// Only a database write: a historical claim with no evidence attached.
+	require.NoError(t, store.ApplyReverifyResult(ctx, id.Hex(), &model.VulReverifyResult{
+		Conclusion: "fixed", ReverifyAt: time.Now(), Message: "private fixture",
+	}))
+	var row bson.M
+	require.NoError(t, c.FindOne(ctx, bson.M{"_id": id}).Decode(&row))
+	require.Equal(t, "open", row["status"])
+	require.Equal(t, true, row["verify_pending"])
+	require.Equal(t, "inconclusive", row["reverify_conclusion"])
+	require.Equal(t, "failed", row["reverify_status"])
+	require.NotContains(t, row, "fixed_at")
+	require.NotContains(t, row["reverify_message"], "private fixture")
+}

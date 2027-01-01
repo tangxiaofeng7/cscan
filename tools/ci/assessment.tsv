@@ -1,0 +1,33 @@
+EA01	工作台分区失败时的缺项处理	e2e	web/e2e/dashboard.spec.js	单项查询出错时只隐藏依赖它的合计
+EA02	详情刷新失败时应保留只读快照	web	web/src/tests/TaskPartialStatus.test.js	keeps the last successful detail read-only until refresh succeeds
+EA03	工作台应区分部分完成与已完成	e2e	web/e2e/dashboard.spec.js	部分完成计入总数，状态及每日趋势与已完成、失败分开显示
+EA04	单个目标页可以清空整类数据	web	web/src/tests/HistoryScope.test.js	requires a global unfiltered view and a confirmed count
+EA05	批量清理范围与用户确认不一致	web	web/src/tests/AssetInventoryCardView.test.js	清理需要逐项预览，提交与预览相同的数量
+EA06	归档失败条目也被当作成功移除	web	web/src/tests/AssetInventoryCardView.test.js	失败或超时的条目保留
+EA07	删除目标但保留资产时目标可能重新出现	go	api/internal/logic	TestInventoryArchiveSurvivesSyncMongo
+EA08	网络归属缺失被视为外部	-	-	-
+EA09	同一地址的归属核对因查看组织不同而改变	-	-	-
+EA10	组织管理只能看到前一百条	go	api/internal/logic	TestInventoryOrganizationPaging/organization_101_with_literal_search
+EA11	统计错误将零值写入快照	go	api/internal/logic	TestInventorySnapshots
+EA12	部分完成与历史成功状态混淆	web	web/src/tests/AssetInventoryCardView.test.js	部分完成与资产登记分开显示
+EA13	列表迟到的响应覆盖当前筛选	web	web/src/tests/AssetInventoryCardView.test.js	旧查询晚返回不会覆盖新列表
+EA14	待处理统计未包含缺少状态的旧记录	go	api/internal/logic	TestVulListFilterAndSummary
+EA15	单目标统计误用全局数据，快速筛选保留原页码	web	web/src/tests/HistoryScope.test.js	dashboard status and quick filters apply to stats and reset pagination
+EA16	全量导出未使用顶部搜索词	web	web/src/tests/HistoryScope.test.js	uses the displayed keyword and target for every export page
+EA17	忽略风险被计入修复奖励	web	web/src/tests/DashboardSummary.test.js	忽略不计入修复奖励
+EA18	未知级别在周期统计中丢失	go	internal/model	TestPeriodRiskSummaryMongo
+EA19	新增占比和新增减修复被误称为增长率与净变化	web	web/src/tests/DashboardLabels.test.js	统计项说明新增占比和差额
+EA20	资产记录、唯一地址和端口数量口径混淆	web	web/src/tests/DashboardInventoryLinks.test.js	工作台资产统计明确说明去重和首次发现口径
+EA21	处置更新后工作台仍读取缓存统计	go	api/internal/logic	TestVulListFilterAndSummary/scoped_summary_bypasses_global_cache_and_disposal_invalidates_it
+EA22	历史任务报告随当前数据变化	go	api/internal/logic	TestReportTaskVersions/read,_export_and_history_use_only_the_saved_user_version
+EA23	报告读取失败仍能发布	go	api/internal/logic	TestReportTaskVersions/partial_reads_and_read-only_tokens_cannot_publish
+EA24	错误 JSON 被下载成工作簿	e2e	web/e2e/report.spec.js	报告管理独立导航，预览与工作簿绑定同一任务，JSON 错误不下载
+EA25	报告预览和导出对象不一致	web	web/src/tests/ReportTaskStatus.test.js	同一路由切换任务，旧响应不能覆盖新报告，缺项不能导出
+EA26	周期起止及月末边界计算错误	go	api/internal/logic	TestReportPeriodRange
+EA27	上期数据读取失败后仍计算环比	go	api/internal/logic	TestReportPeriodicVersions/missing_previous_data
+EA28	刚过期的证书显示为即将到期	go	api/internal/logic	TestReportCertificateCutoffs
+EA29	旧统计入口读到状态计数时崩溃	go	api/internal/logic	TestDashboardCompatibleTaskStat/legacy_endpoint_shares_status_counts_and_missing_days
+EA30	容器日志迟到响应和文件名错配	web	web/src/tests/HistoryScope.test.js	container logs reject late responses and block export after failure
+EA31	日志先截取最新记录再筛选，遗漏早期命中项	go	internal/model	TestTaskLogVisibleSearch/literal_keyword_and_level_apply_before_visible_count_and_pagination
+EA32	计划次数读取失败被当作零	go	api/internal/handler/task	TestCronRunCount
+EA33	标签选择只限本页，更改标签时没有重置页码	web	web/src/tests/TaskPartialStatus.test.js	retains tag options across pages and resets the selected page

@@ -1,0 +1,28 @@
+RS-nested-AssetSpaceSearch	目标列表接受内层错误夹带的记录	web	web/src/tests/AssetInventoryCardView.test.js	内层错误夹带已选记录时撤销旧选择并阻止归档
+RS-nested-CronTaskCreate	新建计划时组织读取失败被忽略	web	web/src/tests/CronTaskDraftGuard.test.js	新建计划拒绝内层失败的组织行
+RS-nested-CronTaskEdit	计划读取失败仍显示编辑区	web	web/src/tests/CronTaskDraftGuard.test.js	计划详情内层 500 携带完整记录时隐藏编辑
+RS-nested-Dashboard	概览接受内层失败的统计值	e2e	web/e2e/dashboard.spec.js	概览忽略内层错误夹带的数字，失权后清除旧快照
+RS-nested-Inventory-dir	目录页签误将内层失败当成正常数据	e2e	web/e2e/inventory.spec.js	台账 dir 首屏与每次重试只读一次，内层失败禁止导出
+RS-nested-Inventory-js	脚本页签未显示内层错误	e2e	web/e2e/inventory.spec.js	台账 js 首屏与每次重试只读一次，内层失败禁止导出
+RS-nested-Inventory-sensitive	敏感信息页签未显示内层错误	e2e	web/e2e/inventory.spec.js	台账 sensitive 首屏与每次重试只读一次，内层失败禁止导出
+RS-nested-Inventory-vuln	风险页签未显示内层错误	e2e	web/e2e/inventory.spec.js	台账 vuln 首屏与每次重试只读一次，内层失败禁止导出
+RS-nested-Report	报告历史内层失败时显示旧记录	web	web/src/components/report/ReportIndex.test.js	服务异常不显示旧内容，可按原条件重试
+RS-nested-Task	列表接受内层失败的记录	web	web/src/tests/TaskPartialStatus.test.js	'Task' 拒绝内层失败附带的完整记录
+RS-nested-TaskCreate	新建表单接受内层失败的组织列表	web	web/src/tests/TaskDraftGuard.test.js	新建任务拒绝内层失败的组织行
+RS-nested-TaskDetail	详情页接受内层失败的记录	web	web/src/tests/TaskPartialStatus.test.js	'TaskDetail' 拒绝内层失败附带的完整记录
+RS-nested-TaskEdit	详情读取失败时展示可编辑草稿	web	web/src/tests/TaskDraftGuard.test.js	详情内层 500 携带完整草稿时隐藏编辑
+RS-nested-WorkerLogs	日志日期内层失败时保留可操作数据	web	web/src/tests/WorkerLogReadState.test.js	dates 缺字段、内外层错误
+RS-nested-WorkerLogs-files	日志文件列表内层失败时保留可操作数据	web	web/src/tests/WorkerLogReadState.test.js	files 缺字段、内外层错误
+RS-nested-WorkerLogs-history	日志正文内层失败时仍可导出	web	web/src/tests/WorkerLogReadState.test.js	history 缺字段、内外层错误
+RS-providers-SubfinderConfig	管理目录读取错误误显示为空表	e2e	web/e2e/console-layout.spec.js	数据源 info 读取失败时隐藏编辑，恢复后控件完整可见 1440
+RS-providers-SubfinderConfig-list	状态读取错误时仍可编辑	e2e	web/e2e/console-layout.spec.js	数据源 list 读取失败时隐藏编辑，恢复后控件完整可见 1440
+RS-inventory-Inventory-dir	目录页签失败时重复请求	e2e	web/e2e/inventory.spec.js	台账 dir 首屏与每次重试只读一次，内层失败禁止导出
+RS-inventory-Inventory-js	脚本页签失败时重复请求	e2e	web/e2e/inventory.spec.js	台账 js 首屏与每次重试只读一次，内层失败禁止导出
+RS-inventory-Inventory-sensitive	敏感信息页签失败时重复请求	e2e	web/e2e/inventory.spec.js	台账 sensitive 首屏与每次重试只读一次，内层失败禁止导出
+RS-inventory-Inventory-service	服务页签失败时重复请求	e2e	web/e2e/inventory.spec.js	台账 service 首屏与每次重试只读一次，内层失败禁止导出
+RS-inventory-Inventory-vuln	风险页签失败时重复请求	e2e	web/e2e/inventory.spec.js	台账 vuln 首屏与每次重试只读一次，内层失败禁止导出
+RS-version	工作台首屏主动访问版本源	web	web/src/tests/VersionStatus.test.js	工作台初次显示只读取本地版本，点击才访问版本源
+RS-layout-SubfinderConfig-360	窄屏目录恢复后输入框离开视口	e2e	web/e2e/console-layout.spec.js	数据源 info 读取失败时隐藏编辑，恢复后控件完整可见 360
+RS-layout-SubfinderConfig-768	平板目录恢复后输入框被遮挡	e2e	web/e2e/console-layout.spec.js	数据源 info 读取失败时隐藏编辑，恢复后控件完整可见 768
+RS-layout-SubfinderConfig-list-360	窄屏状态恢复后输入框离开视口	e2e	web/e2e/console-layout.spec.js	数据源 list 读取失败时隐藏编辑，恢复后控件完整可见 360
+RS-layout-SubfinderConfig-list-768	平板状态恢复后输入框被遮挡	e2e	web/e2e/console-layout.spec.js	数据源 list 读取失败时隐藏编辑，恢复后控件完整可见 768

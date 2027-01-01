@@ -1,0 +1,32 @@
+A01	服务台账导出第二页失败时仍生成不完整 CSV	web	web/src/tests/InventoryIntegrity.test.js	拒绝第二页业务错误
+A02	台账查询失败与空表混淆且仍能导出旧快照	web	web/src/tests/InventoryIntegrity.test.js	首次失败、真正空表、同条件刷新失败和失权分别处理
+A03	站点统计失败后列表和导出混入非站点记录	e2e	web/e2e/inventory.spec.js	站点深链接在统计失败、筛选缺失时不加载，恢复后查询和导出都带 webOnly
+A04	切换资产后旧详情覆盖新抽屉	web	web/src/tests/InventoryIntegrity.test.js	关闭后改选资产，迟到的响应不得覆盖新资产和证书
+A05	同主机不同端口混用证书	go	api/internal/logic	TestInventoryIntegrityMongo/certificate_order_and_endpoint
+A06	时间线将部分或全部历史读取失败显示成没有变化	web	web/src/tests/AssetTimeline.test.js	历史及风险分别报错，保留成功来源并可重试
+A07	风险详情漏掉证据摘要或失败时静默回退	web	web/src/tests/VulView.test.js	详情使用 evidence 摘要，失败明确降级，失权清空
+A08	窄屏深链接选中页签不可见	e2e	web/e2e/inventory.spec.js	窄屏风险深链接及窗口改变后选中页签完整可见
+A09	手动导入首次历史写入失败后无法安全补齐	go	api/internal/logic	TestInventoryIntegrityMongo/pending_history_and_replay
+T01	计划切换组织后仍可确认原有选择	web	web/src/tests/PlanManagement.test.js	切换组织清空选择，忽略迟到回执。未限定时保留手选，未确认时禁止批量操作
+T01b	资产全选缺少末页仍报告成功	web	web/src/tests/PlanManagement.test.js	保持原选择，重新核对后唯一 101 条
+T02	确认放弃后新表单仍回填旧名称和范围	web	web/src/tests/TaskDraftGuard.test.js	放弃后，名称与登记范围不串入偏好或新表单
+T03	空间计划旧查询覆盖新结果或失败后仍能操作旧行	web	web/src/tests/PlanManagement.test.js	搜索 B 的回执先到，A 不覆盖，C 失败后不能操作旧行
+T04	计划改名时整份回写隐藏字段且未检查版本	web	web/src/tests/PlanManagement.test.js	空间计划改名只传记录ID、版本和名称，冲突后保留只读输入
+T05	组织选择器只能读取首页	web	web/src/tests/PlanManagement.test.js	组织列表含 101 条，末页可选。二次读取失败不丢弃已选显示名
+T06	刷新使归档确认静默失效	web	web/src/tests/TaskPartialStatus.test.js	确认归档期间刷新，失效时告知用户且不再提交
+T07	批量删除未核对实际受影响条数	web	web/src/tests/PlanManagement.test.js	删除前固定选择，回执缺一项时展示实数并重新读取
+U01	管理页无法查找及审核第 101 个账号	web	web/src/tests/SettingsFlows.test.js	用户分页、精确角色、搜索和审核回读保持当前条件，旧请求不能覆盖
+U02	注册设置保存失败后开关与已存配置不符	web	web/src/tests/SettingsFlows.test.js	注册配置首次失败禁止写入，保存期间锁定，明确失败和网络中断均回读
+U03	组织状态写入未经确认仍显示已切换	web	web/src/tests/SettingsFlows.test.js	组织状态单次提交，中断后回读，删除取消和失败均不报成功
+U04	通知改名或勾选字段后测试与保存内容不一致	web	web/src/tests/SettingsFlows.test.js	通知只改名保持原文，修改字段后测试和保存一致，回读展示选中的两项
+U05	注册后未提示等待审核，错误触发自动登录	web	web/src/tests/SettingsFlows.test.js	仅已启用账号自动登录
+U06	迟到的头像上传回执写入另一用户表单	web	web/src/tests/SettingsFlows.test.js	用户头像上传绑定弹窗，取消、重选和迟到响应不会污染下一份表单
+U07	新建角色时提供无效管理员选项且无法清空描述	web	web/src/tests/SettingsFlows.test.js	新建角色不提供管理员选项，编辑可以显式清空描述
+U08	个人头像清空后无法持久化	go	api/internal/logic	TestSettingsRoundTripMongo/profile_avatar
+C01	配置读取失败后仍可用默认值覆盖原有配置	web	web/src/tests/ConfigurationReceipts.test.js	高危通知内层读取失败，即使附带旧配置也不能编辑或提交
+C02	管理列表读取错误时显示空表或继续操作旧行	web	web/src/tests/SettingsFlows.test.js	读取错误和真正空结果区分，重试失败不显示旧行
+C03	账号资料未读取成功时误显示已禁用	web	web/src/tests/SettingsFlows.test.js	资料读取失败和缺失状态禁止覆盖，显式状态分别展示，删除头像后以回读为准
+W02	节点状态显示未翻译的键名	web	web/src/tests/ConfigCards.test.js	W02 节点管理中英文键一致，健康状态和调度模式均有翻译
+R01	周期报告统计与前十明细冲突时仍可正式导出	web	web/src/tests/PeriodicConsistency.test.js	invalid periodic report cannot be presented or exported
+G01	资产集成测试使用超长 MongoDB 库名	go	internal/model	TestAggregateInventoryPaged_PaginationSortProjection
+G02	风险统计测试预置状态与实际写入规则不符	go	internal/model	TestVul_MarkAndAggregateStatus

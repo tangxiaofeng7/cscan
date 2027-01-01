@@ -1,0 +1,48 @@
+77d0307	进度满格时详情页未解释实际覆盖数量	web	web/src/tests/TaskPresentation.test.js	按阶段回执解释覆盖缺口
+d80caab	旧批次返回后覆盖当前进度或中断新轮询	web	web/src/tests/ReviewConsent.test.js	旧批次不再恢复轮询
+4a02828	研判回执编号不符时仍替换当前行	web	web/src/tests/ReviewConsent.test.js	旧标注不生成行操作或进入详情
+75d8fe1	常驻记录刷新后将失败缓存为成功	web	web/src/tests/ManagementReceipts.test.js	刷新前后状态一致，失败记录不会缓存为成功
+1e1df65	空资产清单被当成失败或成功结果	web	web/src/tests/ManagementReceipts.test.js	空资产清单单独说明没有可用目标，不读取结果
+2773f57	关闭批量记录后迟到回执污染下一批	web	web/src/tests/ManagementReceipts.test.js	关闭批量记录后迟到的结果不得跨批次污染新记录
+515c3d9	单条记录无明确结论却提示完成	web	web/src/tests/ManagementReceipts.test.js	不能在结果、日志和提示中报完成
+75300f9	文档保存收到外层成功、内层拒绝时误清草稿	web	web/src/tests/ManagementReceipts.test.js	文档校验和保存拒绝时保留草稿与缓存 {"code":0,"valid":true
+4b44325	文件导入重复提交且失败时未保留输入	web	web/src/tests/ManagementReceipts.test.js	文件导入仅按确认计数反馈，失败保留草稿
+453394a	导入计数与错误信息矛盾时仍继续提交	web	web/src/tests/TemplateImport.test.js	自定义文档的成功计数和失败信息矛盾时不能提交下一批
+108e173	导入详情采信其他任务或会话的迟到回执	web	web/src/tests/OnlineImportReceipts.test.js	丢弃不属于当前任务或会话的导入明细
+70af085	黑名单版本冲突后覆盖草稿或继续重试	web	web/src/tests/ConfigurationReceipts.test.js	黑名单连续保存使用上次确认的版本，冲突保留本地草稿并停止重试
+1c069f5	任务存在冲突回执时仍显示成功和未发现风险	web	web/src/tests/TaskPartialStatus.test.js	旧成功记录有部分、失败或超时回执时不展示已完成和未发现风险
+9da82aa	黑名单非法或重复行缺少准确反馈且输入丢失	web	web/src/tests/ConfigurationReceipts.test.js	黑名单保留未保存内容和开关，提示原始行号，编辑后清除错误并可重试
+a18ed6d	任务重试确认因刷新过期时未提示原因	web	web/src/tests/TaskPartialStatus.test.js	handleRetry 6 秒 refresh
+d504e46	新建重复通知渠道时没有提前提示	web	web/src/tests/NotifyConfigPrivacy.test.js	选择已存在的通知类型会提前提示，切回新类型或编辑不误报
+5a7960b	通知渠道写入将空的内层回执当成成功	web	web/src/tests/NotifyConfigPrivacy.test.js	不能把空的内层回执当成成功
+57fbba3	复制失败后凭据残留或沿用旧窗口反馈	web	web/src/tests/WorkerInstallFeedback.test.js	复制安装凭据不在页面残留，不回显旧窗口结果
+cc804a2	多文件导入混淆部分成功与无法确认	web	web/src/tests/FingerprintImportReceipt.test.js	核对多文件回执
+65edd30	指纹导出分页时混入未应用的筛选或多余字段	web	web/src/tests/CustomFingerprintExport.test.js	分页沿用已确认的筛选，文件只能包含名称和原始文本
+b5f753f	配置模板导入缺少有效计数仍报告成功	e2e	web/e2e/navigation.spec.js	配置模板导入回执
+0671232	自动模式回填并重复提交旧的手选编号	web	web/src/tests/CronTaskDraftGuard.test.js	停用计划的自动模式不恢复手选记录，也不提交旧编号
+75246fe	只改计划时间导致原有端口参数被重写	web	web/src/tests/CronTaskDraftGuard.test.js	只改时间的停用计划逐项保留原有端口参数
+8423c70	自定义文档部分导入时错误序号与原文件错配	e2e	web/e2e/navigation.spec.js	自定义文档批量回执
+2382186	校验服务不可用时丢失文档草稿或回显内部错误	e2e	web/e2e/navigation.spec.js	模板校验失败时保留草稿且不回显原始错误
+d559493	安装密钥变更未核实回读就提示成功	web	web/src/tests/WorkerInstallFeedback.test.js	密钥变更后等回读一致才提示一次成功
+7c99484	目录与 JS 批量研判部分失败仍提示成功	web	web/src/tests/ReviewConsent.test.js	部分失败的历史回执不再提示成功
+768ce26	部分导入结果未说明未完成数量及是否估算	web	web/src/tests/HistoricalReceipts.test.js	部分导入回执区分估算与确数
+ce9b106	日志外层目录或行数元数据与正文不一致仍可导出	web	web/src/tests/WorkerLogReadState.test.js	与正文不一致，禁止导出，修正后原阶段可重试
+6879e7d	MCP 配置读取失败后丢失审计筛选和页码	web	web/src/tests/MCPReadGuard.test.js	配置暂时失败后恢复审计页已应用的日期、筛选和页码，不恢复未提交的输入
+f1b738f	登录被拒后已提交的密码残留	web	web/src/tests/LoginStatus.test.js	登录拒绝清空已提交的密码，保留用户名且不重复全局提示
+791c936	只读用户仍能触发配置保存	web	web/src/tests/ConfigurationReceipts.test.js	普通用户只读高危过滤配置，不请求可选的资产端口和指纹数据，直接调用保存也不写入
+0d3a794	周期报告刷新或失败重试时读取不同版本	web	web/src/tests/ReportSession.test.js	全局刷新和失败重试复用任务报告，不请求强制生成版本
+e9af0e0	任务失败阶段被误报为完成或缺少原因	web	web/src/tests/TaskPresentation.test.js	失败记录先展示原因，区分早期失败、缺回执和失败回执
+8fe2e12	工作台遗漏暂停、停止、撤销及未知任务	web	web/src/tests/TaskPresentation.test.js	工作台任务分组含暂停、停止、撤销及未知状态，统计不可用时不显示零
+20ced78	个人中心的业务过期回执未触发统一退出	web	web/src/tests/RequestSession.test.js	个人中心的业务过期回执只由全局处理
+51d845e	同名组织在不同页出现时无法区分	web	web/src/tests/OrganizationNames.test.js	同名组织跨页归一化，短编号碰撞时改用完整编号
+ce71a7c	无效的通知地址能够保存	web	web/src/tests/NotificationForms.test.js	通知草稿拒绝无效输入
+90fb306	管理请求未能安全复用已保存的模型密钥	web	web/src/tests/ConfigurationReceipts.test.js	保存密钥后可直接获取模型并测试新选择的模型
+7e194b6	节点离线后仍可使用先前打开的设置	web	web/src/tests/WorkerHistory.test.js	旧操作不得提交
+2338af7	筛选选项错误采信其他目标的回执	web	web/src/tests/InventoryIntegrity.test.js	筛选选项只接受与当前目标一致的回执
+c3d656a	风险记录在等待处理时可重复提交	web	web/src/tests/VulView.test.js	阻止等待中的记录重复提交
+d7811c9	启动回执不明时未提示避免重复操作	web	web/src/tests/TaskPartialStatus.test.js	启动回执无法确认时提醒避免重复提交
+b21e0ad	计划提交被误报为任务已启动	web	web/src/tests/CronTaskReadState.test.js	计划提交回执不证明任务已经启动
+3e5b0fe	连续回车重复发送导入请求	web	web/src/tests/OnlineImportReceipts.test.js	阻止重复外发 · 等待期间的连续回车只提交一次
+314c85b	迟到的回答污染其他编辑草稿	web	web/src/tests/EditorCancellation.test.js	过期回答不得改写草稿、缓存或提示成功
+6c33217	品牌配置接受无效图片或迟到的图片回执	web	web/src/tests/SettingsActions.test.js	品牌编辑阻止非图片和解码失败的文件
+0d868f1	跨标签修改收藏时覆盖其他标签的操作	web	web/src/tests/NavigationLifetime.test.js	两个已打开的标签分别收藏和取消收藏

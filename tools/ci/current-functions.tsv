@@ -1,0 +1,12 @@
+CV01	直接清理资产可能误删历史或误报成功	go	api/internal/handler	TestInventoryNoDirectClear
+CV02	任务未结束仍可正式导出，完成后显示旧进度	e2e	web/e2e/report.spec.js	运行中禁止正式导出，完成后刷新展示新结果
+CV03	手工修复事件未计入周期报告	go	api/internal/logic	TestAssessmentAndRetentionMongo
+CV04	工作台高级别入口跳转后丢失级别筛选	e2e	web/e2e/dashboard.spec.js	严重及高危只查待修复两级，统计业务异常和空结果分开
+CV05	缺少全量评估依据或有忽略记录仍显示优秀	web	web/src/tests/DashboardSummary.test.js	缺少全量评估依据时暂停评分，风险接受不能得到优秀
+CV06	目标关联遗漏最新的部分完成记录	go	api/internal/logic	TestReportCurrentFunctionsMongo
+CV07	跨日后授权展示未过期，登记可填未来证据日期	-	-	-
+CV08	统计失败与空结果混淆	e2e	web/e2e/dashboard.spec.js	严重及高危只查待修复两级，统计业务异常和空结果分开
+CV09	仅有 ZIP 起始标记的无效工作簿仍提示导出成功	web	web/src/tests/ReportTaskStatus.test.js	拒绝 JSON 错误和伪装成工作簿的文本
+CV10	初次日志查询忽略时间下界	go	internal/model	TestTaskLogQueryCursor
+CV11	从详情返回后报告列表丢失页码	e2e	web/e2e/report.spec.js	两种返回路径保留任务状态和页码，权限错误无重试
+CV12	报告列表无权限时仍提供重试	web	web/src/components/report/ReportIndex.test.js	拒绝访问后停止重试

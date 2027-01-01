@@ -1,0 +1,44 @@
+package sync
+
+import (
+	"path/filepath"
+	"testing"
+
+	"cscan/internal/model"
+	"github.com/stretchr/testify/require"
+	"go.mongodb.org/mongo-driver/bson"
+)
+
+func TestReplaySavedRules(t *testing.T) {
+	db := builtinTestDB(t)
+	ctx := t.Context()
+	root := t.TempDir()
+	writeFixture(t, filepath.Join(root, "fingerprint", "sample.json"), `[{"name":"edited","rule":"placeholder"},{"name":"removed","rule":"placeholder"}]`)
+	seed := func() {
+		NewCustomImportService(model.NewFingerprintModel(db), nil, nil).importCustomFingerprints(ctx, root)
+	}
+	seed()
+	c := db.Collection("fingerprint")
+	edited := bson.M{"name": "edited"}
+	removed := bson.M{"name": "removed"}
+	r, err := c.UpdateOne(ctx, edited, bson.M{"$set": bson.M{"enabled": false, "description": "admin", "rule": "manual"}})
+	require.NoError(t, err)
+	require.EqualValues(t, 1, r.MatchedCount)
+	d, err := c.DeleteOne(ctx, removed)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, d.DeletedCount)
+	before, err := c.FindOne(ctx, edited).Raw()
+	require.NoError(t, err)
+	writeFixture(t, filepath.Join(root, "fingerprint", "more.json"), `[{"name":"added","rule":"placeholder"}]`)
+	seed()
+	seed()
+	after, err := c.FindOne(ctx, edited).Raw()
+	require.NoError(t, err)
+	require.Equal(t, before, after)
+	n, err := c.CountDocuments(ctx, removed)
+	require.NoError(t, err)
+	require.Zero(t, n)
+	n, err = c.CountDocuments(ctx, bson.M{"name": "added"})
+	require.NoError(t, err)
+	require.EqualValues(t, 1, n)
+}

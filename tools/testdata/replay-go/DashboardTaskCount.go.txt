@@ -1,0 +1,30 @@
+package logic
+
+import (
+	"cscan/api/internal/types"
+	"cscan/internal/model"
+	"encoding/json"
+	"github.com/stretchr/testify/require"
+	"testing"
+)
+
+func TestReplayDashboardTaskCount(t *testing.T) {
+	var summary types.DashboardSummaryResp
+	for status, count := range map[string]int{
+		model.TaskStatusCreated: 3, model.TaskStatusPending: 2, model.TaskStatusStarted: 4,
+		model.TaskStatusSuccess: 9, model.TaskStatusPartial: 2, model.TaskStatusFailure: 1,
+		model.TaskStatusPaused: 5, model.TaskStatusStopped: 6, model.TaskStatusRevoked: 7, "legacy-other": 8,
+	} {
+		addDashboardTaskCount(&summary, status, count)
+	}
+	raw, err := json.Marshal(summary)
+	require.NoError(t, err)
+	var data map[string]any
+	require.NoError(t, json.Unmarshal(raw, &data))
+	for field, want := range map[string]int{
+		"taskTotal": 47, "taskPartial": 2, "taskPending": 5, "taskRunning": 4, "taskPaused": 5,
+		"taskStopped": 6, "taskRevoked": 7, "taskUnverified": 8, "taskCompleted": 9, "taskFailed": 1,
+	} {
+		require.Equal(t, float64(want), data[field], field)
+	}
+}

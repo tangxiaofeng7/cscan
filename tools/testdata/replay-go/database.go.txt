@@ -1,0 +1,37 @@
+package logic
+
+import (
+	"context"
+	"os"
+	"strconv"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	"go.mongodb.org/mongo-driver/bson/primitive"
+	"go.mongodb.org/mongo-driver/mongo"
+	"go.mongodb.org/mongo-driver/mongo/options"
+)
+
+func replayDatabase(t *testing.T) (context.Context, *mongo.Database) {
+	t.Helper()
+	port, err := strconv.ParseUint(os.Getenv("CSCAN_TEST_MONGO_PORT"), 10, 16)
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, port, uint64(1024))
+	require.NotEqual(t, uint64(27017), port)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	t.Cleanup(cancel)
+	client, err := mongo.Connect(ctx, options.Client().SetDirect(true).SetHosts([]string{"127.0.0.1:" + strconv.FormatUint(port, 10)}).SetServerSelectionTimeout(3*time.Second))
+	require.NoError(t, err)
+	db := client.Database("history_test_" + primitive.NewObjectID().Hex())
+	t.Cleanup(func() {
+		cleanup, stop := context.WithTimeout(context.Background(), 8*time.Second)
+		defer stop()
+		drop := db.Drop(cleanup)
+		disconnect := client.Disconnect(cleanup)
+		require.NoError(t, drop)
+		require.NoError(t, disconnect)
+	})
+	require.NoError(t, client.Ping(ctx, nil))
+	return ctx, db
+}

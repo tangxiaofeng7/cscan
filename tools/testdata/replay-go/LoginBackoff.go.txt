@@ -1,0 +1,65 @@
+package user
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"cscan/api/internal/svc"
+	"cscan/internal/model"
+	"github.com/alicebob/miniredis/v2"
+	"github.com/redis/go-redis/v9"
+	"github.com/stretchr/testify/require"
+	"go.mongodb.org/mongo-driver/mongo/integration/mtest"
+)
+
+// Handler, request, clock and empty user store are local fixtures only.
+func TestReplayLoginBackoff(t *testing.T) {
+	mt := mtest.New(t, mtest.NewOptions().ClientType(mtest.Mock))
+	mt.Run("synthetic denials", func(mt *mtest.T) {
+		server := miniredis.RunT(mt.T)
+		now := time.Unix(1700000000, 0)
+		server.SetTime(now)
+		cache := redis.NewClient(&redis.Options{Addr: server.Addr(), MaxRetries: -1})
+		defer cache.Close()
+		s := &svc.ServiceContext{RedisClient: cache, UserModel: model.NewUserModel(mt.DB)}
+		s.Config.Mongo.DbName = "fixture-auth"
+		handler := LoginHandler(s)
+		request := func() *httptest.ResponseRecorder {
+			req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"username":"fixture-denied","password":"fixture-absent"}`))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			handler(rec, req)
+			return rec
+		}
+		missing := func() {
+			mt.AddMockResponses(mtest.CreateCursorResponse(0, "test.user", mtest.FirstBatch))
+			res := request()
+			var body struct{ Code int }
+			require.NoError(mt, json.Unmarshal(res.Body.Bytes(), &body))
+			require.Equal(mt, http.StatusUnauthorized, body.Code)
+		}
+		for range 4 {
+			missing()
+		}
+		for _, wait := range []time.Duration{1, 2, 4, 8, 16, 32, 60, 60} {
+			missing()
+			mt.ClearEvents()
+			// Even a server that misses the throttle gets a valid empty
+			// cursor. A mock transport failure must not cause the red result.
+			mt.AddMockResponses(mtest.CreateCursorResponse(0, "test.user", mtest.FirstBatch))
+			res := request()
+			mt.ClearMockResponses()
+			require.Equal(mt, http.StatusTooManyRequests, res.Code)
+			require.Equal(mt, strconv.Itoa(int(wait)), res.Header().Get("Retry-After"))
+			require.Empty(mt, mt.GetAllStartedEvents())
+			now = now.Add(wait * time.Second)
+			server.SetTime(now)
+		}
+		require.NotContains(mt, server.Dump(), "fixture-denied")
+	})
+}

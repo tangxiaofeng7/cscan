@@ -1,0 +1,21 @@
+package utils
+
+import "testing"
+
+func TestReplayInvalidExclusions(t *testing.T) {
+	const invalid = "192.0.2.1,,192.0.2.2"
+	// Adapt the original one-result signature without changing either
+	// implementation. In both versions a usable partial policy is unsafe.
+	var policy *BlacklistMatcher
+	switch parse := any(NewExcludeHostsMatcher).(type) {
+	case func(string) *BlacklistMatcher:
+		policy = parse(invalid)
+	case func(string) (*BlacklistMatcher, error):
+		policy, _ = parse(invalid)
+	default:
+		t.Skip("unknown exclusion parser")
+	}
+	if policy != nil {
+		t.Error("malformed exclusion list produced a usable partial policy")
+	}
+}

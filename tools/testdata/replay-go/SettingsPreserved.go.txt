@@ -1,0 +1,49 @@
+package sync
+
+import (
+	"os"
+	"testing"
+
+	"cscan/internal/model"
+	"github.com/stretchr/testify/require"
+	"go.mongodb.org/mongo-driver/bson"
+)
+
+func TestReplaySettingsPreserved(t *testing.T) {
+	// The old importer checks this absolute location before the fixture tree.
+	if _, err := os.Stat("/app/rules"); !os.IsNotExist(err) {
+		t.Skip("requires isolated fixture directory")
+	}
+	t.Chdir(t.TempDir())
+	db := builtinTestDB(t)
+	ctx := t.Context()
+	writeFixture(t, "rules/blacklist/default.txt", "fixture.invalid")
+	writeFixture(t, "rules/http-service/default.txt", "[http_ports]\n12345\n[service_mapping]\nfixture=http")
+	for name, row := range map[string]bson.M{
+		"blacklist_config":     {"rules": "private.invalid", "status": "disable"},
+		"http_service_config":  {"http_ports": bson.A{}, "description": "manual"},
+		"http_service_mapping": {"service_name": "fixture", "enabled": false, "description": "manual"},
+	} {
+		_, err := db.Collection(name).InsertOne(ctx, row)
+		require.NoError(t, err)
+	}
+	read := func() map[string]bson.Raw {
+		out := map[string]bson.Raw{}
+		for _, name := range []string{"blacklist_config", "http_service_config", "http_service_mapping"} {
+			c := db.Collection(name)
+			n, err := c.CountDocuments(ctx, bson.M{})
+			require.NoError(t, err)
+			require.EqualValues(t, 1, n, name)
+			out[name], err = c.FindOne(ctx, bson.M{}).Raw()
+			require.NoError(t, err)
+		}
+		return out
+	}
+	before := read()
+	for range 2 {
+		store := &SyncMethods{rulesRoot: "rules", blacklistModel: model.NewBlacklistConfigModel(db), httpServiceModel: model.NewHttpServiceModel(db)}
+		store.initBuiltinBlacklist(ctx)
+		store.importHttpServiceMappings(ctx)
+		require.Equal(t, before, read())
+	}
+}

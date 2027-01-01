@@ -1,0 +1,154 @@
+D-001	后端未按菜单权限限制全局读写	go	api/internal/logic	TestConsoleAccountMongo/console_menu_and_session_matrix
+D-002	账号状态或口令变更后旧会话仍有效	go	api/internal/logic	TestConsoleAccountMongo
+D-003	普通用户可改写管理员 AI 配置	go	api/internal/handler	TestManagedSettingsAccessMongo
+D-004	通知列表泄露渠道凭据	go	api/internal/logic	TestNotifyChannelSecretsMongo/webhook
+D-005	第三方故障提示泄露查询密钥	go	api/internal/logic	TestOnlineAPIErrorPrivacy
+D-006	复验执行失败仍标为已修复	go	worker/internal/worker	TestReverifyEvidence
+D-007	编辑草稿范围后原有配置丢失	go	api/internal/logic	TestMainTaskDraftScopeMongo
+D-008	重启覆盖已维护的设置和字典	go	api/internal/svc/sync	TestBuiltinDictionaryPersistenceMongo
+D-009	重复观测后的任务报告遗漏目录	go	internal/model	TestRepeatedDirectoryReportMongo
+D-010	未登记目标无法新增授权登记	e2e	web/e2e/inventory.spec.js	资产登记仅填写负责人，取消关闭后保留草稿并且只保存一次
+D-011	重复导入声称跳过却改写已有资产	go	api	TestOnlineImportPreservesExistingMongo
+D-012	全部导入中断后仍显示完成	e2e	web/e2e/navigation.spec.js	在线导入回执的失败行不能被 completed 遮盖，刷新后也要保留原因
+D-013	无效研判被保存为正式结论且无法重试	go	api/internal/logic	TestInventoryDetailIgnoresLegacyVerdicts
+D-014	通知渠道操作的业务失败显示为成功	web	web/src/tests/NotifyConfigPrivacy.test.js	处理业务和 HTTP 拒绝时只提示一次，不转发原始响应
+D-015	编辑渠道普通字段时掩码覆盖密钥	go	api/internal/logic	TestNotifyChannelSecretsMongo
+D-016	新建同类型渠道覆盖原记录	go	api/internal/logic	TestNotifyConcurrentCreateMongo
+D-017	收件人和自定义请求头格式导致投递失败	go	api/internal/logic	TestNotifyDeliveryMongo
+D-018	消息渠道业务拒绝仍记作发送成功	go	api/internal/logic	TestNotifyChannelReceipt
+D-019	高危标签匹配失效导致漏发通知	go	pkg/notify	TestNotificationLabelDelivery
+D-020	界面提供的部署配置缺少必要变量	-	-	-
+D-021	模板同步清空原有记录且零成功仍报成功	go	api/internal/handler/poc	TestTemplateSyncPreservesLibraryMongo
+D-022	暂停恢复后的任务无法生成正式报告	go	api/internal/logic	TestReportAcrossResumesMongo
+D-023	重复观测后手工登记的资产对 MCP 不再可见	go	api/internal/mcpbridge	TestRegisteredInventoryObservationsMongo
+D-024	发布镜像缺少文档校验依赖	-	-	-
+D-025	工作节点交接后任务不再结束	go	api/internal/logic	TestPhaseConflictMongo
+D-026	回填表单时预设值覆盖原有端口配置	web	web/src/tests/TaskDraftGuard.test.js	回填端口参数后，表单、偏好与草稿逐字段一致
+D-027	切回自动模式仍沿用手选编号	web	web/src/tests/TaskDraftGuard.test.js	手动切回 的自动模式不保留手选记录
+D-028	资产变更漏记真实差异并虚报标签变化	go	internal/model	TestObservationHistoryMongo
+D-029	组织限定计划执行后台账归属丢失	go	api	TestCronOwnershipMongo
+D-030	停止的容器持续重复归档日志	go	api/internal/svc	TestContainerLogStoppedAndResumed
+D-031	刷新使待确认的任务操作静默失效	web	web/src/tests/TaskPartialStatus.test.js	handleStop 6 秒 refresh
+D-032	模板导入改写近似名称的其他记录	go	api/internal/logic	TestScanTemplateImportMongo/prefix
+D-033	自定义指纹仅导出第一页	e2e	web/e2e/navigation.spec.js	自定义记录分页导出 完整文件
+D-034	Windows 部署失败后仍显示完成且脚本不可用	-	-	-
+D-035	数据库口令与节点凭据出现在日志中	go	internal/logprivacy	TestLogPrivacy
+D-036	文档所列端口跳转至未发布端口	static	docker	redirect
+D-037	AI 配置读取返回密钥明文	go	api/internal/logic	TestAIConfigReadAndPlatformIsolation/write-only
+D-038	普通用户可改写全站主题	go	api/internal/middleware	TestConsoleAccess
+D-039	分页大小与实际返回上限不一致	web	web/src/tests/PaginationContracts.test.js	所有分页控件的可选页长均符合接口上限
+D-040	工作台数字跳转后列表筛选不一致	web	web/src/tests/DashboardInventoryLinks.test.js	工作台资产统计
+D-041	工作台域名计数未去重	go	api/internal/logic	TestInventoryDomainTotalsMongo/ports
+D-042	导入地址范围时生成错误主机和域名	go	api/internal/logic	TestInventoryIdentityMongo/range
+D-043	同一主机名大小写不同产生重复资产	go	api/internal/logic	TestInventoryIdentityMongo/case
+D-044	搜索特殊字符时目标列表加载失败	go	api/internal/logic	TestInventoryIdentityMongo/literal
+D-045	重复观测的 JS 记录累积导致指标虚增	-	-	-
+D-046	子域名统计遗漏手工导入的数据	go	api/internal/logic	TestInventoryDomainTotalsMongo/manual
+D-047	删除记录后顶部指标仍显示旧值	go	api/internal/handler	TestInventoryStatsAfterRecordChange
+D-048	资产列表和详情遗漏归属和关联信息	web	web/src/tests/AssetRecordFeedback.test.js	资产详情只读标签
+D-049	目录分组统计脱离筛选范围且零值错误	web	web/src/tests/AssetRecordFeedback.test.js	目录分组使用当前筛选结果，零、分页及读取失败不混淆
+D-050	目录删除失败无反馈	web	web/src/tests/AssetRecordFeedback.test.js	取消与删除失败分开处理
+D-051	目录和 JS 记录显示错误时区	web	web/src/tests/AssetRecordFeedback.test.js	记录在列表、单列详情、导出均显示同一上海时间
+D-052	已归档目标导入后不可见且未提示	web	web/src/tests/AssetRecordFeedback.test.js	归档目标登记
+D-053	带连字符域名的登记与任务关联失效	-	-	-
+D-054	登记变更记录无法完整查询	web	web/src/tests/RegistrationHistory.test.js	管理员展开时才加载，三次变更保留倒序、修改人、上海时间和前后登记值
+D-055	批次上限造成地址范围静默截断	-	-	-
+D-056	不应重试的任务可被重复派发	-	-	-
+D-057	整数参数接受小数后配置解析失败	static	web	lint
+D-058	任务创建缺少名称与组织校验	go	api/internal/logic	TestDraftMetadataGuard/disabled
+D-059	指定节点的任务恢复后进入公共队列	-	-	-
+D-060	任务列表请求挂起无超时或重试入口	web	web/src/tests/TaskPartialStatus.test.js	挂起的列表读取会中止，超时后可以重试
+D-061	流程图把失败任务的所有阶段标为成功	web	web/src/tests/TaskPresentation.test.js	失败记录先展示原因，区分早期失败、缺回执和失败回执
+D-062	调度中断时启动提示与排队状态矛盾	web	web/src/tests/TaskPartialStatus.test.js	启动回执无法确认时提醒避免重复提交
+D-063	编辑计划时已选模板展示不完整	-	-	-
+D-064	可以保存和启用无执行阶段的计划	-	-	-
+D-065	计划改名后生成的任务沿用旧名称	-	-	-
+D-066	计划重复使用已移除的台账目标	-	-	-
+D-067	立即执行未生成任务仍提示启动成功	web	web/src/tests/CronTaskReadState.test.js	计划提交回执不证明任务已经启动
+D-068	计划接口未校验目标格式	-	-	-
+D-069	模板导入可改写内置模板	go	api/internal/logic	TestScanTemplateImportMongo/builtin_and_duplicate
+D-070	多种模板写入路径缺少名称与配置校验	go	api/internal/logic	TestTemplateMetadataMongo/whitespace
+D-071	模板导入漏报失败详情且空数组显示成功	e2e	web/e2e/navigation.spec.js	配置模板导入回执 部分导入，成功 1 个，跳过 0 个，失败 1 个
+D-072	保存模板时意外写入任务专属数据	web	web/src/tests/SharedTemplatePrivacy.test.js	另存共享模板时排除任务名称、目标和上级模板
+D-073	悬停操作列遮挡抽屉和菜单	e2e	web/e2e/inventory.spec.js	悬停操作列不能遮挡详情抽屉
+D-074	处置或删除风险后重复刷新并跳回首页	web	web/src/tests/PaginationContracts.test.js	刷新统计重建同一筛选后保留页码，切换目标才回到首页
+D-075	风险详情缺少证据和修复信息	web	web/src/tests/RiskRecords.test.js	风险详情修复提示
+D-076	单条异常字符导致整批 CSV 导出失败	web	web/src/tests/AssetViewCsv.test.js	CSV 控制字符错误指出记录序号且不回显内容
+D-077	复验完成后统计与列表不同步	-	-	-
+D-078	末页调整分页大小后列表为空	web	web/src/tests/PaginationContracts.test.js	末页增大页长只请求一次首页
+D-079	更新证书后旧过期提醒未消除	go	api/internal/logic	TestReportCertificateRenewalMongo
+D-080	大量目标的报告无法导出为 Excel	go	api/internal/logic	TestReportLongTargetList
+D-081	重启后重复写入已归档日志	go	api/internal/svc	TestContainerLogRestartAndRotation
+D-082	更新命令在新终端丢失节点原配置	web	web/src/tests/WorkerInstallFeedback.test.js	更新风险提醒不再提供会丢失原配置的快捷操作
+D-083	失联节点过早消失且离线时仍可操作	web	web/src/tests/WorkerHistory.test.js	离线节点无法打开设置，也不会接受过期确认
+D-084	节点日志先截断再按级别筛选导致漏行	go	api/internal/handler/worker	TestWorkerLogFilterBeforeLimit
+D-085	容器日志读取未限制容器归属	go	api/internal/svc	TestContainerLogScope
+D-086	节点重命名入口与接口支持不一致	web	web/src/tests/WorkerHistory.test.js	节点名称只读，不提供后端拒绝的运行时重命名
+D-087	直连模式下节点 IP 缺失	-	-	-
+D-088	节点日志读取失败显示为空且无法重试	web	web/src/tests/WorkerHistory.test.js	节点日志读取失败和空记录分开，允许原地重试
+D-089	同名节点被合并为一条记录	-	-	-
+D-090	存储不可用时刷新安装密钥仍报成功	go	api/internal/logic	TestWorkerInstallStorageFailures/refresh
+D-091	测试连接时覆盖原有有效凭据	web	web/src/tests/ConfigCards.test.js	未获保存确认前不得覆盖凭据
+D-092	第三方返回服务错误时仅提示原始解析异常	go	internal/onlineapi	TestProviderErrorPrivacy
+D-093	切换查询条件后未重置页码	web	web/src/tests/OnlineImportReceipts.test.js	条件改变后旧分页禁止外发，手动重置不查询
+D-094	查询分页大小超过服务端上限导致漏项	web	web/src/tests/OnlineImportReceipts.test.js	不提供超限页长且拒绝历史超限值
+D-095	连续回车重复外发且过期响应覆盖新内容	web	web/src/tests/OnlineImportReceipts.test.js	阻止重复外发 · 等待期间的连续回车只提交一次
+D-096	导入 IPv6 地址时类型与字段错误	-	-	-
+D-097	导入使用已变更的表单而非表格对应条件	web	web/src/tests/OnlineImportReceipts.test.js	过期列表禁止导入
+D-098	第三方数据的域名、组件和服务器映射错误	-	-	-
+D-099	导入操作忽略已勾选记录	web	web/src/tests/OnlineImportReceipts.test.js	结果列表不提供无效的行选择或全选框
+D-100	服务重启后导入进度消失且无中断说明	e2e	web/e2e/navigation.spec.js	在线导入回执暂时不可读会提示重试，过期后保留未确认状态
+D-101	在线导入的域名未计入工作台对应统计	go	api/internal/logic	TestInventoryDomainTotalsMongo/online
+D-102	计划执行失败仍更新次数且界面无反馈	-	-	-
+D-103	定时导入上限未说明且不可调整	web	web/src/tests/PlanManagement.test.js	仅在新建窗口说明本表单的导入上限
+D-104	内置指纹分类筛选无效	-	-	-
+D-105	自定义指纹分类未保存	-	-	-
+D-106	指纹写入缺少名称与规则校验	go	api/internal/handler/fingerprint	TestInvalidCatalogWrites/blankRule
+D-107	更新不存在的指纹仍提示成功	go	api/internal/logic	TestCatalogWriteReceipts/edit/missing
+D-108	主动指纹导出未正确转义特殊字符	-	-	-
+D-109	带引号的自定义名称导出损坏且回导出现重复	web	web/src/tests/CustomFingerprintExport.test.js	分页沿用已确认的筛选，文件只能包含名称和原始文本
+D-110	删除自定义指纹失败无反馈	web	web/src/tests/DeletionFailures.test.js	自定义指纹删除失败
+D-111	导入不支持的文件编码时静默写入乱码	web	web/src/tests/ManagementReceipts.test.js	文本附件编码异常
+D-112	增量同步未执行却提示已开始	web	web/src/tests/ManagementReceipts.test.js	同步回执只确认收到请求
+D-113	主动指纹更新丢失描述和启停状态	go	internal/model	TestBulkUpsertPreservesDisabledMetadata/existing_record
+D-114	导入部分设置时无预警清空未提供的端口字段	web	web/src/tests/ManagementReceipts.test.js	覆盖设置前明确告知遗漏项会清空，取消不写入
+D-115	重复导入文档产生同编号记录且导出相互覆盖	web	web/src/tests/ManagementReceipts.test.js	归档文件名冲突
+D-116	删除标签映射或文档失败无反馈	web	web/src/tests/DeletionFailures.test.js	配置列表删除失败
+D-117	批量导入时不完整的文档仍可启用	go	api/internal/logic	TestTemplateValidationBatchReceiptsMongo/invalid
+D-118	自定义文档仅导出第一页	web	web/src/tests/ManagementReceipts.test.js	归档清单不完整时拒绝下载当前页
+D-119	文档导入数量和失败原因与回执不符	e2e	web/e2e/navigation.spec.js	自定义文档批量回执 部分导入，成功 1 条，失败 1 条
+D-120	批量验证提交全部失败时无明确反馈	web	web/src/tests/ManagementReceipts.test.js	所有提交都被拒绝时显示失败
+D-121	存量资产任务失败或为空仍显示完成	web	web/src/tests/ManagementReceipts.test.js	空资产清单单独说明没有可用目标，不读取结果
+D-122	内置字典可未经提示直接删除	web	web/src/tests/DeletionFailures.test.js	内置记录禁止单行删除
+D-123	多行配置输入时换行和空格被删除	web	web/src/tests/ManagementReceipts.test.js	保留末尾空格和换行，不改变其他输入框
+D-124	黑名单接受非法、重复的规则和状态	go	api/internal/handler/blacklist	TestBlacklistValidationMongo
+D-125	数据源密钥含非 ASCII 字符后配置无法读取	go	api/internal/logic	TestProviderListMask
+D-126	AI 连接测试未经过服务端实际请求路径	web	web/src/tests/ConfigurationReceipts.test.js	保存密钥后可直接获取模型并测试新选择的模型，管理请求中不包含密钥
+D-127	AI 测试接受错误或空回答且缺少超时	web	web/src/tests/AIProbe.test.js	连接测试拒绝错误对象、空回答和非文本值
+D-128	批量研判范围超出当前筛选结果	web	web/src/tests/ReviewConsent.test.js	历史链接仅按有效条件读取列表
+D-129	JS 研判目标筛选与列表范围不一致	web	web/src/tests/ReviewConsent.test.js	脚本保留原目标筛选且不启动旧批次
+D-130	批量研判全部失败仍提示成功	web	web/src/tests/ReviewConsent.test.js	全部失败的历史回执不再提示成功或重试
+D-131	研判后列表缓存未及时刷新	-	-	-
+D-132	取消后迟到的 AI 回答覆盖其他文档	web	web/src/tests/EditorCancellation.test.js	过期回答不得改写草稿、缓存或提示成功
+D-133	并发启动批量研判时重复发送记录	web	web/src/tests/ReviewConsent.test.js	两个标签同时加载也不外发
+D-134	已保存渠道测试时错误使用凭据掩码	go	api/internal/logic	TestNotifyDeliveryMongo/webhook
+D-135	启用空过滤条件后所有通知停发	go	pkg/notify	TestEmptyNotificationFilter
+D-136	部分通知渠道失败时丢失失败记录	go	pkg/notify	TestNotifyChannelMixedLog
+D-137	通知中的时间与页面时区不一致	go	pkg/notify	TestNotificationClock
+D-138	网络故障时通知诊断泄露渠道令牌	go	pkg/notify	TestNotifyPrivacyHTTP
+D-139	通知测试缺少权限与目标地址限制	go	api/internal/handler	TestManagedSettingsAccessMongo
+D-140	邮件投递对常见端口的支持与界面不符	web	web/src/tests/NotificationForms.test.js	通知邮件表单说明隐式 TLS
+D-141	任务提前失败时未发送通知	web	web/src/tests/NotificationForms.test.js	任务结束通知范围说明
+D-142	自定义通知变量未转义造成 JSON 无效	go	pkg/notify	TestWebhookBodySubstitutions
+D-143	通知遗漏已修复数量	web	web/src/tests/NotificationForms.test.js	通知过滤器说明已修复数量
+D-144	渠道已被删除仍可报告变更成功	go	api/internal/logic	TestNotifyChannelRevisionMongo
+D-145	多渠道通知错误复用同一报告地址	go	pkg/notify	TestNotificationReportIsolation
+D-146	用户名和状态可接受无效输入	go	api/internal/logic	TestAccountBoundaries
+D-147	缺少本人账号和最后一名管理员保护	go	api/internal/logic	TestAccountProtection
+D-148	多字节口令的字符和字节上限处理错误	go	internal/model	TestValidatePasswordStrength
+D-149	退出后查询条件和批次数据跨账号残留	web	web/src/tests/SessionPrivacy.test.js	退出立即清除内存和标签页缓存，换号后只保留新表单，不保存结果
+D-150	普通角色获授权页面仍调用管理员专属接口	web	web/src/tests/ConfigurationReceipts.test.js	普通用户能查看黑名单，规则、开关和保存均不可操作
+D-151	菜单撤权后旧页面仍可访问	e2e	web/e2e/navigation.spec.js	原会话重新获得焦点时撤销页面访问并清理旧内容
+D-152	组织名称归一化后重复仍可创建	go	api/internal/logic	TestOrgManagementMongo
+D-153	删除组织时没有核实关联数量	web	web/src/tests/SettingsFlows.test.js	组织删除前核实名称、版本及引用数，缺失计数或仍有引用时均不删除
+D-154	多人同时编辑同一记录会静默相互覆盖	go	api/internal/logic	TestOrgManagementWriteGuards/two_stale_saves

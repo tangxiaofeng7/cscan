@@ -1,0 +1,70 @@
+package logic
+
+import (
+	"encoding/json"
+	"testing"
+	"time"
+
+	"cscan/api/internal/svc"
+	"cscan/api/internal/types"
+	"cscan/internal/model"
+	"cscan/pkg/cache"
+	"github.com/stretchr/testify/require"
+	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/bson/primitive"
+)
+
+func TestReplayManualAssetEdit(t *testing.T) {
+	ctx, db := replayDatabase(t)
+	s := &svc.ServiceContext{MongoDB: db, QueryCache: cache.NewLocalCache(time.Minute)}
+	defer s.QueryCache.Stop()
+	for _, kind := range []string{"missing", "empty", "populated"} {
+		t.Run(kind, func(t *testing.T) {
+			id, host := primitive.NewObjectID(), kind+".invalid"
+			row := bson.M{"_id": id, "host": host, "port": 443, "authority": host + ":443",
+				"title": "Before", "memo": "keep", "source": "original", "service": "https",
+				"is_http": true, "color": "blue", "taskId": "old-task", "business_task_id": "linked"}
+			if kind == "empty" {
+				row["labels"] = bson.A{}
+			}
+			if kind == "populated" {
+				row["labels"] = bson.A{"B", "A"}
+			}
+			assets := db.Collection("asset")
+			_, err := assets.InsertOne(ctx, row)
+			require.NoError(t, err)
+			raw, err := json.Marshal(map[string]any{"host": host, "port": 443, "title": " After "})
+			require.NoError(t, err)
+			var req types.AssetSaveReq
+			require.NoError(t, json.Unmarshal(raw, &req))
+			for range 2 {
+				resp, err := NewAssetSaveLogic(ctx, s).AssetSave(&req)
+				require.NoError(t, err)
+				require.Zero(t, resp.Code)
+			}
+			var current bson.M
+			require.NoError(t, assets.FindOne(ctx, bson.M{"_id": id}).Decode(&current))
+			require.Equal(t, "After", current["title"])
+			for _, key := range []string{"source", "memo", "service", "is_http", "color", "taskId", "business_task_id", "labels"} {
+				require.Equal(t, row[key], current[key], key)
+			}
+			if kind == "missing" {
+				require.NotContains(t, current, "labels")
+			}
+			history := db.Collection("asset_history")
+			filter := bson.M{"assetId": id.Hex()}
+			count, err := history.CountDocuments(ctx, filter)
+			require.NoError(t, err)
+			require.EqualValues(t, 1, count)
+			var record struct {
+				Title, Memo, Source string
+				Changes             []model.FieldChange
+			}
+			require.NoError(t, history.FindOne(ctx, filter).Decode(&record))
+			require.Equal(t, "Before", record.Title)
+			require.Equal(t, "keep", record.Memo)
+			require.Equal(t, "original", record.Source)
+			require.Equal(t, []model.FieldChange{{Field: "title", OldValue: "Before", NewValue: "After"}}, record.Changes)
+		})
+	}
+}

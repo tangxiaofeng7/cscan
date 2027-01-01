@@ -1,0 +1,29 @@
+package poc
+
+import (
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"cscan/api/internal/svc"
+	"cscan/internal/model"
+	"github.com/stretchr/testify/require"
+	"go.mongodb.org/mongo-driver/bson"
+)
+
+func TestReplayLibraryOwnership(t *testing.T) {
+	ctx, db := replayDatabase(t)
+	store := db.Collection("nuclei_template")
+	key := bson.M{"template_id": "untouched"}
+	_, err := store.InsertOne(ctx, key)
+	require.NoError(t, err)
+	s := &svc.ServiceContext{MongoDB: db, NucleiTemplateModel: model.NewNucleiTemplateModel(db)}
+	// An invalid document in a legacy upload cannot clear unrelated records.
+	body := strings.NewReader(`{"force":true,"templates":[{"path":"fixture.yaml","content":"invalid"}]}`)
+	request := httptest.NewRequestWithContext(ctx, "POST", "/", body)
+	request.Header.Set("Content-Type", "application/json")
+	NucleiTemplateSyncHandler(s)(httptest.NewRecorder(), request)
+	count, err := store.CountDocuments(ctx, key)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, count)
+}

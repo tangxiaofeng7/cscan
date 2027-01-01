@@ -1,0 +1,14 @@
+package logic
+
+import (
+	"github.com/stretchr/testify/require"
+	"testing"
+)
+
+func TestReplayNotifyConfigWriteOnly(t *testing.T) {
+	raw := `{"url":"https://example.invalid/fixture-url","headers":{"Authorization":"fixture-header"},"bodyTemplate":"fixture-body","method":"POST","unexpected":{"secret":"fixture-nested"}}`
+	require.JSONEq(t, `{"method":"POST"}`, maskNotifyConfigSensitive(raw))
+	for _, value := range []string{"invalid fixture", `{"webhookUrl":"fixture","password":"fixture","botToken":"fixture","secret":"fixture","token":"fixture"}`, `{"serverUrl":"https://user:fixture@example.invalid","subject":{"password":"fixture"}}`} {
+		require.NotContains(t, maskNotifyConfigSensitive(value), "fixture")
+	}
+}

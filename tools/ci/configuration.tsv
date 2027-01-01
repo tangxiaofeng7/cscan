@@ -1,0 +1,10 @@
+CF-BrandingConfig-360	窄屏外观页首屏失败重复读取	e2e	web/e2e/console-layout.spec.js	外观配置 首屏业务失败只读一次，手动重试后恢复 360
+CF-BrandingConfig-768	平板外观页首屏失败重复读取	e2e	web/e2e/console-layout.spec.js	外观配置 首屏业务失败只读一次，手动重试后恢复 768
+CF-BrandingConfig-1440	桌面外观页首屏失败重复读取	e2e	web/e2e/console-layout.spec.js	外观配置 首屏业务失败只读一次，手动重试后恢复 1440
+CF-Profile-360	窄屏个人资料首屏失败重复读取	e2e	web/e2e/console-layout.spec.js	个人资料 首屏业务失败只读一次，手动重试后恢复 360
+CF-Profile-768	平板个人资料首屏失败重复读取	e2e	web/e2e/console-layout.spec.js	个人资料 首屏业务失败只读一次，手动重试后恢复 768
+CF-Profile-1440	桌面个人资料首屏失败重复读取	e2e	web/e2e/console-layout.spec.js	个人资料 首屏业务失败只读一次，手动重试后恢复 1440
+CF-branding_config-creation_and_same_version_edits	同一版本的外观配置可被并发覆盖	go	api/internal/handler	TestManagedSettingsMongo/branding_config/creation_and_same_version_edits
+CF-branding_config-late_response_after_edit	迟到的旧外观配置覆盖新标题	go	api/internal/handler	TestManagedSettingsMongo/branding_config/late_response_after_edit
+CF-registration_config-creation_and_same_version_edits	同一版本的注册配置可被并发覆盖	go	api/internal/handler	TestManagedSettingsMongo/registration_config/creation_and_same_version_edits
+CF-registration_config-late_response_after_edit	迟到的旧注册配置覆盖新设置	go	api/internal/handler	TestManagedSettingsMongo/registration_config/late_response_after_edit

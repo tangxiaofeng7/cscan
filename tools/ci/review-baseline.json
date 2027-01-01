@@ -1,0 +1,64 @@
+{
+  "review": [
+    "A01", "A02", "A03", "A04", "A05", "A06", "A07", "A08", "A09",
+    "C01", "C02", "C03", "G01", "G02", "R01",
+    "T01", "T01b", "T02", "T03", "T04", "T05", "T06", "T07",
+    "U01", "U02", "U03", "U04", "U05", "U06", "U07", "U08", "W02"
+  ],
+  "restoration": {
+    "nested": [
+      {"name": "AssetSpaceSearch"},
+      {"name": "CronTaskCreate"},
+      {"name": "CronTaskEdit"},
+      {"name": "Dashboard"},
+      {"name": "Inventory-dir"},
+      {"name": "Inventory-js"},
+      {"name": "Inventory-sensitive"},
+      {"name": "Inventory-vuln"},
+      {"name": "Report"},
+      {"name": "Task"},
+      {"name": "TaskCreate"},
+      {"name": "TaskDetail"},
+      {"name": "TaskEdit"},
+      {"name": "WorkerLogs"},
+      {"name": "WorkerLogs-files"},
+      {"name": "WorkerLogs-history"}
+    ],
+    "providers": [
+      {"name": "SubfinderConfig"},
+      {"name": "SubfinderConfig-list"}
+    ],
+    "inventory": [
+      {"name": "Inventory-dir"},
+      {"name": "Inventory-js"},
+      {"name": "Inventory-sensitive"},
+      {"name": "Inventory-service"},
+      {"name": "Inventory-vuln"}
+    ],
+    "version": ["fetch", "fetch"],
+    "layout": {
+      "cases": [
+        {"name": "SubfinderConfig", "width": 360},
+        {"name": "SubfinderConfig", "width": 768},
+        {"name": "SubfinderConfig-list", "width": 360},
+        {"name": "SubfinderConfig-list", "width": 768}
+      ]
+    }
+  },
+  "configuration": {
+    "first": [
+      {"name": "BrandingConfig", "width": 360},
+      {"name": "BrandingConfig", "width": 768},
+      {"name": "Profile", "width": 360},
+      {"name": "Profile", "width": 768},
+      {"name": "BrandingConfig", "width": 1440},
+      {"name": "Profile", "width": 1440}
+    ],
+    "observed": [
+      "=== RUN   TestManagedSettingsMongo/branding_config/creation_and_same_version_edits",
+      "=== RUN   TestManagedSettingsMongo/branding_config/late_response_after_edit",
+      "=== RUN   TestManagedSettingsMongo/registration_config/creation_and_same_version_edits",
+      "=== RUN   TestManagedSettingsMongo/registration_config/late_response_after_edit"
+    ]
+  }
+}

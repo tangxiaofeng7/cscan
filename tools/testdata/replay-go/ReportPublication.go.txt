@@ -1,0 +1,57 @@
+package logic
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"cscan/api/internal/middleware"
+	"cscan/api/internal/svc"
+	"cscan/api/internal/types"
+	"cscan/internal/model"
+	"github.com/stretchr/testify/require"
+	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/bson/primitive"
+)
+
+// A completed synthetic record with no runner or worker. Changing A -> B
+// -> A deterministically exercises reuse even when the latest version is B.
+func TestReplayReportPublication(t *testing.T) {
+	ctx, db := replayDatabase(t)
+	id := primitive.NewObjectID()
+	s := &svc.ServiceContext{MongoDB: db}
+	tasks := db.Collection("maintask")
+	_, err := tasks.InsertOne(ctx, model.MainTask{Id: id, Name: "revision-A", Status: model.TaskStatusSuccess, CreateTime: time.Now()})
+	require.NoError(t, err)
+	read := func(owner string, refresh bool) string {
+		req := &types.ReportDetailReq{TaskId: id.Hex(), Refresh: refresh}
+		res, err := NewReportDetailLogic(context.WithValue(ctx, middleware.UserIdKey, owner), s).ReportDetail(req)
+		require.NoError(t, err)
+		require.Zero(t, res.Code)
+		require.NotNil(t, res.Data)
+		require.Empty(t, res.Data.Unavailable)
+		require.NotEmpty(t, res.Data.VersionId)
+		return res.Data.VersionId
+	}
+	initial := read("alice", false)
+	require.Equal(t, initial, read("alice", false))
+	for _, name := range []string{"revision-B", "revision-A"} {
+		_, err = tasks.UpdateByID(ctx, id, bson.M{"$set": bson.M{"name": name}})
+		require.NoError(t, err)
+		version := read("alice", false)
+		if name == "revision-B" {
+			require.NotEqual(t, initial, version)
+		} else {
+			require.Equal(t, initial, version)
+		}
+	}
+	require.NotEqual(t, initial, read("bob", false))
+	first, second := read("alice", true), read("alice", true)
+	require.NotEqual(t, initial, first)
+	require.NotEqual(t, first, second)
+	for _, name := range []string{"report_versions.files", "report_versions.chunks"} {
+		n, err := db.Collection(name).CountDocuments(ctx, bson.M{})
+		require.NoError(t, err)
+		require.EqualValues(t, 5, n)
+	}
+}

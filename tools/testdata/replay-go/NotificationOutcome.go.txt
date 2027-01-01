@@ -1,0 +1,25 @@
+package notify
+
+import (
+	"strings"
+	"testing"
+)
+
+// Exercise the shared text formatter directly, without delivering anything.
+// Keep the assertion at the reported line even on pre-OutputType Go versions.
+func TestReplayNotificationOutcome(t *testing.T) {
+	for _, tc := range []struct{ status, heading string }{
+		{"SUCCESS", "✅ 扫描任务完成"},
+		{"PARTIAL", "⚠️ 扫描任务部分完成"},
+		{"FAILURE", "❌ 扫描任务失败"},
+		{"", "⚠️ 扫描任务状态未确认"},
+	} {
+		result := &NotifyResult{TaskName: "fixture", Status: tc.status}
+		for _, template := range []string{"", "{{statusEmoji}} 扫描任务完成\n{{taskName}}"} {
+			message := FormatMessage(result, template)
+			if !strings.Contains(message, tc.heading) || !strings.Contains(message, result.TaskName) {
+				t.Errorf("notification heading does not match status %q", tc.status)
+			}
+		}
+	}
+}

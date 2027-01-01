@@ -1,0 +1,20 @@
+package pkg
+
+import (
+	"bytes"
+	"github.com/stretchr/testify/require"
+	"github.com/zeromicro/go-zero/core/logx"
+	"testing"
+)
+
+func TestReplayLogPrivacy(t *testing.T) {
+	var out bytes.Buffer
+	log := NewFilteredLogWriter(logx.NewWriter(&out), nil)
+	const marker = "fixture-log-secret"
+	log.Info("Authorization: Bearer " + marker)
+	log.Error("storage failure", logx.Field("password", marker))
+	log.Stat("GET /api/v1/status?token=" + marker)
+	log.Info("ready")
+	require.Contains(t, out.String(), "ready")
+	require.NotContains(t, out.String(), marker)
+}

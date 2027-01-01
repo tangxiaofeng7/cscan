@@ -1,0 +1,24 @@
+#55	全范围任务超时及回退行为	-	-	-
+#54	长任务卡住并超时	-	-	-
+#52	端口任务异常	-	-	-
+#50	任务下发和截图异常	-	-	-
+#48	定时任务重置节点并发数	go	api/internal/handler/worker	TestHeartbeatReturnsDesiredConcurrency
+#45	容器标准输出日志未轮转	static	docker	rotation
+#44	端口任务异常	-	-	-
+#43	端口任务异常	-	-	-
+#39	容器部署后登录提示过期	web	web/src/tests/RequestSession.test.js	登录请求被拒绝时访客不收到会话过期提示
+#38	结果缺少目录和风险记录	go	api/internal/logic	TestInventoryRecordsMongo/both_lists
+#36	子域任务异常	-	-	-
+#35	任务执行异常	-	-	-
+#34	URL 输入格式异常	go	pkg/utils	TestParseTarget/完整URL
+#32	控制台卡顿且侧栏无法滚动到目标菜单	e2e	web/e2e/navigation.spec.js	窄桌面可从折叠菜单访问子项，展开后当前入口在可见区域
+#31	任务长时间停滞	-	-	-
+#19	平台接入仍要求已废弃的邮箱字段	-	-	-
+#18	任务报告遗漏该任务的目录记录	go	internal/model	TestRepeatedDirectoryReportMongo
+#17	模板导入超时后丢失已处理进度	web	web/src/tests/TemplateImport.test.js	断开时保留上一批成功数，分开列出未知与未提交的数量
+#16	说明文档与发布端口不符	static	docker	redirect
+#10	默认部署缺少依赖服务	web	web/src/tests/ReleaseContracts.test.js	includes the default worker and waits for a healthy API
+#9	进度长时间不变	-	-	-
+#8	接口服务镜像构建失败	-	-	-
+#6	参数列表过长导致任务失败	-	-	-
+#5	端口任务失败	-	-	-

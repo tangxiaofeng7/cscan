@@ -1,0 +1,42 @@
+package logic
+
+import (
+	"context"
+	"testing"
+
+	"cscan/api/internal/middleware"
+	"cscan/api/internal/svc"
+	"cscan/internal/model"
+	"github.com/stretchr/testify/require"
+	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/bson/primitive"
+)
+
+func TestReplaySessionInvalidation(t *testing.T) {
+	ctx, db := replayDatabase(t)
+	owner := primitive.NewObjectID()
+	users := db.Collection(model.UserCollection)
+	_, err := users.InsertOne(ctx, bson.M{"_id": owner, "username": "fixture", "role": "user", "status": "enable"})
+	require.NoError(t, err)
+	s := &svc.ServiceContext{MongoDB: db, UserModel: model.NewUserModel(db)}
+	session := context.WithValue(ctx, middleware.UserIdKey, owner.Hex())
+	session = context.WithValue(session, middleware.RoleKey, "user")
+	profile := NewUserProfileLogic(session, s)
+	for _, step := range []struct {
+		status, role string
+		version      int64
+		code         int
+	}{
+		{"enable", "user", 0, 0}, {"disable", "user", 0, 401}, {"enable", "admin", 0, 401},
+		{"enable", "user", 1, 401},
+	} {
+		_, err = users.UpdateByID(ctx, owner, bson.M{"$set": bson.M{"status": step.status, "role": step.role, "session_version": step.version}})
+		require.NoError(t, err)
+		resp, err := profile.UserProfileGet()
+		require.NoError(t, err)
+		require.Equal(t, step.code, resp.Code)
+		if step.code != 0 {
+			require.Empty(t, resp.Username)
+		}
+	}
+}

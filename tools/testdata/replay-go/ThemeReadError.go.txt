@@ -1,0 +1,44 @@
+package handler
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"cscan/api/internal/handler/notify"
+	"cscan/api/internal/svc"
+
+	"github.com/stretchr/testify/require"
+	"go.mongodb.org/mongo-driver/mongo/integration/mtest"
+)
+
+func TestReplayThemeReadError(t *testing.T) {
+	mt := mtest.New(t, mtest.NewOptions().ClientType(mtest.Mock))
+	mt.Run("only an absent theme gets the default", func(mt *mtest.T) {
+		store := &svc.ServiceContext{MongoClient: mt.Client, MongoDB: mt.DB}
+		store.Config.Mongo.DbName = mt.DB.Name()
+		get := notify.ThemeConfigGetHandler(store)
+		mt.AddMockResponses(
+			mtest.CreateCommandErrorResponse(mtest.CommandError{Code: 2, Message: "private error"}),
+			mtest.CreateCursorResponse(0, "test.system_config", mtest.FirstBatch),
+		)
+		for _, code := range []int{500, 0} {
+			w := httptest.NewRecorder()
+			get(w, httptest.NewRequest(http.MethodPost, "/", nil))
+			require.Equal(mt, http.StatusOK, w.Code)
+			var reply struct {
+				Code   *int
+				Config map[string]any
+			}
+			require.NoError(mt, json.Unmarshal(w.Body.Bytes(), &reply))
+			require.NotNil(mt, reply.Code)
+			require.Equal(mt, code, *reply.Code)
+			if code == 0 {
+				require.Equal(mt, "system", reply.Config["theme"])
+			} else {
+				require.Nil(mt, reply.Config)
+			}
+		}
+	})
+}

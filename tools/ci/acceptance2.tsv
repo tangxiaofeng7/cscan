@@ -1,0 +1,155 @@
+D-155	令牌明文可再次查看的误导提示	web	web/src/tests/ProfileTokenForm.test.js	令牌创建对话框中英文均说明仅显示一次，关闭即清空
+D-156	API 权限分组勾选互相影响	web	web/src/tests/ProfileTokenForm.test.js	分组复选框独立于明细
+D-157	无自定义到期时间时创建永久授权	web	web/src/tests/ProfileTokenForm.test.js	自定义期限只接受有效的未来时间
+D-158	回车刷新令牌表单并丢失输入	web	web/src/tests/ProfileTokenForm.test.js	回车不刷新，重复提交被拦截
+D-159	开放接口按路径读取详情失败	go	api/internal/types	TestOpenDetailPathBinding
+D-160	恢复和并发创建授权突破配额	go	api/internal/logic	TestGrantQuotaMongo
+D-161	客户端地址未经代理信任校验	go	api/internal/middleware	TestPATUsageRecordsDirectPeer
+D-162	查询参数中的凭据进入请求日志	go	api/internal/middleware	TestBearerCredentialsStayOutOfURLsAndLogs
+D-163	单条异常数据影响整个组织的统计	go	api/internal/mcpbridge	TestInventoryIsolatesInvalidRegistrations
+D-164	全站主题值和长度未校验	go	api/internal/logic	TestSharedThemeInput
+D-165	无效本地菜单缓存破坏导航	web	web/src/tests/ProfileSession.test.js	[D-165]
+D-166	路由组件加载失败后白屏	web	web/src/tests/RouteLoadRecovery.test.js	脚本分包
+D-167	路由样式加载失败后缺少提示与重试	web	web/src/tests/RouteLoadRecovery.test.js	样式分包
+D-169	切换语言不更新登录和注册错误	web	web/src/tests/LoginStatus.test.js	切换语言时只重译已显示的错误
+D-170	其他用户的记录抑制首次引导	go	api/internal/handler	TestOnboardingByAccountMongo
+D-171	登录结果不完整时没有反馈	web	web/src/tests/LoginReceipt.test.js	时只提示一次失败且不建立会话
+D-172	相邻统计卡片的时间口径不清晰	web	web/src/tests/DashboardLabels.test.js	风险滚动统计与资产自然日分别标注时间窗口
+D-173	图表指针表示可操作却无响应	web	web/src/tests/DashboardLabels.test.js	只读图形使用普通光标且保留提示
+D-174	评分上限说明缺失且无法键盘查看	web	web/src/tests/DashboardLabels.test.js	评分说明支持键盘聚焦并列出所有分数上限
+D-175	组织和目标读取错误与权限拒绝混淆	web	web/src/tests/SettingsFlows.test.js	组织权限不足无重试按钮，连接失败只保留一个页面提示
+D-176	导入提示与校验规则不一致	web	web/src/tests/AssetSpaceSearchImport.test.js	手工导入校验
+D-177	相对时间混用多种语言	web	web/src/tests/AssetRecordFeedback.test.js	相对时间及导入原因随语言切换
+D-178	切换或访问不存在的目标无明确状态	web	web/src/tests/TargetHeaderFeedback.test.js	目标切换与缺失状态
+D-179	服务列表搜索未去除两端空白	go	api/internal/logic	TestInventorySearchWhitespace
+D-180	详情筛选值超出当前目标	go	api/internal/logic	TestInventoryOptionsScopeMongo
+D-181	手机上归档说明和详情标签被截断	e2e	web/e2e/inventory.spec.js	英文归档说明在手机上可完整换行
+D-182	存储异常时多个接口误报成功和空数据	go	api/internal/logic	TestInventoryReadFailuresMongo
+D-183	旧资产接口返回错误信息	go	api/internal/logic	TestInventoryReceiptsMongo
+D-184	缺少配置的模块仍显示启用	web	web/src/tests/TaskPresentation.test.js	开关 undefined 只按明确布尔值显示
+D-185	重复提交启动或继续操作	web	web/src/tests/TaskPartialStatus.test.js	同一记录拒绝重复提交
+D-186	继续后队列中的阶段与时间错误	web	web/src/tests/TaskPresentation.test.js	重新排队不复用已暂停的阶段，保留派发时间且不显示为实际开始
+D-187	任务日志面板在视区外打开	e2e	web/e2e/console-layout.spec.js	长列表中的节点日志抽屉
+D-188	多目标输入校验前后端不一致	web	web/src/tests/TaskDraftGuard.test.js	草稿逐行校验与计数一致
+D-189	编号无效时错误建议重试	go	api/internal/logic	TestTaskDetailsRejectMalformedID
+D-190	任务配置和分片接口缺少参数校验	go	api/internal/logic	TestTaskProfileAndChunkParameters
+D-191	仅注释的空范围可以提交	go	api/internal/logic	TestCreateRejectsCommentOnlyScope
+D-192	新建任务允许空白标签	go	api/internal/logic	TestCreateRejectsEmptyTags
+D-193	计划表单说明与必填规则矛盾	web	web/src/tests/CronTaskDraftGuard.test.js	手动填写计划目标时，双语说明和校验均要求非空
+D-194	永不触发的计划被判有效	go	api/internal/handler/task	TestCronCalendarValidation
+D-195	模板删除后无提示沿用历史配置	web	web/src/tests/CronTaskDraftGuard.test.js	引用无法核实时明确提示失效风险
+D-196	数字输入框读屏状态始终为禁用	web	web/src/tests/ConsoleAccessibility.test.js	数字框随表单解锁、单项禁用和再次锁定同步读屏状态
+D-197	缺失模块的回填默认值不一致	-	-	-
+D-198	刷新后丢失风险快捷筛选条件	web	web/src/tests/RiskFilters.test.js	风险筛选
+D-199	导出确认框暴露内部参数名	web	web/src/tests/RiskRecords.test.js	风险导出确认只显示本地化筛选名称
+D-200	处置操作可以重复提交且反馈有误	web	web/src/tests/RiskRecords.test.js	人工处置
+D-201	等待复验时仍可重复提交	web	web/src/tests/VulView.test.js	阻止等待中的记录重复提交
+D-202	没有回执的状态持续轮询	web	web/src/tests/VulView.test.js	无终态时有界等待，过期回执不能写入
+D-203	连续打开不同记录时详情串行显示	web	web/src/tests/RiskRecords.test.js	证据详情
+D-204	处置错误暴露数据库地址	go	api/internal/logic	TestDispositionFailurePrivacy
+D-205	英文详情仍显示中文来源标签	web	web/src/tests/RiskRecords.test.js	匹配规则标签随语言切换且仅出现一次
+D-206	并列排名导致同一快照顺序不稳定	go	api/internal/logic	TestReportRankingsAndAbsentPorts
+D-207	报告排名中出现端口零	go	api/internal/logic	TestReportRankingsAndAbsentPorts
+D-208	编辑后错误显示为手工关联	go	api/internal/logic	TestManualAssetLedgerSource
+D-209	地址列截断状态和来源标签	e2e	web/e2e/report.spec.js	台账地址较长时人工关联与状态码都在地址单元格内
+D-210	并发首读重复保存报告版本	go	api/internal/logic	TestReportPublicationMongo
+D-211	深色主题活动标签对比度不足	e2e	web/e2e/theme-contrast.spec.js	深色报告的活动标签保持可读
+D-212	大任务的报告阻塞交互	e2e	web/e2e/report.spec.js	大报告只渲染打开的表格，分页与筛选可到达末条
+D-213	错误筛选漏掉更高级别的日志	web	web/src/tests/WorkerLogReadState.test.js	ERROR 及以上覆盖不同来源的严重日志
+D-214	文本导出截断数据库日志	web	web/src/tests/WorkerLogReadState.test.js	多字节正文的下载均完整
+D-215	容器删除后日志任务未结束	go	api/internal/svc	TestContainerLogStopDeleteAndRetry
+D-216	日志轮转分片归属与总量错误	go	api/internal/svc	TestContainerLogNumericPartsAndTimestampOrder
+D-217	日志级别标签在部分主题下不可见	e2e	web/e2e/theme-contrast.spec.js	日志级别标签保持可读
+D-218	安装对话框变量说明有误	web	web/src/tests/WorkerInstallFeedback.test.js	默认值列区分无默认值和动态名称
+D-219	刷新后节点行顺序不稳定	go	api/internal/logic	TestWorkerStatusOrder
+D-220	节点重启时过程和任务状态不可见	web	web/src/tests/WorkerHistory.test.js	重启确认提示当前任务数和中断风险
+D-221	并发数生效条件说明有误	web	web/src/tests/DashboardLabels.test.js	调整并发数的说明不再要求重启
+D-222	跨日节点日志缺少日期	web	web/src/tests/SettingsActions.test.js	跨日节点日志保留日期和时区
+D-223	历史日志忽略异常参数及时间排序	go	api/internal/handler/worker	TestWorkerLogHistoryBoundary
+D-224	旧连接关闭时移除新连接	go	api/internal/handler/worker	TestWorkerConnectionOwnership
+D-225	密钥刷新确认文案夸大影响范围	web	web/src/tests/DashboardLabels.test.js	密钥刷新说明区分当前连接与独立配置的环境变量
+D-226	接口引用不存在的下载文件	go	api/internal/handler/worker	TestDownloadLinkAvailability
+D-227	文档描述已移除的日志机制	static	repo	docs
+D-228	节点操作失败出现重复或无效提示	web	web/src/tests/SettingsActions.test.js	节点操作 restart 失败仅显示一条本地化提示
+D-229	重启确认可以重复提交	web	web/src/tests/SettingsActions.test.js	重启确认按节点禁止重复发送，失败后可重新确认
+D-230	节点操作入口无法使用键盘	web	web/src/tests/SettingsActions.test.js	节点并发数编辑入口是包含节点名称的原生按钮
+D-231	固定列遮挡状态与时间	e2e	web/e2e/console-layout.spec.js	节点状态和最后响应不被固定操作列遮住
+D-232	日志节点筛选项仅来自当前页	web	web/src/tests/TaskPartialStatus.test.js	日志下拉保留已读各页节点
+D-233	节点名称与内部存储键冲突	go	api/internal/handler/worker	TestWorkerStorageNameIsolation/credential
+D-234	刷新节点列表产生过多日志	go	api/internal/logic	TestWorkerStatusOrder
+D-235	容器日志参数校验不完整	go	api/internal/svc	TestContainerLogLimits
+D-236	依赖故障被解释为节点离线	go	api/internal/logic	TestWorkerStatusFailures
+D-237	节点日志历史或导出失败被视为空结果	go	api/internal/handler/worker	TestWorkerLogReadFailures
+D-238	清除检索条件没有恢复日志滚动位置	e2e	web/e2e/console-layout.spec.js	清空日志检索或还原级别时回到最新一行
+D-239	已保存的配置无法测试连接	-	-	-
+D-240	停用时误报密钥未配置	go	api/internal/logic	TestDisabledConfigReceiptMongo
+D-241	未填写密钥时保存失败原因不明	web	web/src/tests/ConfigCards.test.js	缺少密钥时明确提示 API Key 且不提交
+D-242	快捷查询与所选平台不符	-	-	-
+D-243	第三方超时误报后端未启动	web	web/src/tests/RequestSession.test.js	连接错误 ECONNABORTED 保留原错误供页面判断
+D-244	导入允许无效地址及平台参数	go	api/internal/handler/onlineapi	TestRejectInvalidImportBeforeSubmission
+D-245	全量导入进度及总页数有误	web	web/src/tests/OnlineImportReceipts.test.js	导入进度暂缺总数仅沿用本次估算
+D-246	接口不使用设置页提供的字段	web	web/src/tests/ConfigCards.test.js	邮箱隐私提示与输入框关联且无需提交
+D-247	计划接受未知平台和超长名称	go	api/internal/handler/task	TestSpacePlanNameLimit/historical
+D-248	在线检索说明与进度未完整本地化	web	web/src/tests/OnlineImportReceipts.test.js	英文导入
+D-249	空白查询仍可发送	web	web/src/tests/OnlineImportReceipts.test.js	空白内容禁止向外部服务发送请求
+D-250	重复保存时泄露数据库错误	go	api/internal/logic	TestCatalogWriteErrorPrivacy/fingerprint/insert/duplicate
+D-251	规则保存和导入缺少格式校验	go	api/internal/handler/fingerprint	TestInvalidCatalogWrites/invalidPath
+D-252	服务映射非法输入和重名错误未处理	go	api/internal/logic	TestCatalogWriteErrorPrivacy/http_service_mapping/insert/duplicate
+D-253	端口配置静默丢弃或截断无效值	web	web/src/tests/ManagementReceipts.test.js	保存端口配置时不得截断或丢弃非法值
+D-254	批量验证接口参数和返回状态有误	go	api/internal/handler/fingerprint	TestMissingRecordCannotReportStopped
+D-255	半透明固定列与底层控件叠加	e2e	web/e2e/console-layout.spec.js	横向滚动时普通行、条纹行及悬停行的固定列均不透出底层内容
+D-256	标签映射允许空值、重复记录和缺失编号误报成功	go	api/internal/logic	TestCatalogWriteReceipts/rename/missing
+D-257	字典未校验空值、重复及记录是否存在	web	web/src/tests/ManagementReceipts.test.js	字典保存阻止空白与重复写入
+D-258	文件编码标记影响字典首行和计数	-	-	-
+D-259	关键字次数被误作匹配条目数	web	web/src/tests/ManagementReceipts.test.js	匹配项徽标按展示的条目计数
+D-260	数据源配置允许无效值及重复提交	web	web/src/tests/ProviderDraftPrivacy.test.js	连续提交只写一次且只锁当前行
+D-261	保存一条记录时丢失其他行草稿	web	web/src/tests/ProviderDraftPrivacy.test.js	保存一行不清空其他行的密钥草稿和开关
+D-262	字典导入导出未保留原始分组	-	-	-
+D-263	英文弹窗存在中文、提示拼接缺空格与折行遮挡	static	web	lint
+D-264	AI 配置允许协议、密钥和地址冲突	go	api/internal/logic	TestAIConfigSecretEdits
+D-265	无效模板通过校验且错误引导路径不存在	static	web	lint
+D-266	候选列表只包含首批数据	web	web/src/tests/NotificationForms.test.js	通知候选
+D-267	通知表单接受空名称和非法地址	web	web/src/tests/NotificationForms.test.js	通知草稿拒绝无效输入
+D-268	端口筛选允许越界和重复	go	api/internal/logic	TestNotificationPortFilter
+D-269	通知标题和正文将部分完成显示为成功	go	pkg/notify	TestNotificationOutcome
+D-270	英文通知表单字段和校验提示混用中文	web	web/src/tests/SettingsFlows.test.js	通知动态必填提示与字段说明切换语言
+D-271	英文筛选标签换行后被遮挡	e2e	web/e2e/console-layout.spec.js	英文通知筛选标签换行后与下一节标题留有间隔
+D-272	邮件服务器无响应时连接无超时	go	pkg/notify	TestSMTPHandshakeCancellation
+D-273	登录后重复请求个人资料	web	web/src/tests/ProfileSession.test.js	登录后直接进入个人中心只读一次资料
+D-274	角色校验和非管理员菜单范围有误	go	api/internal/logic	TestRoleEditValidation
+D-275	组织名称校验显示内部错误格式	go	api/internal/logic	TestOrgManagementValidation
+D-276	组织保存接受非法状态	go	api/internal/logic	TestOrgManagementValidation
+D-277	关闭组织编辑和登记抽屉丢失草稿	web	web/src/tests/SettingsFlows.test.js	组织编辑放弃确认覆盖关闭和切换
+D-278	联系方式格式、长度和空白校验缺失	go	api/internal/logic	TestAccountBoundaries
+D-279	资料读取失败后用户名仍可编辑	web	web/src/tests/SettingsFlows.test.js	普通用户的用户名在资料读取中、读取失败和保存中均不可编辑
+D-280	令牌名称允许空白和超长输入	web	web/src/tests/ProfileTokenForm.test.js	名称限制按 UTF-8 字节计算
+D-281	过期授权仍启用并占用名额	go	api/internal/logic	TestProfileTokenQuota
+D-282	成功响应未明确禁止缓存	go	api/internal/mcpbridge	TestMCPPolicyPerHTTPRequest/fresh_policy_and_sanitized_audit
+D-283	非管理员能修改工具选择	web	web/src/tests/SettingsActions.test.js	普通管理员只看到可用范围，迟到的选择事件不会留下草稿
+D-284	客户端名称长度提示混淆字节和字符	web	web/src/tests/MCPTokenPanel.test.js	名称只接受有效 UTF-8 长度和非密钥内容
+D-285	改密引起的授权变动未记录审计	go	api/internal/logic	TestPasswordRevocationAuditMongo
+D-286	深色授权列表对比度不足	e2e	web/e2e/theme-contrast.spec.js	深色 MCP 接入页的操作链接保持可读
+D-287	配置写入失败产生重复提示	web	web/src/tests/SettingsActions.test.js	MCP 配置保存失败时保留草稿，只提示一次保存问题
+D-288	手机上审计时间范围被截断	e2e	web/e2e/console-layout.spec.js	审计日期的起止时间完整显示到秒
+D-289	悬浮按钮遮挡页面控件	web	web/src/tests/LayoutInteractions.test.js	设置入口占据顶栏位置，隐藏顶栏时从
+D-290	主题保存可重复提交	web	web/src/tests/SettingsActions.test.js	主题关闭动画期间重复点击只保存一次，全站模式 true
+D-291	默认标志未按侧栏实际底色切换	e2e	web/e2e/navigation.spec.js	导航默认标志跟随实际底色，自定义标志保持页面主题
+D-292	品牌上传没有验证图片类型和解码	web	web/src/tests/SettingsActions.test.js	品牌编辑阻止非图片和解码失败的文件，晚到的解码不能提交
+D-293	品牌保存失败未解释原因	web	web/src/tests/SettingsActions.test.js	品牌保存参数错误给出可操作的本地化原因，不显示内部诊断
+D-294	HTTP 错误显示原始英文	web	web/src/tests/RequestSession.test.js	只显示一条可翻译提示，不显示技术细节
+D-295	引导按钮无法用键盘激活	web	web/src/tests/LayoutInteractions.test.js	引导按钮不阻止原生 Enter 激活
+D-296	慢加载的后台标签无法双击关闭	web	web/src/tests/LayoutInteractions.test.js	双击关闭后台标签，延迟页面不会导航或重新打开
+D-297	文档语言与首选界面语言不同步	web	web/src/tests/DocumentLanguage.test.js	在首次加载和刷新后同步到文档
+D-298	多处英文界面仍显示中文	web	web/src/tests/WorkerLogReadState.test.js	日志筛选器切换语言时更新行数、级别和读屏标签
+D-299	英文列表固定列宽导致多处截断	e2e	web/e2e/console-layout.spec.js	英文节点表头单词不被拆分或遮挡，行末操作可见
+D-300	确认框在宽窗口缺少宽度上限	e2e	web/e2e/navigation.spec.js	横屏手机上的删除确认框保留管理页设置的宽度上限
+D-301	并发收藏后一次覆盖前一次	web	web/src/tests/NavigationLifetime.test.js	两个已打开的标签分别收藏和取消收藏，不丢失他人修改
+D-302	离开页面后仍可确认旧操作	web	web/src/tests/NavigationLifetime.test.js	删除确认期间离开模板页，只能删除当前页面当前版本的记录
+D-303	启动失败仍以成功退出	go	api	TestInitializationFailureExitsNonzero
+D-304	数据库测试使用固定库名并执行清理	go	internal/model	TestScanDiffDatabaseIsolation
+D-305	Go 文件格式未统一	static	go	gofmt
+D-306	前端覆盖率命令无法执行	static	web	coverage
+D-308	交付文档与实际实现不一致	static	repo	docs
+D-309	集成说明与授权及任务关联行为不符	static	repo	docs
+D-310	中止的验证仍将未比对项目计入完成	web	web/src/tests/ManagementReceipts.test.js	不完整记录不得按计划总数宣称全部检测或无匹配
+D-311	工作簿转义改变类似编码序列的原始数据	go	api/internal/logic	TestReportTextRoundTrip
