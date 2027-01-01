@@ -1,0 +1,8 @@
+{
+  "rows": [
+    ["/task", "/task/create"],
+    ["/cron-task", "/cron-task/create"],
+    ["/task/template"]
+  ],
+  "recordPages": ["/task/detail", "/task/edit/:id", "/cron-task/edit/:id"]
+}

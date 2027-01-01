@@ -1,663 +1,335 @@
 <template>
   <div class="task-page">
-    <!-- 操作栏 -->
-    <el-card class="action-card" :body-style="{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '10px' }">
-      <el-button type="primary" @click="goToCreateTask">
-        <el-icon>
-          <Plus />
-        </el-icon>{{ $t('task.newTask') }}
-      </el-button>
-      <el-button @click="goToTemplateManage">
-        <el-icon>
-          <Document />
-        </el-icon>{{ $t('task.scanTemplate') }}
-      </el-button>
-      <el-switch v-model="autoRefresh" style="margin-left: 10px" :active-text="$t('task.autoRefresh')" inactive-text=""
-        @change="handleAutoRefreshChange" />
-      <el-button :loading="loading" style="margin-left: auto" @click="loadData">
-        <el-icon>
-          <Refresh />
-        </el-icon>{{ $t('common.refresh') }}
-      </el-button>
-    </el-card>
+    <PageHeading ref="heading" :title="$t('navigation.taskManagement')" :description="$t('task.listDescription')">
+      <div v-if="!listBlocked" class="page-actions">
+        <el-button v-if="user.canAccess(taskCreationPaths.task)" type="primary" :disabled="listReadOnly" @click="goToCreateTask">
+          <el-icon><Plus /></el-icon>{{ $t('task.newTask') }}
+        </el-button>
+      </div>
+    </PageHeading>
 
     <!-- 数据表格 -->
-    <el-card class="table-card">
-      <div style="margin-bottom: 15px; display: flex; justify-content: space-between; align-items: center;">
-        <div>
-          <el-button type="danger" :disabled="selectedRows.length === 0" @click="handleBatchDelete">
-            <el-icon>
-              <Delete />
-            </el-icon>{{ $t('task.batchDelete') }} ({{ selectedRows.length }})
-          </el-button>
-        </div>
-        <div style="display: flex; gap: 10px;">
-          <el-select v-model="filterTags" multiple filterable :placeholder="$t('task.filterByTags')" clearable
-            style="width: 250px" @change="loadData">
-            <el-option v-for="tag in allTags" :key="tag" :label="tag" :value="tag" />
-          </el-select>
+    <el-card class="table-card" :style="{ '--select-label': JSON.stringify($t('task.selectAll')) }">
+      <div v-if="!listBlocked" class="table-toolbar">
+        <el-radio-group v-model="archiveView" @change="onArchiveViewChange">
+          <el-radio-button :value="false">{{ labels.current }}</el-radio-button>
+          <el-radio-button :value="true">{{ labels.archived }}</el-radio-button>
+        </el-radio-group>
+        <div class="refresh-actions">
+          <time v-if="lastSuccess && !listIssue" class="last-read" :datetime="lastSuccess.toISOString()">
+            {{ t('task.lastRead', { time: lastSuccess.toLocaleTimeString(locale, { hour12: false }) }) }}
+          </time>
+          <el-switch v-model="autoRefresh" :aria-label="$t('task.autoRefresh')" :active-text="$t('task.autoRefresh')" inactive-text=""
+            @change="handleAutoRefreshChange" />
+          <el-button v-if="listIssue" :loading="loading" @click="loadData">{{ t('readState.retry') }}</el-button>
         </div>
       </div>
-      <el-skeleton :loading="loading && tableData.length === 0" animated :count="10">
-        <template #template>
-          <div style="padding: 10px 0; display: flex; gap: 10px;">
-            <el-skeleton-item variant="rect" style="width: 30px; height: 30px;" />
-            <el-skeleton-item variant="rect" style="width: 150px; height: 30px;" />
-            <el-skeleton-item variant="rect" style="width: 250px; height: 30px;" />
-            <el-skeleton-item variant="rect" style="width: 100px; height: 30px;" />
-            <el-skeleton-item variant="rect" style="width: 150px; height: 30px;" />
-            <el-skeleton-item variant="rect" style="flex: 1; height: 30px;" />
-          </div>
-        </template>
-        <template #default>
-          <el-table :data="tableData" v-loading="loading && tableData.length > 0" stripe max-height="500"
+      <template v-if="!listBlocked">
+        <form class="record-filters" role="search" @submit.prevent="applyName">
+          <el-input v-model="searchName" class="record-search" :aria-label="t('task.filterName')" clearable
+            :placeholder="t('task.filterName')" @clear="applyName">
+            <template #append>
+              <el-button native-type="submit" :aria-label="t('common.search')" :icon="Search" />
+            </template>
+          </el-input>
+          <el-select v-model="filterStatus" clearable :value-on-clear="''" :aria-label="t('task.status')"
+            :placeholder="t('task.filterStatus')" @change="applyFilters">
+            <el-option v-for="status in taskStatusFilters" :key="status" :label="taskStatusText(status, t)" :value="status" />
+          </el-select>
+          <el-select v-model="filterOrg" clearable filterable :value-on-clear="''" :aria-label="t('task.organization')"
+            :placeholder="t('task.filterOrg')" :loading="loadingOrgs" @change="applyFilters"
+            @visible-change="openOrganizations">
+            <el-option v-for="org in organizations" :key="org.id" :label="org.name" :value="org.id" />
+          </el-select>
+          <el-select v-model="filterTags" multiple filterable :placeholder="t('task.filterByTags')" clearable
+            :aria-label="t('task.filterByTags')" collapse-tags collapse-tags-tooltip @change="onTagsChange">
+            <el-option v-for="tag in allTags" :key="tag" :label="tag" :value="tag" />
+          </el-select>
+          <el-button class="filter-reset" @click="resetFilters">{{ t('common.reset') }}</el-button>
+        </form>
+        <div v-if="filterNotice || tagsUnavailable || orgsUnavailable || namePending" class="filter-hints" role="status">
+          <span v-if="filterNotice">{{ t(filterNotice) }}</span>
+          <span v-if="orgsUnavailable">{{ t('task.orgUnavailable') }}</span>
+          <span v-if="tagsUnavailable">{{ t('task.tagsUnavailable') }}</span>
+          <span v-if="namePending">{{ t('task.namePending') }}</span>
+        </div>
+        <div v-if="user.isAdmin && selectedRows.length" class="selection-bar">
+          <span aria-live="polite">{{ t('task.selectionCount', { count: selectedRows.length }) }}</span>
+          <el-button size="small" :disabled="changingArchive || listReadOnly" @click="handleArchive(selectedRows)">
+            {{ archiveView ? labels.restore : labels.archive }}
+          </el-button>
+          <el-button link @click="table?.clearSelection()">{{ t('task.deselect') }}</el-button>
+        </div>
+      </template>
+      <el-alert v-if="listIssue" class="task-read-issue" :title="listIssueText"
+        :type="lastSuccess ? 'warning' : 'error'" :closable="false" show-icon />
+      <template v-if="!listIssue || tableData.length">
+        <div v-if="loading && !tableData.length" class="list-loading" role="status">{{ t('common.loading') }}</div>
+        <template v-else>
+          <el-table ref="table" :data="tableData" row-key="id" v-loading="loading && tableData.length > 0" v-fit-table max-height="var(--list-height, 55dvh)"
             @selection-change="handleSelectionChange">
-            <el-table-column type="selection" width="50" />
-            <el-table-column prop="name" :label="$t('task.taskName')" min-width="150">
+            <template #empty>
+              <el-empty :image-size="76" :description="t(hasFilters ? 'task.noMatchingRows' : archiveView ? 'task.noArchived' : 'task.noRecords')">
+                <el-button v-if="hasFilters" @click="resetFilters">{{ t('common.reset') }}</el-button>
+              </el-empty>
+            </template>
+            <el-table-column v-if="user.isAdmin" type="selection" :selectable="selectableTask" width="42" class-name="row-check" />
+            <el-table-column prop="name" :label="$t('task.taskName')" min-width="184" class-name="row-name">
               <template #default="{ row }">
-                <span>{{ row.name }}</span>
-                <el-tag v-if="row.isCron && row.cronRule" type="info" size="small" effect="plain"
-                  style="margin-left: 6px;">
-                  {{ getCronSourceLabel(row) }}
+                <button v-if="canViewDetail" class="record-name" type="button" @click="showDetail(row, $event, 'name')">
+                  {{ row.name || row.id }}
+                </button>
+                <strong v-else>{{ row.name || row.id }}</strong>
+                <el-tag v-if="row.isCron && row.cronRule" type="info" size="small" effect="plain">
+                  {{ $t('task.cronTask') }}
                 </el-tag>
+                <div class="row-target" :title="row.target">{{ row.target }}</div>
               </template>
             </el-table-column>
-            <el-table-column prop="target" :label="$t('task.scanTarget')" min-width="150" show-overflow-tooltip />
-            <el-table-column prop="status" :label="$t('task.status')" width="150">
+            <el-table-column prop="status" :label="$t('task.status')" width="146" class-name="row-state">
               <template #default="{ row }">
-                <el-tag :type="getStatusType(row.status, row)">{{ getStatusText(row) }}</el-tag>
-              </template>
-            </el-table-column>
-            <el-table-column prop="progress" :label="$t('task.progress')" width="150">
-              <template #default="{ row }">
-                <div>
-                  <el-progress :percentage="Math.min(row.progress || 0, 100)" :stroke-width="6" />
-                  <div v-if="row.subTaskCount > 1" class="sub-task-info">
-                    {{ $t('task.subTask') }}: {{ row.subTaskDone }}/{{ row.subTaskCount }}
-                  </div>
+                <el-tag class="task-status" :type="taskStatusType(row.status)" size="small">{{ getStatusText(row) }}</el-tag>
+                <div class="record-progress" role="progressbar" :aria-label="t('task.progress')"
+                  :aria-valuenow="progressValue(row)" :class="{ 'is-warning': !row.status || ['PARTIAL', 'FAILURE'].includes(row.status) }"
+                  :style="{ '--progress': (progressValue(row) ?? 0) + '%' }">
+                  {{ progressValue(row) == null ? '—' : progressValue(row) + '%' }}
+                </div>
+                <div v-if="row.subTaskCount > 1" class="sub-task-info">
+                  {{ $t('task.subTask') }}: {{ row.subTaskDone }}/{{ row.subTaskCount }}
                 </div>
               </template>
             </el-table-column>
-            <el-table-column prop="createTime" :label="$t('common.createTime')" width="160" />
-            <el-table-column prop="startTime" :label="$t('task.startTime')" width="160">
+            <el-table-column :label="$t('task.assessmentLabel')" min-width="128" class-name="row-assessment">
               <template #default="{ row }">
-                {{ row.startTime || '-' }}
+                <span class="assessment-label">{{ $t('task.assessmentLabel') }}</span>
+                <AssessmentNote :task="row" />
               </template>
             </el-table-column>
-            <el-table-column prop="endTime" :label="$t('task.endTime')" width="160">
+            <el-table-column :label="$t('task.timestamps')" width="235" class-name="row-times">
               <template #default="{ row }">
-                {{ row.endTime || '-' }}
+                <div class="task-times">
+                  <span>{{ $t('common.createTime') }}</span><time>{{ row.createTime || '—' }}</time>
+                  <template v-if="row.startTime">
+                    <span>{{ taskPresentation(locale).dispatch }}</span><time>{{ row.startTime }}</time>
+                  </template>
+                  <template v-if="row.endTime">
+                    <span>{{ $t('task.endTime') }}</span><time>{{ row.endTime }}</time>
+                  </template>
+                </div>
               </template>
             </el-table-column>
-            <el-table-column :label="$t('common.operation')" width="300" fixed="right">
+            <el-table-column :label="t('common.operation')" width="176" class-name="task-row-actions">
               <template #default="{ row }">
-                <el-button v-if="row.status === 'CREATED' || !row.status" type="success" link size="small"
-                  @click="handleStart(row)">{{ $t('task.start') }}</el-button>
-                <el-button v-if="row.status === 'CREATED' || !row.status" type="warning" link size="small"
-                  @click="goToEditTask(row)">{{ $t('task.edit') }}</el-button>
-                <el-button v-if="['STARTED', 'PENDING'].includes(row.status)" type="warning" link size="small"
-                  @click="handlePause(row)">{{ $t('task.pause') }}</el-button>
-                <el-button v-if="row.status === 'PAUSED'" type="success" link size="small" @click="handleResume(row)">{{
-                  $t('task.resume') }}</el-button>
-                <el-button
-                  v-if="['STARTED', 'PAUSED', 'PENDING', 'CREATED', ''].includes(row.status)"
-                  type="danger" link size="small" @click="handleStop(row)">{{ $t('task.stop') }}</el-button>
-                <el-button type="primary" link size="small" @click="showDetail(row)">{{ $t('task.detail') }}</el-button>
-                <el-button type="info" link size="small" @click="showLogs(row)">{{ $t('task.logs') }}</el-button>
-                <el-button type="info" link size="small" @click="viewReport(row)">{{ $t('task.report') }}</el-button>
-                <el-button v-if="isTerminalTaskStatus(row.status)" type="warning" link
-                  size="small" @click="handleRetry(row)">{{ $t('task.retry') }}</el-button>
-                <el-button type="danger" link size="small" @click="handleDelete(row)">{{ $t('task.delete')
-                }}</el-button>
+                <button v-if="canViewDetail" class="row-link detail-link" type="button" @click="showDetail(row, $event, 'detail')">
+                  {{ t('task.detail') }}
+                </button>
+                <button v-if="!listReadOnly && canEditTask(row, user)" class="row-link" type="button" @click="goToEditTask(row)">
+                  {{ t('task.edit') }}
+                </button>
+                <button v-else-if="user.isAdmin" class="row-link" type="button" :disabled="!selectableTask(row) || changingArchive"
+                  :title="canArchiveTask(row) ? '' : labels.archiveHint" @click="handleArchive([row])">
+                  {{ row.archived ? labels.restore : labels.archive }}
+                </button>
+                <RowMenu v-slot="{ trigger }" :label="t('common.more')">
+                  <el-dropdown-menu>
+                    <el-dropdown-item @click="showLogs(row, trigger)">{{ t('task.logs') }}</el-dropdown-item>
+                    <el-dropdown-item v-if="user.canAccess('/report')" @click="viewReport(row)">{{ t('task.report') }}</el-dropdown-item>
+                    <template v-if="user.isAdmin && row.archived === false && row.status && !listReadOnly">
+                      <el-dropdown-item v-if="row.status === 'CREATED'" divided :disabled="pendingChanges.has(row.id)" @click="handleStart(row)">{{ t('task.start') }}</el-dropdown-item>
+                      <el-dropdown-item v-if="['STARTED', 'PENDING'].includes(row.status)" divided @click="handlePause(row)">{{ t('task.pause') }}</el-dropdown-item>
+                      <el-dropdown-item v-if="row.status === 'PAUSED'" divided :disabled="pendingChanges.has(row.id)" @click="handleResume(row)">{{ t('task.resume') }}</el-dropdown-item>
+                      <el-dropdown-item v-if="['STARTED', 'PAUSED', 'PENDING', 'CREATED'].includes(row.status)" @click="handleStop(row)">
+                        <span class="stop-label">{{ t('task.stop') }}</span>
+                      </el-dropdown-item>
+                      <el-dropdown-item v-if="isTerminalTaskStatus(row.status)" divided @click="handleRetry(row)">{{ t('task.retry') }}</el-dropdown-item>
+                    </template>
+                  </el-dropdown-menu>
+                </RowMenu>
               </template>
             </el-table-column>
           </el-table>
         </template>
-      </el-skeleton>
-      <el-pagination v-model:current-page="pagination.page" v-model:page-size="pagination.pageSize"
-        :total="pagination.total" :page-sizes="[20, 50, 100]" layout="total, sizes, prev, pager, next"
-        class="pagination" @size-change="loadData" @current-change="loadData" />
+      </template>
+      <el-pagination v-if="lastSuccess" :current-page="pagination.page" :page-size="pagination.pageSize"
+        :total="pagination.total" :page-sizes="taskPageSizes" layout="total, sizes, prev, pager, next"
+        :pager-count="5" class="pagination" @size-change="changeSize" @current-change="changePage" />
     </el-card>
 
-    <!-- 新建/编辑任务对话框 - Tab页布局 -->
-    <el-dialog v-model="dialogVisible" :title="isEdit ? $t('task.editTask') : $t('task.newTask')" width="720px"
-      top="5vh" class="task-dialog">
-      <el-tabs v-model="activeTab" class="task-tabs">
-        <!-- 基本信息 Tab -->
-        <el-tab-pane :label="$t('task.basicInfo')" name="basic">
-          <el-form ref="formRef" :model="form" :rules="rules" label-width="100px" class="tab-form">
-            <el-form-item :label="$t('task.taskName')" prop="name">
-              <el-input v-model="form.name" :placeholder="$t('task.pleaseEnterTaskName')" />
-            </el-form-item>
-            <el-form-item :label="$t('task.scanTarget')" prop="target">
-              <el-input v-model="form.target" type="textarea" :rows="6" :placeholder="$t('task.targetPlaceholder')" />
-            </el-form-item>
-            <el-form-item :label="$t('task.organization')">
-              <el-select v-model="form.orgId" :placeholder="$t('task.selectOrganization')" clearable
-                style="width: 100%">
-                <el-option v-for="org in organizations" :key="org.id" :label="org.name" :value="org.id" />
-              </el-select>
-            </el-form-item>
-            <el-form-item :label="$t('task.specifyWorker')">
-              <el-select v-model="form.workers" multiple :placeholder="$t('task.anyWorkerExecute')" clearable
-                style="width: 100%">
-                <el-option v-for="w in workers" :key="w.name" :label="`${w.name} (${w.ip})`" :value="w.name" />
-              </el-select>
-            </el-form-item>
-          </el-form>
-        </el-tab-pane>
-
-        <!-- 子域名扫描 Tab -->
-        <el-tab-pane name="domainscan">
-          <template #label>
-            <span>{{ $t('task.subdomainScan') }} <el-tag v-if="form.domainscanEnable" type="success" size="small"
-                style="margin-left:4px">{{ $t('task.enabled') }}</el-tag></span>
-          </template>
-          <el-form label-width="120px" class="tab-form">
-            <el-form-item :label="$t('task.enable')">
-              <el-switch v-model="form.domainscanEnable" />
-              <span class="form-hint">{{ $t('task.subdomainEnumHint') }}</span>
-            </el-form-item>
-            <template v-if="form.domainscanEnable">
-              <el-form-item :label="$t('task.useSubfinder')">
-                <el-switch v-model="form.domainscanSubfinder" />
-                <span class="form-hint">{{ $t('task.subfinderPassiveEnum') }}</span>
-              </el-form-item>
-              <el-row :gutter="20">
-                <el-col :span="12">
-                  <el-form-item :label="$t('task.timeoutSeconds')">
-                    <el-input-number v-model="form.domainscanTimeout" :min="60" :max="3600" style="width:100%" />
-                  </el-form-item>
-                </el-col>
-                <el-col :span="12">
-                  <el-form-item :label="$t('task.maxEnumTime')">
-                    <el-input-number v-model="form.domainscanMaxEnumTime" :min="1" :max="60" style="width:100%" />
-                  </el-form-item>
-                </el-col>
-              </el-row>
-              <el-row :gutter="20">
-                <el-col :span="12">
-                  <el-form-item :label="$t('task.rateLimit')">
-                    <el-input-number v-model="form.domainscanRateLimit" :min="0" :max="1000" style="width:100%" />
-                    <span class="form-hint">0={{ $t('task.noLimit') }}</span>
-                  </el-form-item>
-                </el-col>
-              </el-row>
-              <el-form-item :label="$t('task.scanOptions')">
-                <el-checkbox v-model="form.domainscanRemoveWildcard">{{ $t('task.removeWildcardDomain') }}</el-checkbox>
-              </el-form-item>
-              <el-form-item :label="$t('task.dnsResolve')">
-                <el-checkbox v-model="form.domainscanResolveDNS">{{ $t('task.resolveSubdomainDns') }}</el-checkbox>
-                <span class="form-hint">{{ $t('task.concurrentByWorker') }}</span>
-              </el-form-item>
-            </template>
-            <el-alert v-if="!form.domainscanEnable" type="info" :closable="false" show-icon>
-              <template #title>{{ $t('task.subdomainEnumDesc') }}</template>
-            </el-alert>
-          </el-form>
-        </el-tab-pane>
-
-        <!-- 端口扫描 Tab -->
-        <el-tab-pane name="portscan">
-          <template #label>
-            <span>{{ $t('task.portScan') }} <el-tag v-if="form.portscanEnable" type="success" size="small"
-                style="margin-left:4px">{{ $t('task.enabled') }}</el-tag></span>
-          </template>
-          <el-form label-width="100px" class="tab-form">
-            <el-form-item :label="$t('task.enable')">
-              <el-switch v-model="form.portscanEnable" />
-            </el-form-item>
-            <template v-if="form.portscanEnable">
-              <el-form-item :label="$t('task.scanTool')">
-                <el-radio-group v-model="form.portscanTool">
-                  <el-radio label="naabu">Naabu ({{ $t('task.recommended') }})</el-radio>
-                  <el-radio label="masscan" :disabled="!availableTools.masscan">
-                    Masscan <span v-if="!availableTools.masscan" class="tool-tip">({{ $t('task.notInstalled') }})</span>
-                  </el-radio>
-                </el-radio-group>
-              </el-form-item>
-              <el-form-item :label="$t('task.portRange')">
-                <el-select v-model="form.ports" filterable allow-create default-first-option style="width: 100%">
-                  <el-option :label="$t('task.top100Ports')" value="top100" />
-                  <el-option :label="$t('task.top1000Ports')" value="top1000" />
-                  <el-option :label="'80,443,8080,8443 - ' + $t('task.webCommon')" value="80,443,8080,8443" />
-                  <el-option :label="'1-65535 - ' + $t('task.allPorts')" value="1-65535" />
-                </el-select>
-              </el-form-item>
-              <el-row :gutter="20">
-                <el-col :span="12">
-                  <el-form-item :label="$t('task.scanRate')">
-                    <el-input-number v-model="form.portscanRate" :min="100" :max="100000" style="width:100%" />
-                  </el-form-item>
-                </el-col>
-                <el-col :span="12">
-                  <el-form-item :label="$t('task.portThreshold')">
-                    <el-input-number v-model="form.portThreshold" :min="0" :max="65535" style="width:100%" />
-                  </el-form-item>
-                </el-col>
-              </el-row>
-              <el-row :gutter="20">
-                <el-col :span="12">
-                  <el-form-item v-if="form.portscanTool === 'naabu'" :label="$t('task.scanType')">
-                    <el-radio-group v-model="form.scanType">
-                      <el-radio label="c">CONNECT</el-radio>
-                      <el-radio label="s">SYN</el-radio>
-                    </el-radio-group>
-                  </el-form-item>
-                </el-col>
-                <el-col :span="12">
-                  <el-form-item :label="$t('task.portscanTargetTimeout')">
-                    <el-input-number v-model="form.portscanTargetTimeout" :min="5" :max="1200" style="width:100%" />
-                    <span class="form-hint">{{ $t('task.portscanTargetTimeoutHint') }}</span>
-                  </el-form-item>
-                </el-col>
-              </el-row>
-              <el-row :gutter="20" v-if="form.portscanTool === 'naabu'">
-                <el-col :span="12">
-                  <el-form-item :label="$t('task.naabuProbeTimeoutMs')">
-                    <el-input-number v-model="form.portscanProbeTimeoutMs" :min="50" :max="10000" :step="50" style="width:100%" />
-                    <span class="form-hint">{{ $t('task.naabuProbeTimeoutHint') }}</span>
-                  </el-form-item>
-                </el-col>
-              </el-row>
-              <el-form-item :label="$t('task.advancedOptions')">
-                <div style="display: block; width: 100%">
-                  <el-checkbox v-model="form.skipHostDiscovery">{{ $t('task.skipHostDiscovery') }} (-Pn)</el-checkbox>
-                  <span class="form-hint">{{ $t('task.skipHostDiscoveryHint') }}</span>
-                </div>
-                <div v-if="form.portscanTool === 'naabu'" style="display: block; width: 100%; margin-top: 8px">
-                  <el-checkbox v-model="form.excludeCDN">{{ $t('task.excludeCdnWaf') }} (-ec)</el-checkbox>
-                  <span class="form-hint">{{ $t('task.excludeCdnHint') }}</span>
-                </div>
-              </el-form-item>
-              <el-form-item :label="$t('task.excludeTargets')">
-                <el-input v-model="form.excludeHosts" placeholder="192.168.1.1,10.0.0.0/8" />
-                <span class="form-hint">{{ $t('task.excludeTargetsHint') }}</span>
-              </el-form-item>
-            </template>
-          </el-form>
-        </el-tab-pane>
-
-        <!-- 端口识别 Tab -->
-        <el-tab-pane name="portidentify">
-          <template #label>
-            <span>{{ $t('task.portIdentify') }} <el-tag v-if="form.portidentifyEnable" type="success" size="small"
-                style="margin-left:4px">{{ $t('task.enabled') }}</el-tag></span>
-          </template>
-          <el-form label-width="100px" class="tab-form">
-            <el-form-item :label="$t('task.enable')">
-              <el-switch v-model="form.portidentifyEnable" />
-            </el-form-item>
-            <template v-if="form.portidentifyEnable">
-              <!-- 强制扫描：仅在端口扫描未启用时显示 -->
-              <el-form-item v-if="!form.portscanEnable" :label="$t('task.forceScan')">
-                <el-switch v-model="form.portidentifyForceScan" />
-                <span class="form-hint warning-hint">{{ $t('task.forceScanHint') }}</span>
-              </el-form-item>
-              <el-form-item :label="$t('task.identifyTool')">
-                <el-radio-group v-model="form.portidentifyTool">
-                  <el-radio label="nmap">Nmap</el-radio>
-                  <el-radio label="fingerprintx">Fingerprintx</el-radio>
-                </el-radio-group>
-              </el-form-item>
-              <el-form-item :label="$t('task.timeoutSeconds')">
-                <el-input-number v-model="form.portidentifyTimeout" :min="5" :max="300" />
-                <span class="form-hint">{{ $t('task.singleHostTimeout') }}</span>
-              </el-form-item>
-              <el-form-item v-if="form.portidentifyTool === 'fingerprintx'" :label="$t('task.concurrent')">
-                <el-input-number v-model="form.portidentifyConcurrency" :min="1" :max="100" />
-              </el-form-item>
-              <el-form-item v-if="form.portidentifyTool === 'nmap'" :label="$t('task.nmapParams')">
-                <el-input v-model="form.portidentifyArgs" placeholder="-sV --version-intensity 5" />
-              </el-form-item>
-              <el-form-item v-if="form.portidentifyTool === 'fingerprintx'" :label="$t('task.scanUDP')">
-                <el-switch v-model="form.portidentifyUDP" />
-              </el-form-item>
-              <el-form-item v-if="form.portidentifyTool === 'fingerprintx'" :label="$t('task.fastMode')">
-                <el-switch v-model="form.portidentifyFastMode" />
-              </el-form-item>
-            </template>
-            <el-alert v-if="!form.portidentifyEnable" type="info" :closable="false" show-icon>
-              <template #title>{{ $t('task.portIdentifyDesc') }}</template>
-            </el-alert>
-          </el-form>
-        </el-tab-pane>
-
-        <!-- 指纹识别 Tab -->
-        <el-tab-pane name="fingerprint">
-          <template #label>
-            <span>{{ $t('task.fingerprintScan') }} <el-tag v-if="form.fingerprintEnable" type="success" size="small"
-                style="margin-left:4px">{{ $t('task.enabled') }}</el-tag></span>
-          </template>
-          <el-form label-width="100px" class="tab-form">
-            <el-form-item :label="$t('task.enable')">
-              <el-switch v-model="form.fingerprintEnable" />
-            </el-form-item>
-            <template v-if="form.fingerprintEnable">
-              <!-- 强制扫描：仅在端口扫描和端口识别均未启用时显示 -->
-              <el-form-item v-if="!form.portscanEnable && !form.portidentifyEnable" :label="$t('task.forceScan')">
-                <el-switch v-model="form.fingerprintForceScan" />
-                <span class="form-hint warning-hint">{{ $t('task.forceScanHint') }}</span>
-              </el-form-item>
-              <el-form-item :label="$t('task.probeTool')">
-                <el-radio-group v-model="form.fingerprintTool">
-                  <el-radio label="httpx">Httpx ({{ $t('task.recommended') }})</el-radio>
-                  <el-radio label="builtin">Wappalyzer ({{ $t('task.builtinEngine') }})</el-radio>
-                </el-radio-group>
-              </el-form-item>
-              <el-form-item :label="$t('task.additionalFeatures')">
-                <el-checkbox v-model="form.fingerprintIconHash">{{ $t('task.iconHash') }}</el-checkbox>
-                <el-checkbox v-model="form.fingerprintCustomEngine">{{ $t('task.customFingerprint') }}</el-checkbox>
-                <el-checkbox v-model="form.fingerprintScreenshot">{{ $t('task.screenshot') }}</el-checkbox>
-                <el-checkbox v-model="form.fingerprintCert">{{ $t('task.cert') }}</el-checkbox>
-              </el-form-item>
-              <el-row :gutter="20">
-                <el-col :span="12">
-                  <el-form-item :label="$t('task.timeoutSeconds')">
-                    <el-input-number v-model="form.fingerprintTimeout" :min="5" :max="120" style="width:100%" />
-                    <span class="form-hint">{{ $t('task.concurrentByWorker') }}</span>
-                  </el-form-item>
-                </el-col>
-              </el-row>
-            </template>
-          </el-form>
-        </el-tab-pane>
-
-        <!-- 漏洞扫描 Tab -->
-        <el-tab-pane name="pocscan">
-          <template #label>
-            <span>{{ $t('task.vulScan') }} <el-tag v-if="form.pocscanEnable" type="success" size="small"
-                style="margin-left:4px">{{ $t('task.enabled') }}</el-tag></span>
-          </template>
-          <el-form label-width="100px" class="tab-form">
-            <el-form-item :label="$t('task.enable')">
-              <el-switch v-model="form.pocscanEnable" />
-              <span class="form-hint">{{ $t('task.useNucleiEngine') }}</span>
-            </el-form-item>
-            <template v-if="form.pocscanEnable">
-              <!-- 强制扫描：仅在前序阶段均未启用时显示 -->
-              <el-form-item v-if="!hasPrePhaseEnabled" :label="$t('task.forceScan')">
-                <el-switch v-model="form.pocscanForceScan" />
-                <span class="form-hint warning-hint">{{ $t('task.forceScanHint') }}</span>
-              </el-form-item>
-              <el-form-item :label="$t('task.autoScan')">
-                <el-checkbox v-model="form.pocscanAutoScan" :disabled="form.pocscanCustomOnly">{{
-                  $t('task.customTagMapping') }}</el-checkbox>
-                <el-checkbox v-model="form.pocscanAutomaticScan" :disabled="form.pocscanCustomOnly">{{
-                  $t('task.webFingerprintAutoMatch') }}</el-checkbox>
-              </el-form-item>
-              <el-form-item :label="$t('task.customPoc')">
-                <el-checkbox v-model="form.pocscanCustomOnly">{{ $t('task.onlyUseCustomPoc') }}</el-checkbox>
-              </el-form-item>
-              <el-form-item :label="$t('task.severityLevel')">
-                <el-checkbox-group v-model="form.pocscanSeverity">
-                  <el-checkbox label="critical">Critical</el-checkbox>
-                  <el-checkbox label="high">High</el-checkbox>
-                  <el-checkbox label="medium">Medium</el-checkbox>
-                  <el-checkbox label="low">Low</el-checkbox>
-                  <el-checkbox label="info">Info</el-checkbox>
-                </el-checkbox-group>
-              </el-form-item>
-              <el-form-item :label="$t('task.targetTimeout')">
-                <el-input-number v-model="form.pocscanTargetTimeout" :min="30" :max="600" />
-                <span class="form-hint">{{ $t('task.seconds') }}</span>
-              </el-form-item>
-            </template>
-          </el-form>
-        </el-tab-pane>
-      </el-tabs>
-      <template #footer>
-        <div class="dialog-footer">
-          <el-button @click="dialogVisible = false">{{ $t('common.cancel') }}</el-button>
-          <el-button type="primary" :loading="submitting" @click="handleSubmit">{{ isEdit ? $t('common.save') :
-            $t('task.createTask') }}</el-button>
+    <AppDrawer v-model="taskLogPanelVisible" class="task-log-panel-card" size="clamp(720px, 64vw, 1280px)"
+      read-only destroy-on-close :show-close="false" @opened="logTitle?.focus({ preventScroll: true })"
+      @closed="closeLogPanel">
+      <template #header="{ titleId }">
+        <div class="log-panel-header">
+          <div :id="titleId" ref="logTitle" tabindex="-1" role="heading" aria-level="2" class="log-panel-title">
+            <el-icon><Document /></el-icon>
+            <span>{{ $t('task.taskLog') }} - {{ currentLogTask?.name }}</span>
+            <el-tag :type="taskStatusType(currentLogTask?.status)" size="small">{{
+              getStatusText(currentLogTask) }}</el-tag>
+          </div>
+          <el-button size="small" @click="taskLogPanelVisible = false">{{ $t('common.close') }}</el-button>
         </div>
       </template>
-    </el-dialog>
-
-    <!-- 任务日志对话框 -->
-    <!-- 任务日志内联面板 -->
-    <el-card v-if="taskLogPanelVisible" class="task-log-panel-card">
-      <div class="log-panel-header">
-        <div class="log-panel-title">
-          <el-icon>
-            <Document />
-          </el-icon>
-          <span>{{ $t('task.taskLog') }} - {{ currentLogTask?.name }}</span>
-          <el-tag :type="getStatusType(currentLogTask?.status, currentLogTask)" size="small">{{
-            getStatusText(currentLogTask) }}</el-tag>
-        </div>
-        <div class="log-panel-actions">
-          <el-input v-model="logSearchKeyword" :placeholder="$t('task.searchLogs')" clearable size="small"
-            style="width: 180px">
-            <template #prefix><el-icon>
-                <Search />
-              </el-icon></template>
-          </el-input>
-          <el-select v-model="logWorkerFilter" :placeholder="$t('task.filterWorker')" clearable size="small"
-            style="width: 150px">
-            <el-option :label="$t('task.allWorkers')" value="" />
-            <el-option v-for="w in logWorkers" :key="w" :label="w" :value="w" />
-          </el-select>
-          <el-select v-model="logLevelFilter" :placeholder="$t('task.filterLevel')" clearable size="small"
-            style="width: 120px">
-            <el-option :label="$t('task.allLevels')" value="" />
-            <el-option label="DEBUG" value="DEBUG" />
-            <el-option label="INFO" value="INFO" />
-            <el-option label="WARN" value="WARN" />
-            <el-option label="ERROR" value="ERROR" />
-          </el-select>
-          <el-checkbox v-model="logIncludeDebug" size="small" @change="refreshLogs">{{ $t('common.includeDebug') }}</el-checkbox>
-          <el-button type="primary" size="small" :loading="logLoading" @click="refreshLogs">
-            <el-icon style="margin-right: 4px">
-              <Refresh />
-            </el-icon>{{ $t('common.refresh') }}
-          </el-button>
-          <el-button size="small" @click="closeLogPanel">{{ $t('common.close') }}</el-button>
-        </div>
-      </div>
-      <el-progress v-if="currentLogTask" :percentage="Math.min(currentLogTask.progress || 0, 100)"
-        :status="isSuccessLikeTaskStatus(currentLogTask.status) ? 'success' : (currentLogTask.status === 'FAILURE' ? 'exception' : '')"
+      <LogFilters v-model:keyword="logSearch" v-model:level="logLevelFilter" class="log-panel-actions"
+        @submit="loadTaskLogs" @level-change="loadTaskLogs">
+        <el-select v-model="logWorkerFilter" :aria-label="$t('task.filterWorker')"
+          :placeholder="$t('task.allWorkers')" clearable @change="loadTaskLogs">
+          <el-option :label="$t('task.allWorkers')" value="" />
+          <el-option v-for="w in logWorkers" :key="w" :label="w" :value="w" />
+        </el-select>
+      </LogFilters>
+      <el-progress v-if="currentLogTask && progressValue(currentLogTask) != null" :percentage="progressValue(currentLogTask)"
+        :status="getLogProgressStatus(currentLogTask.status)"
         :stroke-width="8" style="margin-bottom: 10px" />
-      <div class="log-container" ref="logContainerRef">
-        <div v-if="filteredLogs.length === 0" class="log-empty">{{ $t('task.noLogs') }}</div>
-        <div v-for="(log, index) in filteredLogs" :key="index" class="log-entry"
-          :class="'log-' + log.level.toLowerCase()">
-          <span class="log-time">{{ formatLogTime(log.timestamp) }}</span>
-          <span class="log-level">[{{ log.level }}]</span>
-          <span class="log-worker">{{ log.workerName }}</span>
-          <span class="log-message">{{ log.displayMessage }}</span>
-        </div>
-      </div>
-      <div class="log-panel-footer">
-        <span class="log-count-badge">{{ filteredLogs.length }} / {{ taskLogs.length }}</span>
-      </div>
-    </el-card>
+      <el-alert v-if="logError" type="error" :title="logError" :closable="false" />
+      <LogViewer v-else class="log-container" :lines="taskLogs" :keyword="logSearch.trim()"
+        :label="$t('task.taskLog')" :start-at-end="logPage === 1" :loading="logLoading" :empty-text="logEmpty">
+        <template #status>{{ $t('task.totalLogs', { count: logTotal }) }}</template>
+      </LogViewer>
+      <el-pagination v-if="!logError && !logLoading && logTotal > logPageSize" class="log-panel-footer"
+        size="small" :pager-count="5" :total="logTotal" :page-size="logPageSize"
+        :current-page="logPage" layout="prev, pager, next" @current-change="changeLogPage" />
+    </AppDrawer>
   </div>
 </template>
 
 <script setup>
-import { ref, reactive, computed, onMounted, onUnmounted, watch } from 'vue'
+import AppDrawer from '@/components/common/AppDrawer.vue'
+import { vFitTable } from '@/directives/fitTable'
+import PageHeading from '@/components/common/PageHeading.vue'
+import RowMenu from '@/components/common/RowMenu.vue'
+import LogFilters from '@/components/logs/LogFilters.vue'
+import LogViewer from '@/components/logs/LogViewer.vue'
+import AssessmentNote from '@/components/AssessmentNote.vue'
+import { ref, markRaw, computed, nextTick, onBeforeMount, onBeforeUnmount, onUnmounted, watch } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
-import { ElMessage, ElMessageBox } from 'element-plus'
-import { Plus, Delete, Search, Document, Refresh } from '@element-plus/icons-vue'
-import ScanWorkflow from '@/components/ScanWorkflow.vue'
-import { getTaskList, createTask, deleteTask, batchDeleteTask, retryTask, startTask, pauseTask, resumeTask, stopTask, updateTask, getTaskLogs, getWorkerList, saveScanConfig, getScanConfig } from '@/api/task'
-import { validateTargets, formatValidationErrors } from '@/utils/target'
-import { isTerminalTaskStatus, isSuccessLikeTaskStatus } from '@/utils/taskStatus'
-import request from '@/api/request'
+import { ElMessageBox } from 'element-plus'
+import { feedback } from '@/utils/feedback'
+import { Document, Plus, Search } from '@element-plus/icons-vue'
+import { getTaskList, retryTask, startTask, pauseTask, resumeTask, stopTask } from '@/api/task'
+import { canArchiveTask, useTaskHistory } from './useTaskHistory'
+import { useTaskLogPage } from './useTaskLogPage'
+import { useUserStore } from '@/stores/user'
+import { taskCreationPaths } from '@/config/taskNavigation'
+import { useTaskListFilters } from './useTaskListFilters'
+import { taskEditLocation, taskFilterScope, taskPageSizes } from '@/utils/taskListQuery'
+import { matchesTaskFocus, passTaskFocus, takeTaskFocus, taskFocusOrigin } from '@/utils/taskRecordFocus'
+import { sameTaskState, canEditTask, isTerminalTaskStatus, isSuccessLikeTaskStatus, taskForDisplay, taskStatusFilters, taskStatusText, taskStatusType } from '@/utils/taskStatus'
+import { isAccessIssue, recordReadIssue, taskReadMessage } from '@/utils/taskRead'
+import { successfulResponse } from '@/composables/useReadState'
+import { useRecordOrganizations } from '@/composables/useRecordOrganizations'
+import { usePageRefresh } from '@/composables/usePageRefresh'
+import { progressValue, taskPresentation } from '@/utils/taskPresentation'
 
 const router = useRouter()
+const user = useUserStore()
+const canViewDetail = computed(() => user.canAccess('/task/detail'))
 const route = useRoute()
-const { t } = useI18n()
-const loading = ref(false)
-const submitting = ref(false)
-const dialogVisible = ref(false)
+const { labels, changingArchive, changeArchive, showRetryResult, pendingChanges, submitOnce } = useTaskHistory()
+let disposed = false
+const { t, locale } = useI18n()
+// 首次渲染直接显示加载占位，避免先挂载空表、销毁后再挂载整表。
+const loading = ref(user.canAccess('/task'))
 const taskLogPanelVisible = ref(false)
-const logLoading = ref(false)
+const logTitle = ref(null)
+let logTrigger
+const table = ref(null)
 const tableData = ref([])
-const organizations = ref([])
-const workers = ref([])
+const { enabledOrgs: organizations, loadingOrgs, orgsUnavailable, loadOrganizations, resetOrganizations } = useRecordOrganizations()
 const allTags = ref([]) // 所有标签列表
-const filterTags = ref([]) // 过滤标签
-const formRef = ref()
-const logContainerRef = ref()
+const tagsUnavailable = ref(false)
+const listIssue = ref(user.canAccess('/task') ? '' : 'denied')
+const listBlocked = computed(() => isAccessIssue(listIssue.value))
+const lastSuccess = ref(null)
+const listReadOnly = computed(() => loading.value || !!listIssue.value || !lastSuccess.value)
+const listIssueText = computed(() => {
+  if (listBlocked.value) return taskReadMessage(listIssue.value, t)
+  const timeout = listIssue.value === 'timeout'
+  if (!lastSuccess.value) return t(timeout ? 'task.listLoadTimeout' : 'task.listLoadFailed')
+  const time = lastSuccess.value.toLocaleString(locale.value, { hour12: false })
+  return t(timeout ? 'task.refreshTimeout' : 'task.listStale', { time })
+})
+const selectableTask = row => user.isAdmin && !listReadOnly.value && row.archived === archiveView.value && canArchiveTask(row)
+let lastQuery = ''
+let listRequest = 0
+let activeListRead
+function cancelListRead() {
+  ++listRequest
+  activeListRead?.abort()
+  activeListRead = undefined
+}
+const {
+  pagination, archiveView, searchName, filterStatus, filterOrg, filterTags, filterNotice, namePending, hasFilters,
+  params: listParams, listQuery, applyName, applyFilters, resetFilters, changePage, changeSize, forgetFilters, syncLocation
+} = useTaskListFilters(user, listBlocked, loadData)
+const onTagsChange = applyFilters
+const heading = ref(null)
+const returning = takeTaskFocus(user, router.currentRoute?.value)
+let leaving = null
+
+// 只在返回后的第一次读完时复位焦点。等待期间用户已移到其他控件时不抢焦点。
+if (returning) watch(loading, async () => {
+  // Element Plus 在挂载列后才绘制行，等到当前帧的表格布局完成。
+  await new Promise(resolve => { requestAnimationFrame(resolve) })
+  if (disposed || loading.value || listBlocked.value || document.activeElement !== document.body ||
+      !matchesTaskFocus(returning, user, listQuery.value)) return
+  const index = tableData.value.findIndex(row => row.id === returning.id)
+  const selector = returning.control === 'name' ? '.record-name' : '.detail-link'
+  const button = table.value?.$el.querySelectorAll(selector)[index]
+  if (button) return button.focus()
+  const title = heading.value?.$el.querySelector('h1')
+  if (title) {
+    title.tabIndex = -1
+    title.focus()
+  }
+}, { flush: 'post', once: true })
+
+onBeforeUnmount(() => {
+  if (!listBlocked.value) passTaskFocus(leaving, user, router.currentRoute?.value, '/task/detail')
+})
+
 const selectedRows = ref([])
 const autoRefresh = ref(true)
-const activeTab = ref('basic')
-const isEdit = ref(false)
-const taskLogs = ref([])
 const currentLogTaskId = ref('')
 const currentLogTask = ref(null)
-const logWorkerFilter = ref('')
-const logLevelFilter = ref('')
-const logSearchKeyword = ref('')
-const logIncludeDebug = ref(false) // 是否包含 DEBUG 级别日志（默认不含，用于与容器日志对齐排查）
+const {
+  taskLogs, logLoading, logLevelFilter, logWorkerFilter, logSearch, logError, logEmpty,
+  logPage, logPageSize, logTotal, changeLogPage, loadTaskLogs, resetLogs
+} = useTaskLogPage(currentLogTaskId)
 let refreshTimer = null
 
-const pagination = reactive({ page: 1, pageSize: 20, total: 0 })
+let createdTimer
 
-const form = reactive({
-  id: '',
-  name: '',
-  target: '',
-  orgId: '',
-  workers: [],
-  batchSize: 0,
-  // 子域名扫描
-  domainscanEnable: false,
-  domainscanSubfinder: true,
-  domainscanTimeout: 300,
-  domainscanMaxEnumTime: 10,
-  domainscanThreads: 10,
-  domainscanRateLimit: 0,
-  domainscanRemoveWildcard: true,
-  domainscanResolveDNS: true,
-  domainscanConcurrent: 50,
-  // 端口扫描
-  portscanEnable: true,
-  portscanTool: 'naabu',
-  portscanRate: 1000,
-  ports: 'top100',
-  portThreshold: 100,
-  scanType: 'c',
-  portscanTargetTimeout: 60,
-  portscanProbeTimeoutMs: 1000,
-  skipHostDiscovery: false,
-  excludeCDN: false,
-  excludeHosts: '',
-  portidentifyEnable: false,
-  portidentifyTool: 'nmap',
-  portidentifyTimeout: 60,
-  portidentifyConcurrency: 10,
-  portidentifyArgs: '-sV --version-intensity 5',
-  portidentifyUDP: false,
-  portidentifyFastMode: false,
-  portidentifyForceScan: false,
-  portidentifyTimeout: 60,
-  fingerprintEnable: true,
-  fingerprintTool: 'httpx',
-  fingerprintIconHash: true,
-  fingerprintCustomEngine: false,
-  fingerprintScreenshot: true,
-  fingerprintCert: false,
-  fingerprintForceScan: false,
-  fingerprintTimeout: 30,
-  pocscanEnable: false,
-  pocscanAutoScan: true,
-  pocscanAutomaticScan: true,
-  pocscanCustomOnly: false,
-  pocscanSeverity: ['critical', 'high', 'medium'],
-  pocscanTargetTimeout: 600,
-  pocscanForceScan: false
-})
-
-const targetValidator = (rule, value, callback) => {
-  if (!value) { callback(new Error(t('task.pleaseEnterTarget'))); return }
-  const errors = validateTargets(value)
-  errors.length > 0 ? callback(new Error(formatValidationErrors(errors))) : callback()
-}
-
-const rules = {
-  name: [{ required: true, message: t('task.pleaseEnterTaskName'), trigger: 'blur' }],
-  target: [{ required: true, message: t('task.pleaseEnterTarget'), trigger: 'blur' }, { validator: targetValidator, trigger: 'blur' }]
-}
-
-// 判断是否有前序扫描阶段启用（用于控制强制扫描开关的显隐）
-const hasPrePhaseEnabled = computed(() => {
-  return form.domainscanEnable || form.portscanEnable ||
-    form.portidentifyEnable || form.fingerprintEnable
-})
-
-const logWorkers = computed(() => {
-  const set = new Set()
-  taskLogs.value.forEach(log => { if (log.workerName) set.add(log.workerName) })
-  return Array.from(set).sort()
-})
-
-const filteredLogs = computed(() => {
-  const keyword = logSearchKeyword.value.toLowerCase()
-  return taskLogs.value.filter(log => {
-    if (logWorkerFilter.value && log.workerName !== logWorkerFilter.value) return false
-    if (logLevelFilter.value && log.level !== logLevelFilter.value) return false
-    if (keyword) {
-      const msg = (log.displayMessage || log.message || '').toLowerCase()
-      if (!msg.includes(keyword) && !(log.level || '').toLowerCase().includes(keyword)) return false
-    }
-    return true
-  })
-})
-
-const availableTools = computed(() => {
-  const tools = { nmap: false, masscan: false }
-  for (const w of workers.value) {
-    if (w.tools) {
-      if (w.tools.nmap) tools.nmap = true
-      if (w.tools.masscan) tools.masscan = true
-    }
+// Keep only names already seen in this panel. A filter can hide every row of
+// another worker, so deriving the options from the current page loses choices.
+const seenLogWorkers = ref(new Set())
+watch([currentLogTaskId, logError], ([, error], [previousId]) => {
+  if (error || currentLogTaskId.value !== previousId) seenLogWorkers.value.clear()
+}, { flush: 'sync' })
+watch(taskLogs, rows => {
+  for (const row of rows) {
+    if (typeof row.workerName === 'string' && row.workerName) seenLogWorkers.value.add(row.workerName)
   }
-  return tools
-})
+}, { flush: 'sync' })
+const logWorkers = computed(() => [...seenLogWorkers.value].sort())
 
-// 监听工具可用性，自动关闭不可用的功能
-watch(availableTools, (tools) => {
-  if (!tools.nmap && form.portidentifyEnable) {
-    form.portidentifyEnable = false
-  }
-  if (!tools.masscan && form.portscanTool === 'masscan') {
-    form.portscanTool = 'naabu'
-  }
-}, { immediate: true })
-
-function formatLogTime(timestamp) {
-  if (!timestamp) return ''
-  const match = timestamp.match(/(\d{2}:\d{2}:\d{2})/)
-  return match ? match[1] : timestamp
-}
-
-function parseLogMessage(log) {
-  let message = log.message || '', subTask = 'main'
-  const subMatch = message.match(/^\[Sub-(\d+)\]\s*/)
-  if (subMatch) { subTask = subMatch[1]; message = message.replace(subMatch[0], '') }
-  return { ...log, subTask, displayMessage: message }
-}
-
-onMounted(() => {
+onBeforeMount(() => {
+  if (listBlocked.value) return
+  syncLocation()
   loadData()
-  loadOrganizations()
-  loadWorkers()
+  if (filterOrg.value) openOrganizations(true)
   if (autoRefresh.value) startAutoRefresh()
   // 从新建任务页跳转回来时，Worker 拉取任务需要短暂时间，
   // 立即刷新只能看到 PENDING（等待执行）状态，延迟再刷新一次让状态更新为执行中
   if (route.query.created) {
-    setTimeout(() => loadData(), 2000)
-    // 清除 query 参数，避免刷新页面时重复触发延迟刷新
-    router.replace({ path: route.path, query: {} })
+    createdTimer = setTimeout(() => loadData(), 2000)
   }
 })
 
 onUnmounted(() => {
+  disposed = true
+  cancelListRead()
+  clearTimeout(createdTimer)
   stopAutoRefresh()
 })
 
@@ -665,402 +337,498 @@ function handleAutoRefreshChange(val) { val ? startAutoRefresh() : stopAutoRefre
 function startAutoRefresh() { stopAutoRefresh(); refreshTimer = setInterval(() => loadData(), 30000) }
 function stopAutoRefresh() { if (refreshTimer) { clearInterval(refreshTimer); refreshTimer = null } }
 
+function onArchiveViewChange() {
+  return applyFilters()
+}
+
+function clearListSnapshot() {
+  lastQuery = ''
+  lastSuccess.value = null
+  tableData.value = []
+  tagsUnavailable.value = false
+  allTags.value = []
+  selectedRows.value = []
+  pagination.total = 0
+  closeLogPanel()
+}
+
+function clearPrivateState() {
+  clearTimeout(createdTimer)
+  clearListSnapshot()
+  resetOrganizations()
+  forgetFilters()
+}
+
+watch([() => user.token, () => taskFilterScope(user), () => user.canAccess('/task')], () => {
+  cancelListRead()
+  clearPrivateState()
+  loading.value = false
+  listIssue.value = !user.token ? 'expired' : user.canAccess('/task') ? '' : 'denied'
+  if (listBlocked.value) stopAutoRefresh()
+  else {
+    syncLocation()
+    if (autoRefresh.value) startAutoRefresh()
+    loadData()
+  }
+}, { flush: 'sync' })
+
 async function loadData() {
+  if (disposed || listBlocked.value) return
+  cancelListRead()
+  const seq = listRequest
+  const controller = new AbortController()
+  activeListRead = controller
+  const timeout = setTimeout(() => controller.abort(), 15000)
   loading.value = true
   try {
-    const params = {
-      page: pagination.page,
-      pageSize: pagination.pageSize
+    const params = listParams.value
+    const query = JSON.stringify(params)
+    if (query !== lastQuery) {
+      clearListSnapshot()
+      listIssue.value = ''
     }
-    if (filterTags.value && filterTags.value.length > 0) {
-      params.tags = filterTags.value
+    const res = await getTaskList(params, controller.signal)
+    if (seq !== listRequest) return
+    if (controller.signal.aborted) throw new Error('Timed out')
+    if (!successfulResponse(res)) throw res?.code === 0 ? res.data : res
+    const offset = (params.page - 1) * params.pageSize
+    if (!Array.isArray(res.list) || !res.list.every(item => typeof item?.id === 'string' && item.id.trim() &&
+        (typeof item.archived !== 'boolean' || item.archived === params.archived)) ||
+      new Set(res.list.map(row => row.id)).size !== res.list.length ||
+      !Number.isSafeInteger(res.total) || res.total < 0 || res.list.length > params.pageSize ||
+      (res.list.length ? offset + res.list.length > res.total : res.total > offset)) throw new Error('Invalid task list')
+    if (params.page > 1 && !res.list.length) {
+      return changePage(Math.max(1, Math.ceil(res.total / pagination.pageSize)))
     }
-    const res = await getTaskList(params)
-    if (res.code === 0) {
-      tableData.value = res.list || []
-      pagination.total = res.total
-      // 收集所有标签
-      const tagSet = new Set()
-      res.list.forEach(task => {
-        if (task.tags && Array.isArray(task.tags)) {
-          task.tags.forEach(tag => tagSet.add(tag))
+    listIssue.value = ''
+    lastQuery = query
+    lastSuccess.value = new Date()
+    const selected = new Map(selectedRows.value.map(row => [row.id, row.status]))
+    // 只读行随每次读取整批替换。选择与变更确认单独维护，避免为深层摘要创建响应式代理。
+    tableData.value = res.list.map(item => markRaw(taskForDisplay(item)))
+    pagination.total = res.total
+    tagsUnavailable.value = !Array.isArray(res.availableTags) || !res.availableTags.every(tag => typeof tag === 'string' && tag.trim())
+    const choices = tagsUnavailable.value ? allTags.value : res.availableTags
+    allTags.value = [...new Set([...choices, ...filterTags.value])]
+    if (selected.size) {
+      await nextTick()
+      if (seq !== listRequest) return
+      for (const row of tableData.value) {
+        if (selected.get(row.id) === row.status && row.archived === archiveView.value && canArchiveTask(row)) {
+          table.value?.toggleRowSelection(row, true, true)
         }
-      })
-      allTags.value = Array.from(tagSet)
-    }
-  } finally { loading.value = false }
-}
-
-async function loadOrganizations() {
-  try {
-    const res = await request.post('/organization/list', { page: 1, pageSize: 100 })
-    const data = res.data || res
-    if (data.code === 0) organizations.value = (data.list || []).filter(org => org.status === 'enable')
-  } catch (e) { console.error('Failed to load organizations:', e) }
-}
-
-async function loadWorkers() {
-  try {
-    const res = await getWorkerList()
-    const data = res.data || res
-    if (data.code === 0) workers.value = (data.list || []).filter(w => w.status === 'running')
-  } catch (e) { console.error('Failed to load workers:', e) }
-}
-
-function getStatusType(status, row) {
-  const map = { CREATED: 'info', PENDING: 'warning', STARTED: 'primary', PAUSED: 'warning', SUCCESS: 'success', PARTIAL: 'success', COMPLETED: 'success', FAILURE: 'danger', STOPPED: 'info', REVOKED: 'info' }
-
-  // 如果有状态值，直接返回映射
-  if (status && map[status]) {
-    return map[status]
-  }
-
-  // 如果状态为空，根据进度推断状态类型
-  if (!status && row) {
-    if (row.progress >= 100 || (row.subTaskCount > 0 && row.subTaskDone >= row.subTaskCount)) {
-      return 'success'
-    }
-    if (row.progress > 0 || row.subTaskDone > 0) {
-      return 'primary'
-    }
-    return 'info'
-  }
-
-  return 'info'
-}
-
-// 获取定时任务来源标签
-function getCronSourceLabel(row) {
-  if (!row.isCron || !row.cronRule) return ''
-  // 根据任务名称或配置判断来源
-  if (row.name && row.name.includes('空间引擎')) return '空间引擎'
-  if (row.name && row.name.includes('(定时)')) return '定时扫描'
-  return '定时任务'
-}
-
-// 获取状态显示文本（简化状态显示，不按扫描模块显示）
-function getStatusText(row) {
-  const statusMap = {
-    CREATED: t('task.created'),
-    PENDING: t('task.pendingExec'),
-    STARTED: t('task.executing'),
-    PAUSED: t('task.paused'),
-    PARTIAL: t('task.completed'),
-    SUCCESS: t('task.completed'),
-    FAILURE: t('task.execFailed'),
-    STOPPED: t('task.stopped'),
-    REVOKED: t('task.revoked')
-  }
-
-  // 如果有状态值，直接返回映射
-  if (row?.status && statusMap[row.status]) {
-    return statusMap[row.status]
-  }
-
-  // 如果状态为空，根据进度推断状态
-  if (!row?.status) {
-    if (row?.progress >= 100 || (row?.subTaskCount > 0 && row?.subTaskDone >= row?.subTaskCount)) {
-      return t('task.completed')
-    }
-    if (row?.progress > 0 || row?.subTaskDone > 0) {
-      return t('task.executing')
-    }
-    return t('task.created')
-  }
-
-  return row?.status || t('task.unknown')
-}
-
-
-function resetForm() {
-  Object.assign(form, {
-    id: '', name: '', target: '', orgId: '', workers: [],
-    batchSize: 0,
-    // 子域名扫描
-    domainscanEnable: false, domainscanSubfinder: true, domainscanTimeout: 300, domainscanMaxEnumTime: 10,
-    domainscanThreads: 10, domainscanRateLimit: 0,
-    domainscanRemoveWildcard: true, domainscanResolveDNS: true, domainscanConcurrent: 50,
-    // 端口扫描
-    portscanEnable: true, portscanTool: 'naabu', portscanRate: 1000, ports: 'top100',
-    portThreshold: 50, scanType: 'c', portscanTargetTimeout: 60, portscanProbeTimeoutMs: 1000, skipHostDiscovery: false, portidentifyEnable: false, portidentifyTimeout: 60,
-    portidentifyArgs: '', fingerprintEnable: true, fingerprintTool: 'httpx', fingerprintIconHash: true,
-    fingerprintCustomEngine: false, fingerprintScreenshot: true, fingerprintCert: false,
-    fingerprintTimeout: 30, pocscanEnable: false, pocscanAutoScan: true,
-    pocscanAutomaticScan: true, pocscanCustomOnly: false, pocscanSeverity: ['critical', 'high', 'medium'],
-    pocscanTargetTimeout: 600
-  })
-}
-
-// 跳转到新建任务页面
-function goToCreateTask() {
-  router.push('/task/create')
-}
-
-// 跳转到模板管理页面
-function goToTemplateManage() {
-  router.push('/task/template')
-}
-
-// 跳转到编辑任务页面
-function goToEditTask(row) {
-  router.push({ path: '/task/create', query: { id: row.id } })
-}
-
-async function showCreateDialog() {
-  loadWorkers()
-  isEdit.value = false
-  resetForm()
-  // 加载用户上次保存的扫描配置
-  try {
-    const res = await getScanConfig()
-    if (res.code === 0 && res.config) {
-      const config = JSON.parse(res.config)
-      applyConfig(config)
-    }
-  } catch (e) { console.error('加载扫描配置失败:', e) }
-  activeTab.value = 'basic'
-  dialogVisible.value = true
-}
-
-// 应用配置到表单
-function applyConfig(config) {
-  Object.assign(form, {
-    batchSize: config.batchSize || 0,
-    // 子域名扫描
-    domainscanEnable: config.domainscan?.enable ?? false,
-    domainscanSubfinder: config.domainscan?.subfinder ?? true,
-    domainscanTimeout: config.domainscan?.timeout || 300,
-    domainscanMaxEnumTime: config.domainscan?.maxEnumerationTime || 10,
-    domainscanThreads: config.domainscan?.threads || 10,
-    domainscanRateLimit: config.domainscan?.rateLimit || 0,
-    domainscanAll: config.domainscan?.all ?? false,
-    domainscanRecursive: config.domainscan?.recursive ?? false,
-    domainscanRemoveWildcard: config.domainscan?.removeWildcard ?? true,
-    domainscanResolveDNS: config.domainscan?.resolveDNS ?? true,
-    domainscanConcurrent: config.domainscan?.concurrent || 50,
-    // 端口扫描
-    portscanEnable: config.portscan?.enable ?? true,
-    portscanTool: config.portscan?.tool || 'naabu',
-    portscanRate: config.portscan?.rate || 1000,
-    ports: config.portscan?.ports || 'top100',
-    portThreshold: config.portscan?.portThreshold || 50,
-    scanType: config.portscan?.scanType || 'c',
-    portscanTargetTimeout: config.portscan?.targetTimeout ?? config.portscan?.timeout ?? 60,
-    portscanProbeTimeoutMs: config.portscan?.probeTimeoutMs ?? 1000,
-    skipHostDiscovery: config.portscan?.skipHostDiscovery ?? false,
-    excludeCDN: config.portscan?.excludeCDN ?? false,
-    excludeHosts: config.portscan?.excludeHosts || '',
-    portidentifyEnable: config.portidentify?.enable ?? false,
-    portidentifyTool: config.portidentify?.tool || 'nmap',
-    portidentifyTimeout: config.portidentify?.timeout || 60,
-    portidentifyConcurrency: config.portidentify?.concurrency || 10,
-    portidentifyArgs: config.portidentify?.args || '',
-    portidentifyUDP: config.portidentify?.udp ?? false,
-    portidentifyFastMode: config.portidentify?.fastMode ?? false,
-    fingerprintEnable: config.fingerprint?.enable ?? true,
-    fingerprintTool: config.fingerprint?.tool || (config.fingerprint?.httpx ? 'httpx' : 'builtin'),
-    fingerprintIconHash: config.fingerprint?.iconHash ?? true,
-    fingerprintCustomEngine: config.fingerprint?.customEngine ?? false,
-    fingerprintScreenshot: config.fingerprint?.screenshot ?? true,
-    fingerprintCert: config.fingerprint?.cert ?? false,
-    fingerprintTimeout: config.fingerprint?.targetTimeout || 30,
-    pocscanEnable: config.pocscan?.enable ?? false,
-    pocscanAutoScan: config.pocscan?.autoScan ?? true,
-    pocscanAutomaticScan: config.pocscan?.automaticScan ?? true,
-    pocscanCustomOnly: config.pocscan?.customPocOnly ?? false,
-    pocscanSeverity: config.pocscan?.severity ? config.pocscan.severity.split(',') : ['critical', 'high', 'medium'],
-    pocscanTargetTimeout: config.pocscan?.targetTimeout || 600
-  })
-}
-
-function showDetail(row) {
-  router.push({ path: '/task/detail', query: { id: row.id } })
-}
-
-
-function buildConfig() {
-  return {
-    batchSize: form.batchSize,
-    domainscan: { enable: form.domainscanEnable, subfinder: form.domainscanSubfinder, timeout: form.domainscanTimeout, maxEnumerationTime: form.domainscanMaxEnumTime, threads: form.domainscanThreads, rateLimit: form.domainscanRateLimit, all: form.domainscanAll, recursive: form.domainscanRecursive, removeWildcard: form.domainscanRemoveWildcard, resolveDNS: form.domainscanResolveDNS, concurrent: form.domainscanConcurrent },
-    portscan: { enable: form.portscanEnable, tool: form.portscanTool, rate: form.portscanRate, ports: form.ports, portThreshold: form.portThreshold, scanType: form.scanType, targetTimeout: form.portscanTargetTimeout, probeTimeoutMs: form.portscanProbeTimeoutMs, skipHostDiscovery: form.skipHostDiscovery, excludeCDN: form.excludeCDN, excludeHosts: form.excludeHosts },
-    portidentify: { enable: form.portidentifyEnable, tool: form.portidentifyTool, timeout: form.portidentifyTimeout, concurrency: form.portidentifyConcurrency, args: form.portidentifyArgs, udp: form.portidentifyUDP, fastMode: form.portidentifyFastMode, forceScan: form.portidentifyForceScan && !form.portscanEnable },
-    fingerprint: { enable: form.fingerprintEnable, tool: form.fingerprintTool, iconHash: form.fingerprintIconHash, customEngine: form.fingerprintCustomEngine, screenshot: form.fingerprintScreenshot, cert: form.fingerprintCert, targetTimeout: form.fingerprintTimeout, forceScan: form.fingerprintForceScan && !form.portscanEnable && !form.portidentifyEnable },
-    pocscan: { enable: form.pocscanEnable, useNuclei: true, forceScan: form.pocscanForceScan && !hasPrePhaseEnabled.value, autoScan: form.pocscanAutoScan, automaticScan: form.pocscanAutomaticScan, customPocOnly: form.pocscanCustomOnly, severity: form.pocscanSeverity.join(','), targetTimeout: form.pocscanTargetTimeout }
-  }
-}
-
-// 扫描配置字段列表（用于监听变化自动保存）
-const scanConfigFields = [
-  'batchSize',
-  'domainscanEnable', 'domainscanSubfinder', 'domainscanTimeout', 'domainscanMaxEnumTime', 'domainscanThreads', 'domainscanRateLimit', 'domainscanAll', 'domainscanRecursive', 'domainscanRemoveWildcard', 'domainscanResolveDNS', 'domainscanConcurrent',
-  'portscanEnable', 'portscanTool', 'portscanRate', 'ports', 'portThreshold', 'scanType', 'portscanTargetTimeout', 'portscanProbeTimeoutMs', 'skipHostDiscovery', 'excludeCDN', 'excludeHosts',
-  'portidentifyEnable', 'portidentifyTool', 'portidentifyTimeout', 'portidentifyConcurrency', 'portidentifyArgs', 'portidentifyUDP', 'portidentifyFastMode', 'portidentifyForceScan',
-  'fingerprintEnable', 'fingerprintTool', 'fingerprintIconHash', 'fingerprintCustomEngine', 'fingerprintScreenshot', 'fingerprintCert', 'fingerprintTimeout', 'fingerprintForceScan',
-  'pocscanEnable', 'pocscanAutoScan', 'pocscanAutomaticScan', 'pocscanCustomOnly', 'pocscanSeverity', 'pocscanTargetTimeout', 'pocscanForceScan'
-]
-
-// 防抖保存配置
-let saveConfigTimer = null
-function debounceSaveConfig() {
-  if (saveConfigTimer) clearTimeout(saveConfigTimer)
-  saveConfigTimer = setTimeout(() => {
-    const config = buildConfig()
-    saveScanConfig({ config: JSON.stringify(config) }).catch(e => console.error('自动保存配置失败:', e))
-  }, 500)
-}
-
-// 监听扫描配置变化，自动保存（仅在新建任务对话框打开且非编辑模式时）
-watch(
-  () => scanConfigFields.map(f => form[f]),
-  () => {
-    if (dialogVisible.value && !isEdit.value) {
-      debounceSaveConfig()
-    }
-  },
-  { deep: true }
-)
-
-async function handleSubmit() {
-  await formRef.value.validate()
-  submitting.value = true
-  try {
-    const config = buildConfig()
-    const configStr = JSON.stringify(config)
-    const data = { name: form.name, target: form.target, orgId: form.orgId, workers: form.workers, config: configStr }
-    let res
-    if (isEdit.value) {
-      res = await updateTask({ id: form.id, ...data })
-    } else {
-      res = await createTask(data)
-    }
-    if (res.code === 0) {
-      ElMessage.success(isEdit.value ? t('task.taskUpdateSuccess') : t('task.taskCreateSuccess'))
-      dialogVisible.value = false
-      loadData()
-      // 新建任务后延迟再刷新一次，等待 Worker 拉取任务后状态从“等待执行”更新为“执行中”
-      if (!isEdit.value) {
-        setTimeout(() => loadData(), 2000)
       }
-    } else { ElMessage.error(res.msg) }
-  } finally { submitting.value = false }
+    }
+  } catch (error) {
+    if (seq !== listRequest) return
+    const issue = controller.signal.aborted ? 'timeout' : recordReadIssue(error)
+    // 列表接口的 404 不能当成某条记录已删除，也不能悄悄改用默认查询。
+    listIssue.value = issue === 'missing' ? 'failed' : issue
+    table.value?.clearSelection()
+    selectedRows.value = []
+    if (listBlocked.value) {
+      clearPrivateState()
+      stopAutoRefresh()
+    }
+  } finally {
+    clearTimeout(timeout)
+    if (seq === listRequest) {
+      activeListRead = undefined
+      loading.value = false
+    }
+  }
 }
 
-async function handleDelete(row) {
-  await ElMessageBox.confirm(t('task.confirmDeleteTask'), t('common.tip'), { type: 'warning' })
-  const res = await deleteTask({ id: row.id })
-  res.code === 0 ? (ElMessage.success(t('task.deleteSuccess')), loadData()) : ElMessage.error(res.msg)
+watch(filterOrg, id => { if (id) openOrganizations(true) })
+
+function openOrganizations(visible) {
+  if (!visible || listBlocked.value || loadingOrgs.value || organizations.value.length) return
+  return loadOrganizations()
+}
+
+usePageRefresh(async () => {
+  if (listBlocked.value) return
+  const logTaskId = currentLogTaskId.value
+  const reloadOrgs = filterOrg.value || organizations.value.length || loadingOrgs.value || orgsUnavailable.value
+  await Promise.all([loadData(), reloadOrgs && loadOrganizations()])
+  if (!disposed && logTaskId && currentLogTaskId.value === logTaskId) await refreshLogs()
+})
+
+function getLogProgressStatus(status) {
+  if (!status || status === 'PARTIAL') return 'warning'
+  if (isSuccessLikeTaskStatus(status)) return 'success'
+  return status === 'FAILURE' ? 'exception' : ''
+}
+
+function getStatusText(row) {
+  return taskStatusText(row?.status, t)
+}
+
+function goToCreateTask() {
+  if (listReadOnly.value || !user.canAccess(taskCreationPaths.task)) return
+  router.push({ path: taskCreationPaths.task, query: listQuery.value })
+}
+
+function goToEditTask(row) {
+  if (listReadOnly.value || !canEditTask(row, user)) return
+  router.push(taskEditLocation(row.id, listQuery.value))
+}
+
+function showDetail(row, event, control) {
+  leaving = event?.detail === 0 ? taskFocusOrigin(user, listQuery.value, row.id, control) : null
+  router.push({ path: '/task/detail', query: { id: row.id, from: 'records', ...listQuery.value } })
 }
 
 function handleSelectionChange(rows) { selectedRows.value = rows }
 
-async function handleBatchDelete() {
-  if (selectedRows.value.length === 0) return
-  await ElMessageBox.confirm(t('task.confirmBatchDelete', { count: selectedRows.value.length }), t('common.tip'), { type: 'warning' })
-  const res = await batchDeleteTask({ ids: selectedRows.value.map(row => row.id) })
-  res.code === 0 ? (ElMessage.success(t('task.deleteSuccess')), selectedRows.value = [], loadData()) : ElMessage.error(res.msg)
+function handleArchive(rows) {
+  const view = archiveView.value
+  const snapshot = lastSuccess.value
+  const current = () => user.isAdmin && !disposed && !listReadOnly.value && lastSuccess.value === snapshot && archiveView.value === view &&
+    rows.every(row => tableData.value.some(item =>
+      canArchiveTask(item) && item.id === row.id && item.status === row.status && item.archived === view))
+  if (!current()) return
+  return changeArchive(rows, current, loadData)
 }
 
 async function handleRetry(row) {
-  await ElMessageBox.confirm(t('task.confirmRetry'), t('common.tip'), { type: 'warning' })
+  if (!await confirmTaskChange(row, 'task.confirmRetry')) return
   const res = await retryTask({ id: row.id })
-  if (res.code === 0) {
-    ElMessage.success(res.msg || t('task.newTaskCreated'))
-    loadData()
-  } else {
-    ElMessage.error(res.msg)
-  }
+  if (!disposed) return showRetryResult(res)
 }
 
-async function handleStart(row) {
-  const res = await startTask({ id: row.id })
-  if (res.code === 0) {
-    ElMessage.success(t('task.taskStarted'))
-    loadData()
+// 弹窗在页面变更或刷新期间可能仍打开。仅当前快照中的原记录可以继续提交。
+function canStillChange(row) {
+  return user.isAdmin && !disposed && !listReadOnly.value && !!row?.status && row.archived === false &&
+    !archiveView.value && tableData.value.includes(row)
+}
+
+function submitChange(row, expectedStatus, send, confirmed) {
+  if (!canStillChange(row) || row.status !== expectedStatus) return
+  const session = user.loginRevision
+  const current = () => !disposed && user.isAdmin && session === user.loginRevision &&
+    !listBlocked.value && tableData.value.some(item => item.id === row.id)
+  return submitOnce(row.id, send, current, confirmed)
+}
+
+function handleStart(row) {
+  return submitChange(row, 'CREATED', startTask, async () => {
+    feedback.success(t('task.taskStarted'))
+    const refresh = loadData()
     // 延迟再刷新一次，等待 Worker 拉取任务后状态更新
     setTimeout(() => loadData(), 2000)
-  } else {
-    ElMessage.error(res.msg)
-  }
+    await refresh
+  })
+}
+
+async function confirmTaskChange(row, label) {
+  if (!canStillChange(row)) return false
+  const session = user.loginRevision
+  const query = lastQuery
+  try {
+    await ElMessageBox.confirm(t(label), t('common.tip'), { type: 'warning' })
+  } catch { return false }
+  if (disposed || session !== user.loginRevision) return false
+  const current = tableData.value.find(item => item.id === row.id)
+  // Retry creates a new record. A replacement snapshot needs a fresh confirmation.
+  if (lastQuery === query && canStillChange(current) && sameTaskState(row, current) &&
+      (label !== 'task.confirmRetry' || current === row)) return true
+  feedback.warning(t('task.interruptionSkipped'))
+  return false
 }
 
 async function handlePause(row) {
-  await ElMessageBox.confirm(t('task.confirmPause'), t('common.tip'), { type: 'warning' })
+  if (!await confirmTaskChange(row, 'task.confirmPause')) return
   const res = await pauseTask({ id: row.id })
-  res.code === 0 ? (ElMessage.success(t('task.taskPaused')), loadData()) : ElMessage.error(res.msg)
+  if (res.code === 0) {
+    feedback.success(t('task.taskPaused'))
+    loadData()
+  } else {
+    feedback.error(res.msg || t('common.operationFailed'))
+  }
 }
 
-async function handleResume(row) {
-  const res = await resumeTask({ id: row.id })
-  res.code === 0 ? (ElMessage.success(t('task.taskResumed')), loadData()) : ElMessage.error(res.msg)
+function handleResume(row) {
+  return submitChange(row, 'PAUSED', resumeTask, () => {
+    feedback.success(t('task.taskResumed'))
+    return loadData()
+  })
 }
 
 async function handleStop(row) {
-  await ElMessageBox.confirm(t('task.confirmStop'), t('common.tip'), { type: 'warning' })
+  if (!await confirmTaskChange(row, 'task.confirmStop')) return
   const res = await stopTask({ id: row.id })
-  res.code === 0 ? (ElMessage.success(t('task.taskStopped')), loadData()) : ElMessage.error(res.msg)
+  if (res.code === 0) {
+    feedback.success(t('task.taskStopped'))
+    loadData()
+  } else {
+    feedback.error(res.msg || t('common.operationFailed'))
+  }
 }
 
-function viewReport(row) { router.push({ path: '/report', query: { taskId: row.id } }) }
+function viewReport(row) {
+  router.push({ path: '/report', query: { taskId: row.id, from: 'records', ...listQuery.value } })
+}
 
-async function showLogs(row) {
+async function showLogs(row, trigger) {
+  logTrigger = trigger
   currentLogTaskId.value = row.taskId
   currentLogTask.value = { ...row }
-  taskLogs.value = []
+  resetLogs()
   taskLogPanelVisible.value = true
-  logLoading.value = false
-  // 打开日志对话框时自动刷新一次（纯手动刷新模式，不再自动轮询/SSE）
   await refreshLogs()
 }
 
 async function refreshLogs() {
-  if (!currentLogTaskId.value) return
-  logLoading.value = true
-  try {
-    const task = tableData.value.find(t => t.id === currentLogTask.value?.id)
-    if (task) currentLogTask.value = { ...task }
-    const res = await getTaskLogs({ taskId: currentLogTaskId.value, limit: 500, includeDebug: logIncludeDebug.value })
-    if (res.code === 0) {
-      // 每次刷新都是完整请求，直接替换日志列表（不再使用 logIdSet 去重）
-      taskLogs.value = (res.list || []).map(log => parseLogMessage(log))
-      taskLogs.value.sort((a, b) => (a.timestamp || '').localeCompare(b.timestamp || ''))
-      scrollToBottom()
-    }
-  } catch (err) { console.error('Failed to load task logs:', err) }
-  finally {
-    logLoading.value = false
-  }
-}
-
-function scrollToBottom() {
-  setTimeout(() => { if (logContainerRef.value) logContainerRef.value.scrollTop = logContainerRef.value.scrollHeight }, 100)
+  const task = tableData.value.find(t => t.id === currentLogTask.value?.id && t.taskId === currentLogTaskId.value)
+  if (task) currentLogTask.value = { ...task }
+  await loadTaskLogs()
 }
 
 function closeLogPanel() {
+  const trigger = logTrigger
+  logTrigger = null
   taskLogPanelVisible.value = false
   currentLogTaskId.value = ''
   currentLogTask.value = null
-  taskLogs.value = []
-  logWorkerFilter.value = ''
-  logLevelFilter.value = ''
-  logLoading.value = false
+  resetLogs()
+  if (trigger) nextTick(() => {
+    if (!taskLogPanelVisible.value && trigger.isConnected) trigger.focus({ preventScroll: true })
+  })
 }
 </script>
 
 <style lang="scss" scoped>
 .task-page {
-  .action-card {
-    margin-bottom: 20px;
+
+  .page-actions,
+  .table-toolbar,
+  .selection-bar,
+  .filter-hints,
+  .refresh-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+    min-width: 0;
+
+    .el-button {
+      margin-left: 0;
+    }
+  }
+
+  .table-card { container: task-list / inline-size; }
+  .list-loading {
+    height: clamp(260px, 55dvh, 520px);
+    color: var(--ui-muted);
+    font-size: 13px;
+    line-height: 40px;
+    background: repeating-linear-gradient(var(--ui-soft) 0 30px, transparent 30px 54px) 0 40px / 100% 100% no-repeat;
+  }
+  .record-name {
+    appearance: none;
+    background: none;
+    border: none;
+    padding: 0;
+    color: var(--ui-text);
+    font: inherit;
+    font-weight: 550;
+    text-align: start;
+    overflow-wrap: anywhere;
+    cursor: pointer;
+    &:hover, &:focus-visible { color: var(--el-color-primary); text-decoration: underline; }
+    &:focus-visible { outline-offset: -1px; }
+  }
+  .record-filters {
+    display: grid;
+    grid-template-columns: minmax(200px, 1.6fr) repeat(3, minmax(140px, 1fr)) auto;
+    gap: 10px;
+    margin-bottom: var(--ui-gap);
+    > * { min-width: 0; }
+    :deep(.el-input-group__append) { padding-inline: 14px; color: var(--ui-text); }
+    :deep(.el-input-group__append .el-button) { margin-inline: -14px; padding-inline: 14px; }
+  }
+  .filter-hints {
+    margin: -6px 0 12px;
+    font-size: 13px;
+    color: var(--ui-muted);
+  }
+  .selection-bar {
+    background: var(--el-color-primary-light-9);
+    padding: 8px 12px;
+    border-radius: var(--el-border-radius-base);
+    margin-bottom: 8px;
+    font-size: 13px;
+    :last-child { margin-left: auto; }
+  }
+  @container task-list (max-width: 810px) {
+    .record-filters {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      .record-search { grid-column: span 2; }
+      .filter-reset { grid-row: 1; grid-column: 3; }
+    }
+  }
+  @container task-list (max-width: 570px) {
+    .record-filters {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px;
+      .filter-reset { grid-row: auto; grid-column: auto; }
+    }
+  }
+  .task-read-issue { margin-bottom: var(--ui-gap); }
+  .last-read { color: var(--ui-muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+  .assessment-label { display: none; }
+  :deep(.row-assessment .assessment-note) { margin: 0; font-size: 13px; color: var(--ui-text); }
+  .row-target {
+    font-size: 13px;
+    color: var(--ui-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .record-name:focus-visible ~ .row-target { white-space: normal; overflow-wrap: anywhere; }
+  .task-times {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 0 12px;
+    font-size: 13px;
+    line-height: 1.7;
+    font-variant-numeric: tabular-nums;
+    span { color: var(--ui-muted); }
+  }
+  .record-progress {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--ui-text);
+    margin-top: 6px;
+    font-size: 13px;
+    line-height: 1.2;
+    &::before {
+      content: '';
+      flex: 1;
+      height: 5px;
+      min-width: 24px;
+      border-radius: 4px;
+      background: linear-gradient(to right, var(--bar, var(--ui-ink)) var(--progress), var(--el-fill-color-darker) var(--progress));
+    }
+    &.is-warning { --bar: var(--el-color-warning); }
+  }
+  .task-status {
+    max-width: 100%;
+    height: auto;
+    padding-block: 4px;
+    :deep(.el-tag__content) { white-space: normal; line-height: 1.4; }
+    --el-tag-border-color: transparent;
+    --el-tag-text-color: color-mix(in srgb, var(--el-tag-hover-color), var(--ui-text) 35%);
+
+    &.el-tag--success { --el-tag-hover-color: #109766; }
+  }
+
+  .table-toolbar { margin-bottom: 14px; }
+
+  .refresh-actions {
+    gap: 16px;
+    margin-left: auto;
+
+    :deep(.el-switch__label) {
+      font-weight: 400;
+      color: var(--ui-muted);
+    }
+  }
+
+  :deep(.task-row-actions .cell) {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px 12px;
+
+    .row-link {
+      background: none;
+      border: none;
+      padding: 0;
+      font: inherit;
+      font-size: 13px;
+      line-height: 1.6;
+      color: var(--ui-text);
+      cursor: pointer;
+      &.detail-link { color: var(--ui-ink); }
+      &:enabled:hover, &:focus-visible { text-decoration: underline; }
+      &:disabled { opacity: .5; cursor: not-allowed; }
+    }
+  }
+
+  // 窄屏复用表格中的选择框，避免切换分辨率时丢失选择。
+  @container task-list (max-width: 938px) {
+    .last-read { font-size: 12px; }
+    .assessment-label { display: block; font-size: 12px; color: var(--ui-muted); }
+    :deep(.el-table), :deep(.el-table .el-scrollbar__wrap) { max-height: none !important; }
+    :deep(.el-table .el-scrollbar__view),
+    :deep(.el-table__body), :deep(.el-table__header),
+    :deep(.el-table__empty-block) { width: 100% !important; }
+    :deep(.el-table colgroup), :deep(.el-table__header th:not(.row-check)) { display: none; }
+    :deep(.el-table__header .row-check .cell) {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      &::after { content: var(--select-label); }
+    }
+    :deep(.el-table__body), :deep(.el-table__body tbody) { display: block; }
+    :deep(.el-table__row) {
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr);
+      gap: 10px;
+      align-items: baseline;
+      padding: 16px 12px;
+      border-bottom: 1px solid var(--ui-border);
+    }
+    :deep(.el-table .el-table__row td.el-table__cell) {
+      display: block;
+      grid-column: 1 / -1;
+      border: none;
+      min-width: 0;
+      padding: 0;
+      .cell { padding: 0; overflow-wrap: anywhere; }
+      &.row-check { grid-column: 1; }
+      &.row-name { grid-column: 2; }
+    }
+    .task-times { grid-template-columns: auto auto; justify-content: space-between; gap: 0 6px; font-size: 12px; }
+    .task-status { float: left; margin-right: 14px; }
+    .task-status + .record-progress { margin-top: 3px; }
+  }
+
+  @container task-list (min-width: 650px) and (max-width: 938px) {
+    :deep(.el-table__row) {
+      grid-template-columns: auto minmax(0, 1fr) 240px;
+      align-items: center;
+      column-gap: 16px;
+    }
+    :deep(.el-table .el-table__row td.el-table__cell) {
+      &.row-check { grid-area: 1 / 1; }
+      &.row-name { grid-area: 1 / 2; }
+      &.row-state { grid-area: 1 / 3; }
+      &.row-times { grid-area: 2 / 2; }
+      &.row-assessment { grid-area: 2 / 3; }
+      &.task-row-actions { grid-area: 3 / 2 / 4 / 4; }
+    }
+    .task-times { justify-content: start; column-gap: 14px; }
   }
 
   .pagination {
-    margin-top: 20px;
+    margin-top: var(--ui-gap);
     justify-content: flex-end;
   }
 
-  .form-hint {
-    margin-left: 10px;
-    color: var(--el-text-color-secondary);
-    font-size: 12px;
+  @media (max-width: 767px) {
+    :deep(.page-label p) { display: none; }
+    .last-read { flex-basis: 100%; order: 1; }
+    .refresh-actions { flex-basis: 100%; justify-content: space-between; gap: 8px; }
+    .pagination { justify-content: center; }
+  }
+
+  @media (max-width: 380px) {
+    .refresh-actions .el-switch { flex: 1 1 120px; min-width: 0; height: auto; }
+    .refresh-actions :deep(.el-switch__label) { height: auto; line-height: 1.4; white-space: normal; }
   }
 
   .sub-task-info {
@@ -1069,61 +837,34 @@ function closeLogPanel() {
     margin-top: 2px;
   }
 
-  .tool-tip {
-    color: var(--el-color-danger);
-    font-size: 12px;
-  }
-
-  .progress-hint {
-    color: var(--el-text-color-secondary);
-    font-size: 12px;
-  }
 }
+.stop-label { color: var(--el-color-danger); }
 
-.task-dialog {
-  :deep(.el-dialog__body) {
-    padding: 10px 20px 0;
-  }
-}
-
-.task-tabs {
-  :deep(.el-tabs__header) {
-    margin-bottom: 15px;
-  }
-
-  :deep(.el-tabs__item) {
-    font-size: 14px;
-  }
-}
-
-.tab-form {
-  min-height: 320px;
-  padding: 10px 0;
-}
-
-.dialog-footer {
-  padding-top: 10px;
-  border-top: 1px solid var(--el-border-color-lighter);
-}
-
-/* ========== 任务日志内联面板 ========== */
-.task-log-panel-card {
-  transition: all 0.3s ease;
-  border-top: 2px solid var(--el-color-primary) !important;
-  margin-bottom: 20px;
+.task-page :deep(.task-log-panel-card .el-drawer__body) {
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  > :not(.log-container) { flex: none; }
 }
 
 .log-panel-header {
   display: flex;
+  width: 100%;
+  min-width: 0;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  flex-wrap: wrap;
-  margin-bottom: 8px;
+  .el-button { flex: none; }
 }
 
 .log-panel-title {
   display: flex;
+  min-width: 0;
+  max-height: 18dvh;
+  overflow-y: auto;
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
   align-items: center;
   gap: 8px;
   font-size: 15px;
@@ -1132,101 +873,18 @@ function closeLogPanel() {
 }
 
 .log-panel-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.log-panel-footer {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  padding-top: 8px;
-  border-top: 1px solid var(--el-border-color-lighter);
-  margin-top: 8px;
-}
-
-.log-count-badge {
-  font-size: 12px;
-  color: var(--el-text-color-secondary);
-  white-space: nowrap;
+  margin-bottom: 10px;
 }
 
 .log-container {
-  max-height: 450px;
-  overflow-y: auto;
-  background-color: var(--code-bg);
-  border-radius: 4px;
-  padding: 10px;
-  font-family: 'Consolas', 'Monaco', monospace;
-  font-size: 12px;
-  line-height: 1.6;
+  flex: 1;
+  min-height: 120px;
 }
 
-.log-empty {
-  color: var(--el-text-color-secondary);
-  text-align: center;
-  padding: 20px;
-}
-
-.log-entry {
-  padding: 2px 0;
-  white-space: pre-wrap;
-  word-break: break-all;
-}
-
-.log-time {
-  color: var(--el-color-success);
-  margin-right: 8px;
-  font-size: 11px;
-}
-
-.log-level {
-  font-weight: bold;
-  margin-right: 6px;
-  min-width: 45px;
-  display: inline-block;
-  font-size: 11px;
-}
-
-.log-worker {
-  color: var(--el-color-primary);
-  margin-right: 6px;
-  font-size: 11px;
-}
-
-.log-message {
-  color: var(--el-text-color-primary);
-}
-
-.log-debug .log-level {
-  color: var(--el-text-color-secondary);
-}
-
-.log-info .log-level {
-  color: var(--el-color-info);
-}
-
-.log-warn .log-level,
-.log-warning .log-level {
-  color: var(--el-color-warning);
-}
-
-.log-error .log-level {
-  color: var(--el-color-danger);
-}
-
-.config-section {
-  margin-top: 15px;
-
-  h4 {
-    color: var(--el-text-color-primary);
-    font-weight: 500;
-  }
-}
-
-.config-detail {
+.log-panel-footer {
+  justify-content: flex-end;
+  flex-wrap: wrap;
   margin-top: 10px;
 }
+
 </style>

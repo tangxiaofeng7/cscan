@@ -45,8 +45,11 @@ func (l *TaskQuickCreateLogic) TaskQuickCreate(req *types.TaskQuickCreateReq) (*
 	if strings.TrimSpace(req.Targets) == "" {
 		return &types.TaskQuickCreateResp{Code: 400, Msg: "扫描目标不能为空"}, nil
 	}
-	if errs := common.ValidateTargets(req.Targets); len(errs) > 0 {
+	if errs := common.ValidateTargetsPolicy(req.Targets, common.PolicyFromConfig(l.svcCtx.Config.ScanPolicy)); len(errs) > 0 {
 		return &types.TaskQuickCreateResp{Code: 400, Msg: common.FormatValidationErrors(errs)}, nil
+	}
+	if refusal := targetScopeRefusal(l.ctx, l.svcCtx, req.Targets); refusal != "" {
+		return &types.TaskQuickCreateResp{Code: 400, Msg: refusal}, nil
 	}
 	mode := req.Mode
 	if mode != "full" {
@@ -100,8 +103,9 @@ func (l *TaskQuickCreateLogic) TaskQuickCreate(req *types.TaskQuickCreateReq) (*
 	taskModel := l.svcCtx.GetMainTaskModel()
 	if err := taskModel.Insert(l.ctx, task); err != nil {
 		l.Logger.Errorf("TaskQuickCreate: insert failed, taskId=%s, error=%v", taskId, err)
-		return &types.TaskQuickCreateResp{Code: 500, Msg: "创建任务失败: " + err.Error()}, nil
+		return &types.TaskQuickCreateResp{Code: 500, Msg: "无法确认任务创建结果"}, nil
 	}
+	InvalidateDashboardSummary(l.svcCtx)
 
 	// 任务创建即登记顶层目标（pending），资产空间搜索立即可见
 	l.svcCtx.GetAssetTargetMetaModel().RegisterScanTargets(l.ctx, utils.SplitTargetTokens(req.Targets), "pending")
@@ -111,10 +115,10 @@ func (l *TaskQuickCreateLogic) TaskQuickCreate(req *types.TaskQuickCreateReq) (*
 	builder := common.NewTaskBuilder(l.ctx, l.svcCtx)
 	if _, err := builder.BuildAndPushSubTasks(task, taskConfig); err != nil {
 		l.Logger.Errorf("TaskQuickCreate: failed to start task %s: %v", taskId, err)
-		// 任务已创建但未启动，返回明确的部分成功状态码供前端提示用户
+		// 已创建的记录可能仍在排队，不能据此建议再次提交。
 		return &types.TaskQuickCreateResp{
 			Code:             501,
-			Msg:              fmt.Sprintf("任务已创建但启动失败，请在任务列表手动启动: %v", err),
+			Msg:              "任务已创建，启动结果未确认。任务可能已排队，请勿重复提交。",
 			TaskId:           task.Id.Hex(),
 			RecommendedType:  recType,
 			Mode:             mode,

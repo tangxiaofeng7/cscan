@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"regexp"
-	"strconv"
+	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -17,11 +19,14 @@ import (
 	"cscan/internal/model"
 	"cscan/internal/scheduler"
 	"cscan/pkg/utils"
+	"cscan/pkg/xerr"
 
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 	"github.com/zeromicro/go-zero/core/logx"
 	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/bson/primitive"
+	"go.mongodb.org/mongo-driver/mongo"
 )
 
 type MainTaskListLogic struct {
@@ -54,25 +59,74 @@ func NewMainTaskListLogic(ctx context.Context, svcCtx *svc.ServiceContext) *Main
 	}
 }
 
+// 列表筛选、状态来源和工作台统计共用原始状态集合。历史 COMPLETED 是已有记录。
+var recordedMainTaskStatuses = []string{
+	model.TaskStatusCreated, model.TaskStatusPending, model.TaskStatusStarted,
+	model.TaskStatusPaused, model.TaskStatusSuccess, model.TaskStatusPartial,
+	model.TaskStatusFailure, model.TaskStatusRevoked, model.TaskStatusStopped,
+	model.TaskStatusLegacyCompleted,
+}
+
+// mainTaskDisplayStatus 保留历史响应的 status 值。进度推断只用于显示，不能作为成功凭据。
+func mainTaskDisplayStatus(t *model.MainTask) (status, source string) {
+	if t.Status != "" {
+		if slices.Contains(recordedMainTaskStatuses, t.Status) {
+			return t.Status, "recorded"
+		}
+		return t.Status, "unknown"
+	}
+	if t.Progress >= 100 || (t.SubTaskCount > 0 && t.SubTaskDone >= t.SubTaskCount) {
+		return model.TaskStatusSuccess, "inferred"
+	}
+	if t.Progress > 0 || t.SubTaskDone > 0 {
+		return model.TaskStatusStarted, "inferred"
+	}
+	return model.TaskStatusCreated, "inferred"
+}
+
 func (l *MainTaskListLogic) MainTaskList(req *types.MainTaskListReq) (resp *types.MainTaskListResp, err error) {
 	// 设置查询超时
 	ctx, cancel := context.WithTimeout(l.ctx, 10*time.Second)
 	defer cancel()
 
 	// 构建查询条件
-	filter := bson.M{}
+	filter := bson.M{"archived": bson.M{"$ne": true}}
+	if req.Archived {
+		filter["archived"] = true
+	}
 	if req.Name != "" {
 		// 修复 M-18：转义用户输入中的正则元字符，防止 ReDoS 和意外匹配
 		filter["name"] = bson.M{"$regex": regexp.QuoteMeta(req.Name), "$options": "i"}
 	}
-	if req.Status != "" {
+	if req.Status == "UNVERIFIED" {
+		// $nin 同时包含字段缺失、空值与未识别枚举，不使用进度推断后的值。
+		filter["status"] = bson.M{"$nin": recordedMainTaskStatuses}
+	} else if req.Status != "" {
 		filter["status"] = req.Status
+	}
+	if req.OrgId != "" {
+		filter["org_id"] = req.OrgId
+	}
+	filter = constrainTokenRows(ctx, filter)
+	taskModel := l.svcCtx.GetMainTaskModel()
+
+	// 保留名称、组织和状态条件，标签候选独立于当前页和已选标签。
+	var availableTags []string
+	values, tagErr := taskModel.Collection().Distinct(ctx, "tags", filter)
+	if tagErr == nil {
+		availableTags = make([]string, 0, len(values))
+		for _, value := range values {
+			if tag, ok := value.(string); ok && strings.TrimSpace(tag) != "" {
+				availableTags = append(availableTags, tag)
+			}
+		}
+		sort.Strings(availableTags)
+	} else {
+		l.Logger.Errorf("MainTaskList: tag options unavailable: %T", tagErr)
 	}
 	if len(req.Tags) > 0 {
 		filter["tags"] = bson.M{"$in": req.Tags}
 	}
-
-	taskModel := l.svcCtx.GetMainTaskModel()
 
 	// 查询总数
 	total, err := taskModel.Count(ctx, filter)
@@ -83,7 +137,7 @@ func (l *MainTaskListLogic) MainTaskList(req *types.MainTaskListReq) (resp *type
 	page, pageSize := model.NormalizePage(req.Page, req.PageSize)
 
 	// 查询列表
-	tasks, err := taskModel.Find(ctx, filter, page, pageSize)
+	tasks, err := taskModel.FindRecordPage(ctx, filter, page, pageSize)
 	if err != nil {
 		return &types.MainTaskListResp{Code: 500, Msg: "查询失败"}, nil
 	}
@@ -126,18 +180,7 @@ func (l *MainTaskListLogic) MainTaskList(req *types.MainTaskListReq) (resp *type
 		progress := t.Progress
 		currentPhase := t.CurrentPhase
 		subTaskDone := t.SubTaskDone
-		status := t.Status
-
-		// 如果状态为空，根据进度推断状态（兼容旧数据）
-		if status == "" {
-			if progress >= 100 || (t.SubTaskCount > 0 && subTaskDone >= t.SubTaskCount) {
-				status = "SUCCESS"
-			} else if progress > 0 || subTaskDone > 0 {
-				status = "STARTED"
-			} else {
-				status = "CREATED"
-			}
-		}
+		status, statusSource := mainTaskDisplayStatus(&t)
 
 		// 如果任务正在执行中或等待执行，尝试从Redis获取实时进度和当前阶段
 		if (status == "STARTED" || status == "PENDING") && l.svcCtx.RedisClient != nil {
@@ -179,6 +222,9 @@ func (l *MainTaskListLogic) MainTaskList(req *types.MainTaskListReq) (resp *type
 		}
 
 		list = append(list, types.MainTask{
+			Archivable:   canArchiveTask(&t),
+			Archived:     t.Archived,
+			OrgId:        t.OrgId,
 			Id:           t.Id.Hex(),
 			TaskId:       t.TaskId, // UUID，用于日志查询
 			Name:         t.Name,
@@ -188,6 +234,7 @@ func (l *MainTaskListLogic) MainTaskList(req *types.MainTaskListReq) (resp *type
 			ProfileName:  t.ProfileName,
 			Tags:         t.Tags,
 			Status:       status,
+			StatusSource: statusSource,
 			CurrentPhase: currentPhase,
 			Progress:     progress,
 			Result:       t.Result,
@@ -203,10 +250,11 @@ func (l *MainTaskListLogic) MainTaskList(req *types.MainTaskListReq) (resp *type
 	}
 
 	return &types.MainTaskListResp{
-		Code:  0,
-		Msg:   "success",
-		Total: int(total),
-		List:  list,
+		Code:          0,
+		Msg:           "success",
+		Total:         int(total),
+		List:          list,
+		AvailableTags: availableTags,
 	}, nil
 }
 
@@ -226,8 +274,8 @@ func NewMainTaskDetailLogic(ctx context.Context, svcCtx *svc.ServiceContext) *Ma
 
 // MainTaskDetail 按 id 查询单个任务详情，复用列表的状态推断与实时进度逻辑。
 func (l *MainTaskDetailLogic) MainTaskDetail(req *types.MainTaskDetailReq) (*types.MainTaskDetailResp, error) {
-	if req.Id == "" {
-		return &types.MainTaskDetailResp{Code: 400, Msg: "id不能为空"}, nil
+	if _, err := primitive.ObjectIDFromHex(req.Id); err != nil {
+		return &types.MainTaskDetailResp{Code: 400, Msg: "任务编号格式错误"}, nil
 	}
 
 	ctx, cancel := context.WithTimeout(l.ctx, 10*time.Second)
@@ -235,10 +283,10 @@ func (l *MainTaskDetailLogic) MainTaskDetail(req *types.MainTaskDetailReq) (*typ
 
 	task, err := l.svcCtx.GetMainTaskModel().FindById(ctx, req.Id)
 	if err != nil {
-		l.Logger.Errorf("MainTaskDetail: query failed, id=%s, err=%v", req.Id, err)
+		l.Logger.Errorf("MainTaskDetail: query failed: %T", err)
 		return &types.MainTaskDetailResp{Code: 500, Msg: "查询失败"}, nil
 	}
-	if task == nil {
+	if task == nil || !tokenAllowsRow(ctx, task.OrgId) {
 		return &types.MainTaskDetailResp{Code: 404, Msg: "任务不存在"}, nil
 	}
 
@@ -246,18 +294,7 @@ func (l *MainTaskDetailLogic) MainTaskDetail(req *types.MainTaskDetailReq) (*typ
 	progress := t.Progress
 	currentPhase := t.CurrentPhase
 	subTaskDone := t.SubTaskDone
-	status := t.Status
-
-	// 状态为空时按进度推断（兼容旧数据）
-	if status == "" {
-		if progress >= 100 || (t.SubTaskCount > 0 && subTaskDone >= t.SubTaskCount) {
-			status = "SUCCESS"
-		} else if progress > 0 || subTaskDone > 0 {
-			status = "STARTED"
-		} else {
-			status = "CREATED"
-		}
-	}
+	status, statusSource := mainTaskDisplayStatus(&t)
 
 	// 执行中/等待中：从 Redis 取实时 currentPhase 并按子任务重算进度
 	if (status == "STARTED" || status == "PENDING") && l.svcCtx.RedisClient != nil {
@@ -298,6 +335,9 @@ func (l *MainTaskDetailLogic) MainTaskDetail(req *types.MainTaskDetailReq) (*typ
 		Code: 0,
 		Msg:  "success",
 		Data: types.MainTask{
+			Archivable:   canArchiveTask(&t),
+			Archived:     t.Archived,
+			OrgId:        t.OrgId,
 			Id:           t.Id.Hex(),
 			TaskId:       t.TaskId,
 			Name:         t.Name,
@@ -307,6 +347,7 @@ func (l *MainTaskDetailLogic) MainTaskDetail(req *types.MainTaskDetailReq) (*typ
 			ProfileName:  t.ProfileName,
 			Tags:         t.Tags,
 			Status:       status,
+			StatusSource: statusSource,
 			CurrentPhase: currentPhase,
 			Progress:     progress,
 			Result:       t.Result,
@@ -318,6 +359,9 @@ func (l *MainTaskDetailLogic) MainTaskDetail(req *types.MainTaskDetailReq) (*typ
 			SubTaskCount: t.SubTaskCount,
 			SubTaskDone:  subTaskDone,
 			ScanSummary:  t.ScanSummary,
+
+			DraftRevision:  &t.DraftRevision,
+			ArchiveHistory: taskArchiveHistory(&t),
 		},
 	}, nil
 }
@@ -336,82 +380,150 @@ func NewMainTaskCreateLogic(ctx context.Context, svcCtx *svc.ServiceContext) *Ma
 	}
 }
 
+func (l *MainTaskCreateLogic) validateDraftMetadata(req *types.MainTaskCreateReq) *types.BaseRespWithId {
+	if failure := l.validateDraftName(req); failure != nil {
+		return failure
+	}
+	if failure := l.validateOrgIdFormat(req.OrgId); failure != nil {
+		return failure
+	}
+	return l.validateOrgId(req.OrgId)
+}
+
+func (l *MainTaskCreateLogic) validateDraftName(req *types.MainTaskCreateReq) *types.BaseRespWithId {
+	if strings.TrimSpace(req.Name) == "" {
+		return &types.BaseRespWithId{Code: 400, Msg: "任务名称不能为空"}
+	}
+	return nil
+}
+
+// validateOrgId 核对组织存在且启用；未指定组织或格式非法时先由 validateOrgIdFormat 拦截
+func (l *MainTaskCreateLogic) validateOrgId(orgId string) *types.BaseRespWithId {
+	if orgId == "" {
+		return nil
+	}
+	org, err := l.svcCtx.OrganizationModel.FindById(l.ctx, orgId)
+	if err != nil {
+		return &types.BaseRespWithId{Code: 500, Msg: "无法核对组织"}
+	}
+	if org == nil || org.Status != model.StatusEnable {
+		return &types.BaseRespWithId{Code: 400, Msg: "组织不可用"}
+	}
+	return nil
+}
+
+// validateOrgIdFormat 按组织 ID 字符串核对格式，不访问数据库
+func (l *MainTaskCreateLogic) validateOrgIdFormat(orgId string) *types.BaseRespWithId {
+	if orgId == "" {
+		return nil
+	}
+	id, err := primitive.ObjectIDFromHex(orgId)
+	if err != nil || id.IsZero() || id.Hex() != orgId {
+		return &types.BaseRespWithId{Code: 400, Msg: "组织不可用"}
+	}
+	return nil
+}
+
+// taskConfigReservedKeys 由请求字段或调度器权威决定，客户端/模板/profile 配置不得覆盖
+var taskConfigReservedKeys = map[string]bool{
+	"target": true, "name": true, "orgId": true, "workers": true, "batchSize": true,
+}
+
+// overlayTaskConfig 把来源配置的扫描阶段字段合并进任务配置，剥离权威字段
+func overlayTaskConfig(dst, src map[string]interface{}) {
+	for k, v := range src {
+		if taskConfigReservedKeys[k] || strings.HasPrefix(k, "subTask") {
+			continue
+		}
+		dst[k] = v
+	}
+}
+
+// overlayTaskConfigJSON 解析配置 JSON 后合并；无效 JSON 视为空配置（模板/profile 由管理端维护）
+func overlayTaskConfigJSON(dst map[string]interface{}, raw string) {
+	if raw == "" {
+		return
+	}
+	var src map[string]interface{}
+	if err := json.Unmarshal([]byte(raw), &src); err != nil {
+		return
+	}
+	overlayTaskConfig(dst, src)
+}
+
 func (l *MainTaskCreateLogic) MainTaskCreate(req *types.MainTaskCreateReq) (resp *types.BaseRespWithId, err error) {
+	if addsBlankTag(nil, req.Tags) {
+		return &types.BaseRespWithId{Code: 400, Msg: "不能新增空白标签"}, nil
+	}
 	// 校验目标格式
 	if req.Target == "" {
 		return &types.BaseRespWithId{Code: 400, Msg: "扫描目标不能为空"}, nil
 	}
-	if validationErrors := common.ValidateTargets(req.Target); len(validationErrors) > 0 {
+	// 纯输入校验先于任何 I/O：目标格式/规模、组织 ID 格式、草稿名称均不访问数据库
+	if failure := l.validateOrgIdFormat(req.OrgId); failure != nil {
+		return failure, nil
+	}
+	if validationErrors := common.ValidateTargetsPolicy(req.Target, common.PolicyFromConfig(l.svcCtx.Config.ScanPolicy)); len(validationErrors) > 0 {
 		return &types.BaseRespWithId{Code: 400, Msg: common.FormatValidationErrors(validationErrors)}, nil
+	}
+	if req.SaveAsDraft {
+		if failure := l.validateDraftName(req); failure != nil {
+			return failure, nil
+		}
+	}
+	if refusal := targetScopeRefusal(l.ctx, l.svcCtx, req.Target); refusal != "" {
+		return &types.BaseRespWithId{Code: 400, Msg: refusal}, nil
+	}
+	// 组织归属对所有任务核对：不存在或已停用的组织不能承载新任务
+	if failure := l.validateOrgId(req.OrgId); failure != nil {
+		return failure, nil
 	}
 
 	taskModel := l.svcCtx.GetMainTaskModel()
 
-	// 构建任务配置
-	taskConfig := map[string]interface{}{
-		"target": req.Target,
-	}
-
-	// 添加组织ID到配置
-	if req.OrgId != "" {
-		taskConfig["orgId"] = req.OrgId
-	}
-
-	// 添加指定 Worker 列表到配置
-	if len(req.Workers) > 0 {
-		taskConfig["workers"] = req.Workers
-	}
-
-	// 优先使用直接传递的 config，否则从 template 或 profile 获取
+	// 构建任务配置。目标/名称/组织/Worker 以请求字段为权威：客户端或模板配置中的同名字段一律剥离
+	taskConfig := map[string]interface{}{}
 	profileName := "自定义配置"
 	if req.Config != "" {
-		// 直接使用传递的配置
 		var directConfig map[string]interface{}
-		if err := json.Unmarshal([]byte(req.Config), &directConfig); err == nil {
-			for k, v := range directConfig {
-				taskConfig[k] = v
-			}
+		if err := json.Unmarshal([]byte(req.Config), &directConfig); err != nil {
+			return &types.BaseRespWithId{Code: 400, Msg: "扫描配置不是有效的 JSON 对象"}, nil
 		}
+		overlayTaskConfig(taskConfig, directConfig)
 	} else if req.TemplateId != "" {
 		// 从扫描配置模板获取配置
 		template, err := l.svcCtx.ScanTemplateModel.FindById(l.ctx, req.TemplateId)
 		if err != nil {
-			l.Logger.Errorf("MainTaskCreate: find template failed, templateId=%s, error=%v", req.TemplateId, err)
+			l.Logger.Errorf("MainTaskCreate: find template failed: %T", err)
 			return &types.BaseRespWithId{Code: 500, Msg: "查询模板失败"}, nil
 		}
 		if template == nil {
 			return &types.BaseRespWithId{Code: 400, Msg: "扫描模板不存在"}, nil
 		}
 		profileName = template.Name
-		if template.Config != "" {
-			var templateConfig map[string]interface{}
-			if err := json.Unmarshal([]byte(template.Config), &templateConfig); err == nil {
-				for k, v := range templateConfig {
-					taskConfig[k] = v
-				}
-			}
-		}
+		overlayTaskConfigJSON(taskConfig, template.Config)
 		// 增加模板使用计数
 		l.svcCtx.ScanTemplateModel.IncrUseCount(l.ctx, req.TemplateId)
 	} else if req.ProfileId != "" {
 		// 从 profile 获取配置（兼容旧版）
 		profile, err := l.svcCtx.ProfileModel.FindById(l.ctx, req.ProfileId)
 		if err != nil {
-			l.Logger.Errorf("MainTaskCreate: find profile failed, profileId=%s, error=%v", req.ProfileId, err)
+			l.Logger.Errorf("MainTaskCreate: find profile failed: %T", err)
 			return &types.BaseRespWithId{Code: 500, Msg: "查询任务配置失败"}, nil
 		}
 		if profile == nil {
 			return &types.BaseRespWithId{Code: 400, Msg: "任务配置不存在"}, nil
 		}
 		profileName = profile.Name
-		if profile.Config != "" {
-			var profileConfig map[string]interface{}
-			if err := json.Unmarshal([]byte(profile.Config), &profileConfig); err == nil {
-				for k, v := range profileConfig {
-					taskConfig[k] = v
-				}
-			}
-		}
+		overlayTaskConfigJSON(taskConfig, profile.Config)
+	}
+	taskConfig["target"] = req.Target
+	taskConfig["name"] = req.Name
+	if req.OrgId != "" {
+		taskConfig["orgId"] = req.OrgId
+	}
+	if len(req.Workers) > 0 {
+		taskConfig["workers"] = req.Workers
 	}
 
 	// 注入自定义POC和标签映射
@@ -421,15 +533,11 @@ func (l *MainTaskCreateLogic) MainTaskCreate(req *types.MainTaskCreateReq) (resp
 	if !hasAnyScanPhaseEnabled(taskConfig) {
 		return &types.BaseRespWithId{Code: 400, Msg: "请至少启用一项扫描配置（子域名扫描、端口扫描、端口识别、指纹识别、目录扫描、漏洞扫描、弱口令扫描或JS扫描）"}, nil
 	}
+	if err := common.ValidateScanPorts(taskConfig); err != nil {
+		return &types.BaseRespWithId{Code: 400, Msg: err.Error()}, nil
+	}
 
 	configBytes, _ := json.Marshal(taskConfig)
-
-	configStr := string(configBytes)
-	logLen := len(configStr)
-	if logLen > 500 {
-		logLen = 500
-	}
-	l.Logger.Infof("MainTaskCreate: config length=%d, config=%s", len(configStr), configStr[:logLen])
 
 	// 创建主任务
 	taskId := uuid.New().String()
@@ -447,8 +555,15 @@ func (l *MainTaskCreateLogic) MainTaskCreate(req *types.MainTaskCreateReq) (resp
 	}
 
 	if err := taskModel.Insert(l.ctx, task); err != nil {
-		l.Logger.Errorf("MainTaskCreate: insert failed, taskId=%s, error=%v", taskId, err)
-		return &types.BaseRespWithId{Code: 500, Msg: "创建任务失败: " + err.Error()}, nil
+		l.Logger.Errorf("MainTaskCreate: insert failed: %T", err)
+		return &types.BaseRespWithId{Code: 500, Msg: "创建任务失败"}, nil
+	}
+	InvalidateDashboardSummary(l.svcCtx)
+
+	// The web form asks before starting. A draft must not enqueue work or
+	// create pending target records while that confirmation is outstanding.
+	if req.SaveAsDraft {
+		return &types.BaseRespWithId{Code: 0, Msg: "任务草稿已保存", Id: task.Id.Hex()}, nil
 	}
 
 	// 任务创建即登记顶层目标（pending），资产空间搜索立即可见
@@ -491,6 +606,10 @@ func (l *TaskProfileListLogic) TaskProfileList() (resp *types.TaskProfileListRes
 
 	list := make([]types.TaskProfile, 0, len(profiles))
 	for _, p := range profiles {
+		if p.ManagementRestricted() {
+			list = append(list, types.TaskProfile{Id: p.Id.Hex(), Name: "[redacted]", Restricted: true})
+			continue
+		}
 		list = append(list, types.TaskProfile{
 			Id:          p.Id.Hex(),
 			Name:        p.Name,
@@ -522,15 +641,34 @@ func NewTaskProfileSaveLogic(ctx context.Context, svcCtx *svc.ServiceContext) *T
 }
 
 func (l *TaskProfileSaveLogic) TaskProfileSave(req *types.TaskProfileSaveReq) (resp *types.BaseResp, err error) {
+	var config map[string]json.RawMessage
+	if strings.TrimSpace(req.Name) == "" || json.Unmarshal([]byte(req.Config), &config) != nil || len(config) == 0 {
+		return &types.BaseResp{Code: 400, Msg: "请填写名称和有效的配置对象"}, nil
+	}
 	profile := &model.TaskProfile{
 		Name:        req.Name,
 		Description: req.Description,
 		Config:      req.Config,
 	}
+	if profile.ManagementRestricted() {
+		return &types.BaseResp{Code: 400, Msg: "配置不能包含凭据或脱敏占位符"}, nil
+	}
 
 	if req.Id != "" {
-		// 更新
-		err = l.svcCtx.ProfileModel.Update(l.ctx, req.Id, profile)
+		if id, err := primitive.ObjectIDFromHex(req.Id); err != nil || id.IsZero() {
+			return &types.BaseResp{Code: 400, Msg: "配置编号无效"}, nil
+		}
+		current, err := l.svcCtx.ProfileModel.FindById(l.ctx, req.Id)
+		if err != nil {
+			return &types.BaseResp{Code: 500, Msg: "查询失败"}, nil
+		}
+		if current == nil {
+			return &types.BaseResp{Code: 404, Msg: "任务配置不存在"}, nil
+		}
+		err = l.svcCtx.ProfileModel.Update(l.ctx, current, profile)
+		if errors.Is(err, mongo.ErrNoDocuments) {
+			return &types.BaseResp{Code: 409, Msg: "任务配置受保护或已变化，请刷新后重试"}, nil
+		}
 		if err != nil {
 			return &types.BaseResp{Code: 500, Msg: "更新失败"}, nil
 		}
@@ -561,150 +699,41 @@ func NewTaskProfileDeleteLogic(ctx context.Context, svcCtx *svc.ServiceContext) 
 }
 
 func (l *TaskProfileDeleteLogic) TaskProfileDelete(req *types.TaskProfileDeleteReq) (resp *types.BaseResp, err error) {
+	if id, err := primitive.ObjectIDFromHex(req.Id); err != nil || id.IsZero() {
+		return &types.BaseResp{Code: 400, Msg: "配置编号无效"}, nil
+	}
 	err = l.svcCtx.ProfileModel.Delete(l.ctx, req.Id)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return &types.BaseResp{Code: 404, Msg: "任务配置不存在"}, nil
+	}
 	if err != nil {
 		return &types.BaseResp{Code: 500, Msg: "删除失败"}, nil
 	}
 	return &types.BaseResp{Code: 0, Msg: "删除成功"}, nil
 }
 
-// MainTaskDeleteLogic 单个删除
+// 兼容旧客户端。删除接口只会归档，不清理主记录或任何关联数据。
 type MainTaskDeleteLogic struct {
-	logx.Logger
 	ctx    context.Context
 	svcCtx *svc.ServiceContext
 }
 
 func NewMainTaskDeleteLogic(ctx context.Context, svcCtx *svc.ServiceContext) *MainTaskDeleteLogic {
-	return &MainTaskDeleteLogic{
-		Logger: logx.WithContext(ctx),
-		ctx:    ctx,
-		svcCtx: svcCtx,
-	}
+	return &MainTaskDeleteLogic{ctx: ctx, svcCtx: svcCtx}
 }
 
-func (l *MainTaskDeleteLogic) MainTaskDelete(req *types.MainTaskDeleteReq) (resp *types.BaseResp, err error) {
-	taskModel := l.svcCtx.GetMainTaskModel()
-
-	// Notify only the exact active generation; plaintext task-ID controls are
-	// intentionally unsupported by leased-task-v1 workers.
-	task, err := taskModel.FindById(l.ctx, req.Id)
-	if err == nil && task != nil {
-		PublishDeleteStopSoon(l.ctx, l.svcCtx, task)
-	}
-
-	// 先删除父文档，成功后再级联删除子数据（避免父删除失败时子数据已丢失）
-	err = taskModel.Delete(l.ctx, req.Id)
-	if err != nil {
-		return &types.BaseResp{Code: 500, Msg: "删除失败"}, nil
-	}
-
-	if task != nil {
-		l.cascadeDeleteTaskData(task.TaskId, task.Id.Hex())
-	}
-	return &types.BaseResp{Code: 0, Msg: "删除成功"}, nil
+func (l *MainTaskDeleteLogic) MainTaskDelete(req *types.MainTaskDeleteReq) (*types.BaseResp, error) {
+	return SetTaskArchive(l.ctx, l.svcCtx, []string{req.Id}, true), nil
 }
 
-// cascadeDeleteTaskData 级联删除任务相关数据（资产、漏洞、扫描结果、目录扫描、JSFinder、执行任务）
-func (l *MainTaskDeleteLogic) cascadeDeleteTaskData(taskId, mainTaskId string) {
-	assetModel := l.svcCtx.GetAssetModel()
-	vulModel := l.svcCtx.GetVulModel()
-	scanResultModel := model.NewScanResultModel(l.svcCtx.MongoDB)
-	dirscanModel := l.svcCtx.GetDirScanResultModel()
-	jsfinderModel := l.svcCtx.GetJSFinderResultModel()
-
-	// 按 taskId 删除资产
-	if _, err := assetModel.DeleteByTaskId(l.ctx, taskId); err != nil {
-		l.Logger.Errorf("cascadeDeleteTaskData: delete asset failed, taskId=%s, error=%v", taskId, err)
-	}
-	// 按 taskId 删除漏洞
-	if err := vulModel.DeleteByTaskId(l.ctx, taskId); err != nil {
-		l.Logger.Errorf("cascadeDeleteTaskData: delete vul failed, taskId=%s, error=%v", taskId, err)
-	}
-	// 按 jobID 删除扫描结果
-	if _, err := scanResultModel.DeleteByJobID(l.ctx, taskId); err != nil {
-		l.Logger.Errorf("cascadeDeleteTaskData: delete scanresult failed, taskId=%s, error=%v", taskId, err)
-	}
-	// 按 task_id 删除目录扫描结果
-	if _, err := dirscanModel.DeleteByFilter(l.ctx, bson.M{"task_id": taskId}); err != nil {
-		l.Logger.Errorf("cascadeDeleteTaskData: delete dirscan failed, taskId=%s, error=%v", taskId, err)
-	}
-	// 按 task_id 删除 JSFinder 结果
-	if _, err := jsfinderModel.DeleteMany(l.ctx, bson.M{"task_id": taskId}); err != nil {
-		l.Logger.Errorf("cascadeDeleteTaskData: delete jsfinder failed, taskId=%s, error=%v", taskId, err)
-	}
-	// 按 main_task_id 删除执行任务
-	executorModel := l.svcCtx.GetExecutorTaskModel()
-	if _, err := executorModel.DeleteByMainTaskId(l.ctx, mainTaskId, taskId); err != nil {
-		l.Logger.Errorf("cascadeDeleteTaskData: delete executor_task failed, mainTaskId=%s, error=%v", mainTaskId, err)
-	}
-	l.Logger.Infof("cascadeDeleteTaskData: all related data deleted for taskId=%s", taskId)
-}
-
-// MainTaskBatchDeleteLogic 批量删除
-type MainTaskBatchDeleteLogic struct {
-	logx.Logger
-	ctx    context.Context
-	svcCtx *svc.ServiceContext
-}
+type MainTaskBatchDeleteLogic = MainTaskDeleteLogic
 
 func NewMainTaskBatchDeleteLogic(ctx context.Context, svcCtx *svc.ServiceContext) *MainTaskBatchDeleteLogic {
-	return &MainTaskBatchDeleteLogic{
-		Logger: logx.WithContext(ctx),
-		ctx:    ctx,
-		svcCtx: svcCtx,
-	}
+	return NewMainTaskDeleteLogic(ctx, svcCtx)
 }
 
-// cascadeDeleteTaskData 级联删除任务相关数据（资产、漏洞、扫描结果、执行任务）
-func (l *MainTaskBatchDeleteLogic) cascadeDeleteTaskData(taskId, mainTaskId string) {
-	assetModel := l.svcCtx.GetAssetModel()
-	vulModel := l.svcCtx.GetVulModel()
-	scanResultModel := model.NewScanResultModel(l.svcCtx.MongoDB)
-
-	// 按 taskId 删除资产
-	if _, err := assetModel.DeleteByTaskId(l.ctx, taskId); err != nil {
-		l.Logger.Errorf("cascadeDeleteTaskData: delete assets failed, taskId=%s, error=%v", taskId, err)
-	}
-	// 按 taskId 删除漏洞
-	if err := vulModel.DeleteByTaskId(l.ctx, taskId); err != nil {
-		l.Logger.Errorf("cascadeDeleteTaskData: delete vuls failed, taskId=%s, error=%v", taskId, err)
-	}
-	// 按 jobID 删除扫描结果
-	if _, err := scanResultModel.DeleteByJobID(l.ctx, taskId); err != nil {
-		l.Logger.Errorf("cascadeDeleteTaskData: delete scan results failed, taskId=%s, error=%v", taskId, err)
-	}
-
-	executorModel := l.svcCtx.GetExecutorTaskModel()
-	if _, err := executorModel.DeleteByMainTaskId(l.ctx, mainTaskId, taskId); err != nil {
-		l.Logger.Errorf("cascadeDeleteTaskData: delete executor_task failed, mainTaskId=%s, error=%v", mainTaskId, err)
-	}
-	l.Logger.Infof("cascadeDeleteTaskData: all related data deleted for taskId=%s", taskId)
-}
-
-func (l *MainTaskBatchDeleteLogic) MainTaskBatchDelete(req *types.MainTaskBatchDeleteReq) (resp *types.BaseResp, err error) {
-	if len(req.Ids) == 0 {
-		return &types.BaseResp{Code: 400, Msg: "请选择要删除的任务"}, nil
-	}
-
-	taskModel := l.svcCtx.GetMainTaskModel()
-
-	// Resolve and publish only exact-generation controls before deleting data.
-	for _, id := range req.Ids {
-		task, err := taskModel.FindById(l.ctx, id)
-		if err == nil && task != nil {
-			PublishDeleteStopSoon(l.ctx, l.svcCtx, task)
-
-			// 级联删除任务相关数据
-			l.cascadeDeleteTaskData(task.TaskId, task.Id.Hex())
-		}
-	}
-
-	deleted, err := taskModel.BatchDelete(l.ctx, req.Ids)
-	if err != nil {
-		return &types.BaseResp{Code: 500, Msg: "删除失败"}, nil
-	}
-	return &types.BaseResp{Code: 0, Msg: "成功删除 " + strconv.FormatInt(deleted, 10) + " 条任务"}, nil
+func (l *MainTaskDeleteLogic) MainTaskBatchDelete(req *types.MainTaskBatchDeleteReq) (*types.BaseResp, error) {
+	return SetTaskArchive(l.ctx, l.svcCtx, req.Ids, true), nil
 }
 
 // MainTaskRetryLogic 重新执行任务
@@ -731,6 +760,17 @@ func (l *MainTaskRetryLogic) MainTaskRetry(req *types.MainTaskRetryReq) (resp *t
 	}
 	if oldTask == nil {
 		return &types.BaseRespWithId{Code: 400, Msg: "任务不存在"}, nil
+	}
+	if oldTask.Archived {
+		return &types.BaseRespWithId{Code: 409, Msg: "已归档任务为只读，请先恢复"}, nil
+	}
+	// 重试会复制并启动一个新任务：排队中/执行中的任务必须走等待或停止，否则同一目标被并发重复扫描
+	if !canRetryTask(oldTask.Status) {
+		l.Logger.Infof("MainTaskRetry: rejected, id=%s status=%s", req.Id, oldTask.Status)
+		return &types.BaseRespWithId{
+			Code: xerr.TaskStatusError,
+			Msg:  fmt.Sprintf("%s：%s 任务不能重试", xerr.GetMsg(xerr.TaskStatusError), oldTask.Status),
+		}, nil
 	}
 
 	// 构建任务配置
@@ -790,8 +830,9 @@ func (l *MainTaskRetryLogic) MainTaskRetry(req *types.MainTaskRetryReq) (resp *t
 
 	if err := taskModel.Insert(l.ctx, newTask); err != nil {
 		l.Logger.Errorf("MainTaskRetry: insert new task failed, error=%v", err)
-		return &types.BaseRespWithId{Code: 500, Msg: "创建新任务失败: " + err.Error()}, nil
+		return &types.BaseRespWithId{Code: 500, Msg: "创建新任务失败"}, nil
 	}
+	InvalidateDashboardSummary(l.svcCtx)
 
 	// 使用 TaskBuilder 统一处理任务启动逻辑
 	builder := common.NewTaskBuilder(l.ctx, l.svcCtx)
@@ -802,7 +843,19 @@ func (l *MainTaskRetryLogic) MainTaskRetry(req *types.MainTaskRetryReq) (resp *t
 		l.Logger.Infof("MainTaskRetry: task %s started with %d batches", newTaskId, batchCount)
 	}
 
-	return &types.BaseRespWithId{Code: 0, Msg: "已创建新任务并开始执行", Id: newTask.Id.Hex()}, nil
+	return retryTaskResponse(newTask.Id.Hex(), err), nil
+}
+
+func retryTaskResponse(id string, startErr error) *types.BaseRespWithId {
+	if startErr != nil {
+		return &types.BaseRespWithId{Code: 500, Msg: "新任务已创建，启动结果未确认，请查看新任务详情", Id: id}
+	}
+	return &types.BaseRespWithId{Code: 0, Msg: "新任务已创建，已提交启动请求", Id: id}
+}
+
+// canRetryTask 仅终态任务或尚未启动的任务可重试；未知状态一律拒绝
+func canRetryTask(status string) bool {
+	return status == model.TaskStatusCreated || model.IsTerminalTaskStatus(status)
 }
 
 // MainTaskStartLogic 启动任务
@@ -847,6 +900,9 @@ func (l *MainTaskStartLogic) MainTaskStart(req *types.MainTaskControlReq) (resp 
 	if err := json.Unmarshal([]byte(task.Config), &taskConfig); err != nil {
 		return &types.BaseResp{Code: 500, Msg: "解析任务配置失败"}, nil
 	}
+	if !hasAnyScanPhaseEnabled(taskConfig) {
+		return &types.BaseResp{Code: 400, Msg: "草稿没有启用任何扫描配置，无法启动"}, nil
+	}
 
 	// Debug: 打印配置中的orgId
 	if orgId, ok := taskConfig["orgId"].(string); ok && orgId != "" {
@@ -860,7 +916,7 @@ func (l *MainTaskStartLogic) MainTaskStart(req *types.MainTaskControlReq) (resp 
 	batchCount, err := builder.BuildAndPushSubTasks(task, taskConfig)
 	if err != nil {
 		l.Logger.Errorf("MainTaskStart: failed to start task %s: %v", task.TaskId, err)
-		return &types.BaseResp{Code: 500, Msg: fmt.Sprintf("启动任务失败: %v", err)}, nil
+		return &types.BaseResp{Code: 500, Msg: "启动结果未确认。任务可能已排队，请勿重复提交。"}, nil
 	}
 
 	// 构建响应消息
@@ -1156,117 +1212,17 @@ func NewTaskStatLogic(ctx context.Context, svcCtx *svc.ServiceContext) *TaskStat
 	}
 }
 
-func (l *TaskStatLogic) TaskStat() (resp *types.TaskStatResp, err error) {
-	now := time.Now()
-	trendDays := make([]string, 7)
-	trendCompleted := make([]int, 7)
-	trendFailed := make([]int, 7)
-
-	for i := 6; i >= 0; i-- {
-		day := now.AddDate(0, 0, -i)
-		trendDays[6-i] = day.Format("01-02")
-	}
-
-	taskModel := l.svcCtx.GetMainTaskModel()
-	coll := taskModel.Collection()
-
-	var totalCount int64
-
-	// 单次聚合：统计各状态总数 + 近7天每日完成/失败数
-	pipeline := []bson.M{
-		{
-			"$match": bson.M{
-				"status": bson.M{"$in": []string{
-					model.TaskStatusSuccess,
-					model.TaskStatusStarted,
-					model.TaskStatusFailure,
-					model.TaskStatusPending,
-					model.TaskStatusCreated,
-				}},
-			},
-		},
-		{
-			"$group": bson.M{
-				"_id":    "$status",
-				"count":  bson.M{"$sum": 1},
-				"latest": bson.M{"$max": "$update_time"},
-			},
-		},
-	}
-
-	resultCursor, err := coll.Aggregate(l.ctx, pipeline)
-	if err == nil {
-		defer resultCursor.Close(l.ctx)
-		for resultCursor.Next(l.ctx) {
-			var r struct {
-				ID     string    `bson:"_id"`
-				Count  int64     `bson:"count"`
-				Latest time.Time `bson:"latest"`
-			}
-			if err := resultCursor.Decode(&r); err != nil {
-				continue
-			}
-			totalCount += r.Count
-			switch r.ID {
-			case model.TaskStatusSuccess:
-				resp.Completed = int(r.Count)
-			case model.TaskStatusStarted:
-				resp.Running = int(r.Count)
-			case model.TaskStatusFailure:
-				resp.Failed = int(r.Count)
-			case model.TaskStatusPending, model.TaskStatusCreated:
-				resp.Pending += int(r.Count)
-			}
-		}
-	}
-
-	// 近7天趋势：单次聚合按日期+状态分组
-	for i := 6; i >= 0; i-- {
-		day := now.AddDate(0, 0, -i)
-		dayStart := time.Date(day.Year(), day.Month(), day.Day(), 0, 0, 0, 0, day.Location())
-		dayEnd := dayStart.AddDate(0, 0, 1)
-		idx := 6 - i
-		trendDays[idx] = day.Format("01-02")
-
-		dayPipeline := []bson.M{
-			{"$match": bson.M{
-				"status":      bson.M{"$in": []string{model.TaskStatusSuccess, model.TaskStatusFailure}},
-				"update_time": bson.M{"$gte": dayStart, "$lt": dayEnd},
-			}},
-			{"$group": bson.M{
-				"_id":   "$status",
-				"count": bson.M{"$sum": 1},
-			}},
-		}
-		dayCursor, err := coll.Aggregate(l.ctx, dayPipeline)
-		if err == nil {
-			for dayCursor.Next(l.ctx) {
-				var dr struct {
-					ID    string `bson:"_id"`
-					Count int64  `bson:"count"`
-				}
-				if err := dayCursor.Decode(&dr); err != nil {
-					continue
-				}
-				if dr.ID == model.TaskStatusSuccess {
-					trendCompleted[idx] = int(dr.Count)
-				} else if dr.ID == model.TaskStatusFailure {
-					trendFailed[idx] = int(dr.Count)
-				}
-			}
-			dayCursor.Close(l.ctx)
-		}
-	}
-
-	resp = &types.TaskStatResp{
-		Code:           0,
-		Msg:            "success",
-		Total:          int(totalCount),
-		TrendDays:      trendDays,
-		TrendCompleted: trendCompleted,
-		TrendFailed:    trendFailed,
-	}
-	return resp, nil
+func (l *TaskStatLogic) TaskStat() (*types.TaskStatResp, error) {
+	var data types.DashboardSummaryResp
+	NewDashboardSummaryLogic(l.ctx, l.svcCtx).fillTaskSummary(&data, time.Now())
+	return &types.TaskStatResp{
+		Code: 0, Msg: "success", Unavailable: data.Unavailable,
+		Total: data.TaskTotal, Completed: data.TaskCompleted, Partial: data.TaskPartial,
+		Running: data.TaskRunning, Failed: data.TaskFailed, Pending: data.TaskPending,
+		Paused: data.TaskPaused, Stopped: data.TaskStopped, Revoked: data.TaskRevoked, Unverified: data.TaskUnverified,
+		TrendDays: data.TaskTrendDays, TrendCompleted: data.TaskTrendCompleted,
+		TrendPartial: data.TaskTrendPartial, TrendFailed: data.TaskTrendFailed,
+	}, nil
 }
 
 // MainTaskUpdateLogic 更新任务逻辑
@@ -1284,38 +1240,82 @@ func NewMainTaskUpdateLogic(ctx context.Context, svcCtx *svc.ServiceContext) *Ma
 	}
 }
 
+// 旧草稿里的空白标签允许保留或移除。新增的标签必须含有可见内容。
+func addsBlankTag(stored, next []string) bool {
+	if len(next) == 0 {
+		return false
+	}
+	remaining := make(map[string]int)
+	for _, tag := range stored {
+		if strings.TrimSpace(tag) == "" {
+			remaining[tag]++
+		}
+	}
+	for _, tag := range next {
+		if strings.TrimSpace(tag) == "" {
+			if remaining[tag] == 0 {
+				return true
+			}
+			remaining[tag]--
+		}
+	}
+	return false
+}
+
 func (l *MainTaskUpdateLogic) MainTaskUpdate(req *types.MainTaskUpdateReq) (resp *types.BaseResp, err error) {
+	// 旧文档的首次修订号明确为 0，缺少修订号的请求不能借用数据库中的当前值。
+	if req.DraftRevision == nil || *req.DraftRevision < 0 || *req.DraftRevision == math.MaxInt64 {
+		return &types.BaseResp{Code: 409, Msg: "缺少有效的草稿版本，请刷新后重新核对"}, nil
+	}
+	if id, err := primitive.ObjectIDFromHex(req.Id); err != nil || id.IsZero() {
+		return &types.BaseResp{Code: 400, Msg: "任务编号格式错误"}, nil
+	}
+	// 旧客户端可能用空字符串表示不改名。显式提交的名称不能只有空白。
+	name := strings.TrimSpace(req.Name)
+	if req.Name != "" && name == "" {
+		return &types.BaseResp{Code: 400, Msg: "任务名称不能只包含空白字符"}, nil
+	}
 	taskModel := l.svcCtx.GetMainTaskModel()
 
 	// 如果更新了目标，校验目标格式
 	if req.Target != "" {
-		if validationErrors := common.ValidateTargets(req.Target); len(validationErrors) > 0 {
+		if validationErrors := common.ValidateTargetsPolicy(req.Target, common.PolicyFromConfig(l.svcCtx.Config.ScanPolicy)); len(validationErrors) > 0 {
 			return &types.BaseResp{Code: 400, Msg: common.FormatValidationErrors(validationErrors)}, nil
+		}
+		if refusal := targetScopeRefusal(l.ctx, l.svcCtx, req.Target); refusal != "" {
+			return &types.BaseResp{Code: 400, Msg: refusal}, nil
 		}
 	}
 
 	// 获取任务
 	task, err := taskModel.FindById(l.ctx, req.Id)
 	if err != nil {
-		l.Logger.Errorf("MainTaskUpdate: find task failed, id=%s, error=%v", req.Id, err)
+		l.Logger.Errorf("MainTaskUpdate: find task failed: %T", err)
 		return &types.BaseResp{Code: 500, Msg: "查询任务失败"}, nil
 	}
 	if task == nil {
-		l.Logger.Errorf("MainTaskUpdate: task not found, id=%s", req.Id)
+		l.Logger.Error("MainTaskUpdate: task not found")
 		return &types.BaseResp{Code: 40001, Msg: "任务不存在"}, nil
 	}
 
-	// 检查状态：只有CREATED状态可以编辑
-	if task.Status != model.TaskStatusCreated {
-		l.Logger.Infof("MainTaskUpdate: task status not allowed, id=%s, status=%s", req.Id, task.Status)
-		return &types.BaseResp{Code: 40002, Msg: "任务状态不允许编辑，只有待启动状态的任务可以编辑"}, nil
+	// 只接受明确记录为草稿且未归档的任务，不能用展示层的推断状态判断。
+	if task.Archived || task.Status != model.TaskStatusCreated {
+		l.Logger.Info("MainTaskUpdate: task status not allowed")
+		return &types.BaseResp{Code: 409, Msg: "仅可编辑未归档的任务草稿，请刷新后核对"}, nil
+	}
+	if *req.DraftRevision != task.DraftRevision {
+		return &types.BaseResp{Code: 409, Msg: "草稿已被修改，本次更改未保存，请刷新后核对"}, nil
+	}
+
+	if addsBlankTag(task.Tags, req.Tags) {
+		return &types.BaseResp{Code: 400, Msg: "不能新增空白标签"}, nil
 	}
 
 	// 构建更新字段
 	update := bson.M{}
 
-	if req.Name != "" {
-		update["name"] = req.Name
+	if name != "" {
+		update["name"] = name
 	}
 
 	if req.Target != "" {
@@ -1330,7 +1330,7 @@ func (l *MainTaskUpdateLogic) MainTaskUpdate(req *types.MainTaskUpdateReq) (resp
 		// 验证配置是否存在
 		profile, err := l.svcCtx.ProfileModel.FindById(l.ctx, req.ProfileId)
 		if err != nil {
-			l.Logger.Errorf("MainTaskUpdate: find profile failed, profileId=%s, error=%v", req.ProfileId, err)
+			l.Logger.Errorf("MainTaskUpdate: find profile failed: %T", err)
 			return &types.BaseResp{Code: 500, Msg: "查询任务配置失败"}, nil
 		}
 		if profile == nil {
@@ -1339,46 +1339,37 @@ func (l *MainTaskUpdateLogic) MainTaskUpdate(req *types.MainTaskUpdateReq) (resp
 		update["profile_id"] = req.ProfileId
 		update["profile_name"] = profile.Name
 
-		// 更新任务配置
-		taskConfig := map[string]interface{}{
-			"target": task.Target,
+		// 以已存草稿配置为底，只覆盖目标与 profile 的扫描阶段字段：
+		// 组织、Worker 等任务级字段不能因切换配置而丢失
+		taskConfig := map[string]interface{}{}
+		if err := json.Unmarshal([]byte(task.Config), &taskConfig); err != nil || taskConfig == nil {
+			taskConfig = map[string]interface{}{}
 		}
+		overlayTaskConfigJSON(taskConfig, profile.Config)
 		if req.Target != "" {
 			taskConfig["target"] = req.Target
 		}
-		// 合并 profile 配置
-		if profile.Config != "" {
-			var profileConfig map[string]interface{}
-			if err := json.Unmarshal([]byte(profile.Config), &profileConfig); err == nil {
-				for k, v := range profileConfig {
-					taskConfig[k] = v
-				}
-			}
+		if _, exists := taskConfig["target"]; !exists {
+			taskConfig["target"] = task.Target
 		}
 		// 注入自定义POC和标签映射
 		taskConfig = common.InjectPocConfig(l.ctx, l.svcCtx, taskConfig, l.Logger)
 		configBytes, _ := json.Marshal(taskConfig)
 		update["config"] = string(configBytes)
 	} else if req.Target != "" {
-		// 只更新了target，需要重新生成config
-		taskConfig := map[string]interface{}{
-			"target": req.Target,
+		// 只修改草稿快照中的范围。保留模板生成时的配置、未知字段和原始数字精度。
+		var taskConfig map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(task.Config), &taskConfig); err != nil || taskConfig == nil {
+			return &types.BaseResp{Code: 400, Msg: "原草稿配置无效，无法更新范围，本次修改未保存"}, nil
 		}
-		// 获取当前profile配置
-		if task.ProfileId != "" {
-			profile, err := l.svcCtx.ProfileModel.FindById(l.ctx, task.ProfileId)
-			if err == nil && profile != nil && profile.Config != "" {
-				var profileConfig map[string]interface{}
-				if err := json.Unmarshal([]byte(profile.Config), &profileConfig); err == nil {
-					for k, v := range profileConfig {
-						taskConfig[k] = v
-					}
-				}
-			}
+		taskConfig["target"], err = json.Marshal(req.Target)
+		if err != nil {
+			return &types.BaseResp{Code: 400, Msg: "无法保存草稿范围"}, nil
 		}
-		// 注入自定义POC和标签映射
-		taskConfig = common.InjectPocConfig(l.ctx, l.svcCtx, taskConfig, l.Logger)
-		configBytes, _ := json.Marshal(taskConfig)
+		configBytes, err := json.Marshal(taskConfig)
+		if err != nil {
+			return &types.BaseResp{Code: 500, Msg: "无法保存草稿配置"}, nil
+		}
 		update["config"] = string(configBytes)
 	}
 
@@ -1386,26 +1377,16 @@ func (l *MainTaskUpdateLogic) MainTaskUpdate(req *types.MainTaskUpdateReq) (resp
 		return &types.BaseResp{Code: 400, Msg: "没有需要更新的字段"}, nil
 	}
 
-	// 再次检查状态（防止并发修改）
-	task, err = taskModel.FindById(l.ctx, req.Id)
+	matched, err := taskModel.UpdateDraft(l.ctx, task.Id, *req.DraftRevision, update)
 	if err != nil {
-		l.Logger.Errorf("MainTaskUpdate: re-find task failed, id=%s, error=%v", req.Id, err)
-		return &types.BaseResp{Code: 500, Msg: "查询任务失败"}, nil
-	}
-	if task == nil {
-		return &types.BaseResp{Code: 40001, Msg: "任务不存在"}, nil
-	}
-	if task.Status != model.TaskStatusCreated {
-		return &types.BaseResp{Code: 40002, Msg: "任务状态已变更，无法编辑"}, nil
-	}
-
-	// 执行更新
-	if err := taskModel.Update(l.ctx, req.Id, update); err != nil {
-		l.Logger.Errorf("MainTaskUpdate: update failed, id=%s, error=%v", req.Id, err)
+		l.Logger.Errorf("MainTaskUpdate: update failed: %T", err)
 		return &types.BaseResp{Code: 500, Msg: "更新任务失败"}, nil
 	}
+	if !matched {
+		return &types.BaseResp{Code: 409, Msg: "草稿内容、任务状态或归档信息已变更，本次更改未保存，请刷新后核对"}, nil
+	}
 
-	l.Logger.Infof("MainTaskUpdate: task updated, id=%s", req.Id)
+	l.Logger.Info("MainTaskUpdate: task updated")
 	return &types.BaseResp{Code: 0, Msg: "任务更新成功"}, nil
 }
 
@@ -1433,17 +1414,16 @@ func (l *GetTaskLogsLogic) GetTaskLogs(req *types.GetTaskLogsReq) (resp *types.G
 	taskModel := l.svcCtx.GetMainTaskModel()
 	task, taskErr := taskModel.FindByTaskId(l.ctx, req.TaskId)
 	if taskErr != nil {
-		l.Logger.Errorf("GetTaskLogs: query task failed, taskId=%s, error=%v", req.TaskId, taskErr)
+		l.Logger.Errorf("[GetTaskLogs] task lookup failed")
 		return &types.GetTaskLogsResp{Code: 500, Msg: "查询任务失败", List: []types.TaskLogEntry{}}, nil
 	}
 	if task == nil {
 		return &types.GetTaskLogsResp{Code: 404, Msg: "任务不存在", List: []types.TaskLogEntry{}}, nil
 	}
-	// 权限校验：管理员可访问所有任务；非管理员仅可访问自己创建的任务
-	// 旧数据无 created_by 字段，允许访问以保持兼容
+	// 旧记录无法确认创建人时，仅管理员可以读取日志。
 	currentUserId := middleware.GetUserId(l.ctx)
 	currentRole := middleware.GetRole(l.ctx)
-	if !l.svcCtx.IsAdminRole(l.ctx, currentRole) && task.CreatedBy != "" && task.CreatedBy != currentUserId {
+	if !l.svcCtx.IsAdminRole(l.ctx, currentRole) && (strings.TrimSpace(task.CreatedBy) == "" || task.CreatedBy != currentUserId) {
 		return &types.GetTaskLogsResp{Code: 403, Msg: "无权访问该任务日志", List: []types.TaskLogEntry{}}, nil
 	}
 
@@ -1456,40 +1436,32 @@ func (l *GetTaskLogsLogic) GetTaskLogs(req *types.GetTaskLogsReq) (resp *types.G
 	}
 
 	if l.svcCtx.WorkerLogReader == nil {
-		return &types.GetTaskLogsResp{Code: 0, Msg: "日志读取器未初始化", List: []types.TaskLogEntry{}}, nil
+		return &types.GetTaskLogsResp{Code: 503, Msg: "日志读取器未初始化", List: []types.TaskLogEntry{}}, nil
 	}
 
-	var entries []svc.WorkerLogEntry
-	var nextCursor int64
-	var readErr error
-
-	// 有 cursor 时使用增量读取，否则全量读取
-	if req.Cursor > 0 || req.AfterTime != "" {
-		entries, nextCursor, readErr = l.svcCtx.WorkerLogReader.ReadByTaskIdAfter(req.TaskId, req.Cursor, req.AfterTime, limit)
-	} else {
-		entries, readErr = l.svcCtx.WorkerLogReader.ReadByTaskIdAll(req.TaskId, limit)
+	query := model.TaskLogQuery{
+		TaskID: req.TaskId, Search: req.Search, Level: req.Level, Worker: req.Worker,
+		Page: req.Page, Limit: limit, IncludeDebug: req.IncludeDebug,
+		AfterSeq: req.Cursor, AfterTime: req.AfterTime, AfterID: req.AfterID,
 	}
+	if !query.ValidCursor() {
+		return &types.GetTaskLogsResp{Code: 400, Msg: "日志时间或游标无效", List: []types.TaskLogEntry{}}, nil
+	}
+	entries, total, readErr := l.svcCtx.WorkerLogReader.ReadTaskLogPage(l.ctx, query)
 	if readErr != nil {
-		l.Logger.Errorf("GetTaskLogs: read logs failed, taskId=%s, error=%v", req.TaskId, readErr)
+		l.Logger.Errorf("[GetTaskLogs] log read failed")
 		return &types.GetTaskLogsResp{Code: 500, Msg: "读取日志失败", List: []types.TaskLogEntry{}}, nil
 	}
 
 	result := make([]types.TaskLogEntry, 0, len(entries))
-	searchLower := strings.ToLower(req.Search)
-
+	// An empty incremental page must not move the client back to the beginning.
+	nextCursor, nextTime, nextID := req.Cursor, req.AfterTime, req.AfterID
+	if len(entries) > 0 {
+		last := entries[len(entries)-1]
+		nextTime, nextID = last.Ts, last.ID
+		nextCursor = last.Seq
+	}
 	for _, e := range entries {
-		// 模糊搜索过滤
-		if req.Search != "" {
-			if !strings.Contains(strings.ToLower(e.Msg), searchLower) &&
-				!strings.Contains(strings.ToLower(e.Level), searchLower) &&
-				!strings.Contains(strings.ToLower(e.Worker), searchLower) {
-				continue
-			}
-		}
-		// DEBUG 级别默认过滤（可通过 IncludeDebug 开启，用于与容器日志对齐排查）
-		if !req.IncludeDebug && strings.EqualFold(e.Level, "DEBUG") {
-			continue
-		}
 		result = append(result, types.TaskLogEntry{
 			Timestamp:  e.Ts,
 			Level:      e.Level,
@@ -1497,13 +1469,9 @@ func (l *GetTaskLogsLogic) GetTaskLogs(req *types.GetTaskLogsReq) (resp *types.G
 			TaskId:     e.TaskId,
 			Message:    e.Msg,
 		})
-		if len(result) >= limit {
-			break
-		}
 	}
 
-	l.Logger.Infof("GetTaskLogs: returned %d logs for taskId=%s, nextCursor=%d", len(result), req.TaskId, nextCursor)
-	return &types.GetTaskLogsResp{Code: 0, Msg: "success", List: result, NextCursor: nextCursor}, nil
+	return &types.GetTaskLogsResp{Code: 0, Msg: "success", List: result, Total: total, NextTime: nextTime, NextID: nextID, NextCursor: nextCursor}, nil
 }
 
 // getMainTaskIdFromLog 从日志中的taskId提取主任务ID

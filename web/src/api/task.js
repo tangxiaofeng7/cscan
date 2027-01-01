@@ -2,8 +2,8 @@ import request from './request'
 
 // ==================== 任务管理 ====================
 
-export function getTaskList(data) {
-  return request.post('/task/list', data)
+export function getTaskList(data, signal) {
+  return request.post('/task/list', data, signal ? { signal, silentError: true } : {})
 }
 
 export function createTask(data) {
@@ -15,12 +15,12 @@ export function quickCreateTask(data) {
   return request.post('/task/quickCreate', data)
 }
 
-export function deleteTask(data) {
-  return request.post('/task/delete', data)
+export function archiveTasks(ids) {
+  return request.post('/task/archive', { ids }, { silentError: true })
 }
 
-export function batchDeleteTask(data) {
-  return request.post('/task/batchDelete', data)
+export function restoreTasks(ids) {
+  return request.post('/task/restore', { ids }, { silentError: true })
 }
 
 export function retryTask(data) {
@@ -77,7 +77,8 @@ export function getScanTemplateList(data) {
 
 // 保存模板
 export function saveScanTemplate(data) {
-  return request.post('/task/template/save', data)
+  // Both template editors report write errors in their own save slot.
+  return request.post('/task/template/save', data, { silentError: true })
 }
 
 // 删除模板
@@ -97,7 +98,7 @@ export function exportScanTemplates(data) {
 
 // 导入模板
 export function importScanTemplates(data) {
-  return request.post('/task/template/import', data)
+  return request.post('/task/template/import', data, { silentError: true })
 }
 
 // 使用模板（增加使用计数）

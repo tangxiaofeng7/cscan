@@ -1,9 +1,11 @@
 package logic
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 
 	"cscan/api/internal/svc"
@@ -11,6 +13,7 @@ import (
 	"cscan/internal/scheduler"
 
 	"github.com/redis/go-redis/v9"
+	"github.com/zeromicro/go-zero/core/logx"
 )
 
 type taskBatchTopology struct {
@@ -64,7 +67,92 @@ func prepareResumeTaskPlan(ctx context.Context, svcCtx *svc.ServiceContext, task
 	if len(prepared) != topology.count {
 		return nil, nil, fmt.Errorf("batch plan has %d entries, expected %d", len(prepared), topology.count)
 	}
+	trimmed, err := fitResumePlan(prepared, maxResumePlanBytes)
+	if err != nil {
+		return nil, nil, err
+	}
+	if trimmed > 0 {
+		logx.Errorf("[TaskResume] 任务 %s 保存的进度合计过大，已丢弃 %d 个子任务的资产，未完成阶段将重新扫描", task.TaskId, trimmed)
+	}
 	return prepared, append([]string(nil), subTaskIDs...), nil
+}
+
+// maxResumePlanBytes 各子任务的配置连同进度写入同一份派发清单，合计需低于 MongoDB 单文档 16MB 的上限。
+const maxResumePlanBytes = 14 << 20
+
+// fitResumePlan 在清单超限时从快照最大的子任务开始精简，返回被精简的子任务数。
+// 精简只保留"已上报阶段"：恢复后该子任务所有阶段重扫、重新生成资产（不会静默跳过产生空结果），
+// 已记录阶段上报时按已记录处理、不重复计数，因此不会与主任务已有记录冲突。
+func fitResumePlan(plan []*scheduler.TaskInfo, limit int) (trimmed int, err error) {
+	total := 0
+	bySize := make([]int, 0, len(plan))
+	for i, task := range plan {
+		total += len(task.Config)
+		bySize = append(bySize, i)
+	}
+	slices.SortFunc(bySize, func(a, b int) int {
+		return cmp.Compare(len(plan[b].Config), len(plan[a].Config))
+	})
+	for _, i := range bySize {
+		if total <= limit {
+			break
+		}
+		stripped, changed, err := stripResumeAssets(plan[i])
+		if err != nil {
+			return trimmed, fmt.Errorf("drop assets of sub-task %s: %w", plan[i].TaskId, err)
+		}
+		if !changed {
+			continue
+		}
+		total -= len(plan[i].Config) - len(stripped.Config)
+		plan[i] = stripped
+		trimmed++
+	}
+	if total > limit {
+		return trimmed, fmt.Errorf("resume plan is %d bytes after dropping assets, over the %d-byte document limit", total, limit)
+	}
+	return trimmed, nil
+}
+
+// stripResumeAssets 清空子任务恢复进度中的资产正文，仅保留阶段进度。
+func stripResumeAssets(task *scheduler.TaskInfo) (*scheduler.TaskInfo, bool, error) {
+	var config map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(task.Config), &config); err != nil {
+		return nil, false, fmt.Errorf("parse batch config: %w", err)
+	}
+	raw, ok := config["resumeState"]
+	if !ok {
+		return task, false, nil
+	}
+	var state string
+	if err := json.Unmarshal(raw, &state); err != nil || state == "" {
+		return task, false, nil
+	}
+	var progress map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(state), &progress); err != nil {
+		return task, false, nil
+	}
+	// 与 worker 的 marshalProgress 一致：超限时只保留"已上报阶段"，丢弃资产、已完成阶段与超时端口。
+	// 恢复后所有阶段重扫、重新生成资产，不会静默跳过产生空结果；已记录阶段在上报时按已记录处理、不重复计数。
+	trimmed := map[string]json.RawMessage{}
+	if reported, ok := progress["reportedPhases"]; ok {
+		trimmed["reportedPhases"] = reported
+	}
+	newState, err := json.Marshal(trimmed)
+	if err != nil {
+		return nil, false, err
+	}
+	if len(newState) >= len(state) {
+		return task, false, nil // 已无可精简空间
+	}
+	config["resumeState"], _ = json.Marshal(string(newState))
+	data, err := json.Marshal(config)
+	if err != nil {
+		return nil, false, err
+	}
+	stripped := *task
+	stripped.Config = string(data)
+	return &stripped, true, nil
 }
 
 // resolveTaskBatchTopology treats a persisted positive BatchCount as

@@ -1,0 +1,207 @@
+/* 单次任务与定时任务共用。由 SFC 的 scoped 样式入口加载。 */
+.task-create-page, .cron-task-create-page {
+  container: task-editor / inline-size;
+}
+
+.record-workspace {
+  display: grid;
+  grid-template-areas: "review" "editor";
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+  gap: var(--ui-gap);
+  min-width: 0;
+}
+
+.create-card {
+  grid-area: editor;
+  min-width: 0;
+  container: editor-card / inline-size;
+}
+
+@container task-editor (min-width: 1010px) {
+  .record-workspace {
+    grid-template-areas: "editor review";
+    grid-template-columns: minmax(0, 1fr) clamp(276px, 26cqi, 336px);
+  }
+}
+
+.draft-limits {
+  color: var(--ui-muted);
+  font-size: 13px;
+  line-height: 1.6;
+  margin: 0 0 var(--ui-gap);
+}
+
+.page-header {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-bottom: var(--ui-gap);
+}
+
+.page-title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+  color: var(--ui-text);
+}
+
+.task-form,
+.cron-task-form {
+  max-width: 1360px;
+  margin-inline: auto;
+  padding: clamp(0px, 2vw - 16px, 16px);
+  overflow-wrap: anywhere;
+
+  .record-fields + .form-actions {
+    border-top: 0;
+    padding-top: 0;
+  }
+
+  :deep(.el-form-item__label) {
+    height: auto;
+    min-height: 32px;
+    line-height: 1.5;
+    align-items: center;
+  }
+
+  // 多行校验文案须占据实际高度，不能覆盖相邻字段或底部确认区。
+  :deep(.el-form-item__error) {
+    position: static;
+    flex-basis: 100%;
+    min-width: 0;
+    padding-top: 5px;
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+    color: color-mix(in srgb, var(--el-color-danger) 58%, var(--ui-text));
+  }
+
+  :deep(.el-checkbox),
+  :deep(.el-radio) {
+    max-width: 100%;
+    height: auto;
+    min-height: 32px;
+    white-space: normal;
+  }
+
+  :deep(.el-checkbox__label),
+  :deep(.el-radio__label) {
+    line-height: 1.5;
+  }
+
+  .form-hint,
+  .module-desc,
+  .secondary-hint {
+    display: block;
+    color: var(--ui-muted);
+    font-size: 12px;
+    line-height: 1.6;
+  }
+
+  .form-hint {
+    margin: 4px 0;
+    flex-basis: 100%;
+  }
+
+  .module-desc {
+    margin: 0 0 12px;
+  }
+
+  .warning-hint {
+    color: var(--el-color-warning);
+    font-size: 12px;
+  }
+}
+
+.config-collapse {
+  margin-block: var(--ui-gap);
+}
+
+.scan-tool-header,
+.selected-dict-summary,
+.selected-poc-summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.scan-tools-layout {
+  margin-block: 10px;
+  row-gap: 12px;
+}
+
+.scan-tool-section {
+  height: 100%;
+  background: var(--el-fill-color-lighter);
+  border: 1px solid var(--ui-border);
+  border-radius: 8px;
+  padding: 12px;
+}
+
+.scan-tool-header {
+  justify-content: space-between;
+  margin-bottom: 16px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--ui-border);
+}
+
+.scan-tool-title {
+  font-weight: 600;
+  font-size: 14px;
+  color: var(--ui-text);
+}
+
+.scan-tool-disabled-hint {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--ui-muted);
+  font-size: 13px;
+}
+
+@container editor-card (max-width: 860px) {
+  .create-card .el-col-12 {
+    flex-basis: 100%;
+    max-width: 100%;
+  }
+}
+
+@media (max-width: 1120px) {
+  .poc-select-container {
+    flex-direction: column;
+    height: auto;
+    min-height: 0;
+    gap: 12px;
+
+    .poc-select-left {
+      flex: auto;
+    }
+
+    .poc-select-right {
+      width: 100%;
+      max-height: 320px;
+    }
+  }
+}
+
+@container editor-card (max-width: 640px) {
+  .task-form, .cron-task-form {
+    :deep(.el-form-item) { flex-direction: column; }
+    :deep(.el-form-item__content) { margin-inline-start: 0 !important; min-width: 0; }
+    :deep(.el-form-item__label) {
+      width: auto !important;
+      justify-content: start;
+      text-align: start;
+      margin-bottom: 4px;
+      padding-inline: 0;
+    }
+  }
+
+  .create-card .el-col-6 {
+    flex-basis: 50%;
+    max-width: 50%;
+  }
+
+}

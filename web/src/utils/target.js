@@ -327,7 +327,7 @@ function isValidIPv6(ip) {
 /**
  * 检查是否是有效的 IPv4 地址
  */
-function isValidIPv4(ip) {
+export function isValidIPv4(ip) {
   const parts = ip.split('.')
   if (parts.length !== 4) return false
   

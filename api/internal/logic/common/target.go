@@ -1,11 +1,15 @@
 package common
 
 import (
+	"encoding/binary"
 	"fmt"
 	"net"
 	"regexp"
 	"strconv"
 	"strings"
+
+	"cscan/api/internal/config"
+	"cscan/internal/scanner"
 )
 
 // TargetValidationError 目标校验错误
@@ -19,11 +23,78 @@ func (e *TargetValidationError) Error() string {
 	return fmt.Sprintf("第%d行 '%s': %s", e.Line, e.Target, e.Message)
 }
 
-// ValidateTargets 校验目标列表
-// 返回错误列表，如果全部有效则返回空切片
+// TargetPolicy bounds the scope a single task may cover.
+type TargetPolicy struct {
+	MaxTargets    int
+	MinIPv4Prefix int
+	MinIPv6Prefix int
+	MaxRangeSpan  int
+}
+
+// DefaultTargetPolicy returns the bounds applied when the API config omits ScanPolicy.
+// Prefix floors match the scanner's per-range expansion limit: every CIDR or range
+// that passes validation is scanned in full instead of being silently truncated.
+func DefaultTargetPolicy() TargetPolicy {
+	return TargetPolicy{
+		MaxTargets:    10000,
+		MinIPv4Prefix: enginePrefixFloor(32),
+		MinIPv6Prefix: enginePrefixFloor(128),
+		MaxRangeSpan:  scanner.MaxTargetCount,
+	}
+}
+
+// enginePrefixFloor returns the smallest mask whose address count the scanner can expand.
+func enginePrefixFloor(bitLen int) int {
+	floor := bitLen
+	for capacity := scanner.MaxTargetCount; capacity > 1; capacity /= 2 {
+		floor--
+	}
+	return floor
+}
+
+// PolicyFromConfig overlays the API ScanPolicy settings on the defaults; zero values keep defaults.
+// Prefix/span bounds are clamped to the scanner's expansion capacity so an accepted target is always
+// fully scannable.
+func PolicyFromConfig(c config.ScanPolicyConfig) TargetPolicy {
+	policy := DefaultTargetPolicy()
+	if c.MaxTargets > 0 {
+		policy.MaxTargets = c.MaxTargets
+	}
+	if c.MinIPv4Prefix > 0 {
+		policy.MinIPv4Prefix = c.MinIPv4Prefix
+	}
+	if c.MinIPv6Prefix > 0 {
+		policy.MinIPv6Prefix = c.MinIPv6Prefix
+	}
+	if c.MaxRangeSpan > 0 {
+		policy.MaxRangeSpan = c.MaxRangeSpan
+	}
+	policy.MinIPv4Prefix = max(policy.MinIPv4Prefix, enginePrefixFloor(32))
+	policy.MinIPv6Prefix = max(policy.MinIPv6Prefix, enginePrefixFloor(128))
+	policy.MaxRangeSpan = min(policy.MaxRangeSpan, scanner.MaxTargetCount)
+	return policy
+}
+
+// ValidateTargets 校验目标列表，使用默认范围上限
 func ValidateTargets(target string) []TargetValidationError {
+	return ValidateTargetsPolicy(target, DefaultTargetPolicy())
+}
+
+// ValidateTargetsPolicy 校验目标列表并限制单任务范围
+// 返回错误列表，如果全部有效则返回空切片
+func ValidateTargetsPolicy(target string, policy TargetPolicy) []TargetValidationError {
+	if policy.MaxTargets <= 0 || policy.MinIPv4Prefix <= 0 || policy.MinIPv6Prefix <= 0 || policy.MaxRangeSpan <= 0 {
+		policy = PolicyFromConfig(config.ScanPolicyConfig{
+			MaxTargets: policy.MaxTargets, MinIPv4Prefix: policy.MinIPv4Prefix,
+			MinIPv6Prefix: policy.MinIPv6Prefix, MaxRangeSpan: policy.MaxRangeSpan,
+		})
+	}
+
 	var errors []TargetValidationError
 	lines := strings.Split(target, "\n")
+	hasContent := false
+	count := 0
+	overLimit := false
 
 	for i, line := range lines {
 		line = strings.TrimSpace(line)
@@ -31,8 +102,14 @@ func ValidateTargets(target string) []TargetValidationError {
 			continue
 		}
 
+		hasContent = true
+		count++
+		if count > policy.MaxTargets {
+			overLimit = true
+			break
+		}
 		lineNum := i + 1
-		if err := validateSingleTarget(line); err != nil {
+		if err := validateSingleTarget(line, policy); err != nil {
 			errors = append(errors, TargetValidationError{
 				Line:    lineNum,
 				Target:  line,
@@ -41,11 +118,17 @@ func ValidateTargets(target string) []TargetValidationError {
 		}
 	}
 
+	if overLimit {
+		return append([]TargetValidationError{{Line: 1, Message: fmt.Sprintf("目标行数超过单任务上限 %d", policy.MaxTargets)}}, errors...)
+	}
+	if !hasContent {
+		return []TargetValidationError{{Line: 1, Message: "请至少填写一行非注释内容"}}
+	}
 	return errors
 }
 
 // validateSingleTarget 校验单个目标
-func validateSingleTarget(target string) error {
+func validateSingleTarget(target string, policy TargetPolicy) error {
 	// 检查是否是带协议的URL格式 (http:// 或 https://)
 	if strings.HasPrefix(target, "http://") || strings.HasPrefix(target, "https://") {
 		return validateURL(target)
@@ -53,7 +136,7 @@ func validateSingleTarget(target string) error {
 
 	// 检查是否是 IPv6 格式
 	if isIPv6Format(target) {
-		return validateIPv6Target(target)
+		return validateIPv6Target(target, policy)
 	}
 
 	// 去除可能的端口部分进行基础校验（仅针对 IPv4 和域名）
@@ -68,14 +151,14 @@ func validateSingleTarget(target string) error {
 
 	// CIDR 格式
 	if strings.Contains(host, "/") {
-		return validateCIDR(host)
+		return validateCIDR(host, policy)
 	}
 
 	// IP 范围格式
 	if strings.Contains(host, "-") {
 		parts := strings.Split(host, "-")
 		if len(parts) == 2 && net.ParseIP(strings.TrimSpace(parts[0])) != nil {
-			return validateIPRange(host)
+			return validateIPRange(host, policy)
 		}
 		// 可能是域名中包含连字符，继续检查域名
 	}
@@ -141,11 +224,6 @@ func validateURL(urlStr string) error {
 		return nil
 	}
 
-	// 也允许 localhost
-	if hostname == "localhost" {
-		return nil
-	}
-
 	return fmt.Errorf("无效的主机名: %s", hostname)
 }
 
@@ -204,7 +282,7 @@ func isIPv6Format(target string) bool {
 }
 
 // validateIPv6Target 校验 IPv6 目标
-func validateIPv6Target(target string) error {
+func validateIPv6Target(target string, policy TargetPolicy) error {
 	ipv6 := target
 
 	// 处理 [IPv6]:port 格式
@@ -243,6 +321,9 @@ func validateIPv6Target(target string) error {
 		if err != nil || mask < 0 || mask > 128 {
 			return fmt.Errorf("无效的IPv6子网掩码: %s", parts[1])
 		}
+		if mask < policy.MinIPv6Prefix {
+			return fmt.Errorf("IPv6 网段过大：掩码不得小于 /%d", policy.MinIPv6Prefix)
+		}
 		ipv6 = parts[0]
 	}
 
@@ -255,7 +336,7 @@ func validateIPv6Target(target string) error {
 }
 
 // validateCIDR 校验 CIDR 格式
-func validateCIDR(cidr string) error {
+func validateCIDR(cidr string, policy TargetPolicy) error {
 	parts := strings.Split(cidr, "/")
 	if len(parts) != 2 {
 		return fmt.Errorf("无效的CIDR格式")
@@ -268,6 +349,9 @@ func validateCIDR(cidr string) error {
 	mask, err := strconv.Atoi(maskPart)
 	if err != nil || mask < 0 || mask > 32 {
 		return fmt.Errorf("无效的子网掩码: %s", maskPart)
+	}
+	if mask < policy.MinIPv4Prefix {
+		return fmt.Errorf("IPv4 网段过大：掩码不得小于 /%d", policy.MinIPv4Prefix)
 	}
 
 	// 检查 IP 部分是否完整
@@ -305,7 +389,7 @@ func suggestCIDRFix(ipPart, maskPart string) string {
 }
 
 // validateIPRange 校验 IP 范围格式
-func validateIPRange(ipRange string) error {
+func validateIPRange(ipRange string, policy TargetPolicy) error {
 	parts := strings.Split(ipRange, "-")
 	if len(parts) != 2 {
 		return fmt.Errorf("无效的IP范围格式")
@@ -335,6 +419,11 @@ func validateIPRange(ipRange string) error {
 		if start[i] < end[i] {
 			break
 		}
+	}
+
+	span := uint64(binary.BigEndian.Uint32(end)) - uint64(binary.BigEndian.Uint32(start)) + 1
+	if span > uint64(policy.MaxRangeSpan) {
+		return fmt.Errorf("IP 范围过大：最多包含 %d 个地址", policy.MaxRangeSpan)
 	}
 
 	return nil

@@ -1,6 +1,7 @@
 package common
 
 import (
+	"cscan/internal/scanner"
 	"cscan/pkg/utils"
 )
 
@@ -12,4 +13,11 @@ func IsIPAddress(s string) bool {
 // GetRootDomain 获取根域名
 func GetRootDomain(domain string) string {
 	return utils.GetRootDomain(domain)
+}
+
+// ValidateScanPorts 检查扫描配置中的端口范围
+func ValidateScanPorts(config map[string]interface{}) error {
+	portScan, _ := config["portscan"].(map[string]interface{})
+	ports, _ := portScan["ports"].(string)
+	return scanner.ValidatePorts(ports)
 }

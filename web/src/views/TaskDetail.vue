@@ -2,198 +2,163 @@
   <div class="task-detail-page">
     <!-- 顶部工具栏 -->
     <div class="detail-toolbar">
-      <el-button @click="goBack">
+      <el-button ref="backButton" @click="goBack">
         <el-icon><ArrowLeft /></el-icon>
         <span>{{ $t('common.back') }}</span>
       </el-button>
       <div class="toolbar-title">
-        <span class="title-text">{{ task.name || $t('task.taskDetail') }}</span>
-        <el-tag v-if="task.id" :type="getStatusType(task.status, task)" effect="dark">
+        <h1 class="title-text">{{ $t('task.taskDetail') }}</h1>
+        <el-tag v-if="task.id" role="status" :type="taskStatusType(task.status)" effect="dark">
           {{ getStatusText(task) }}
         </el-tag>
+        <el-tag v-if="task.archived" type="info">{{ labels.archived }}</el-tag>
+        <el-tag v-if="task.id && detailFailed" type="warning">{{ $t('task.detailReadOnly') }}</el-tag>
       </div>
       <div class="toolbar-actions" v-if="task.id">
-        <el-button v-if="task.status === 'CREATED' || !task.status" type="success" size="small" @click="handleStart">
-          {{ $t('task.start') }}
+        <template v-if="task.archived === false && task.status">
+          <template v-if="user.isAdmin">
+            <el-button v-if="task.status === 'CREATED'" type="success" size="small" :disabled="detailFailed || pendingChanges.has(task.id)" @click="handleStart">
+              {{ $t('task.start') }}
+            </el-button>
+            <el-button v-if="['STARTED', 'PENDING'].includes(task.status)" type="warning" size="small" :disabled="detailFailed" @click="handlePause">
+              {{ $t('task.pause') }}
+            </el-button>
+            <el-button v-if="task.status === 'PAUSED'" type="success" size="small" :disabled="detailFailed || pendingChanges.has(task.id)" @click="handleResume">
+              {{ $t('task.resume') }}
+            </el-button>
+            <el-button
+              v-if="['STARTED', 'PAUSED', 'PENDING', 'CREATED'].includes(task.status)"
+              type="danger"
+              size="small"
+              :disabled="detailFailed"
+              @click="handleStop"
+            >
+              {{ $t('task.stop') }}
+            </el-button>
+            <el-button v-if="isTerminalTaskStatus(task.status)" type="warning" size="small" :disabled="detailFailed" @click="handleRetry">
+              {{ $t('task.retry') }}
+            </el-button>
+          </template>
+          <el-button v-if="canEditTask(task, user)" size="small" :disabled="detailFailed" @click="goEdit">{{ $t('task.edit') }}</el-button>
+        </template>
+        <el-button v-if="user.canAccess('/report')" size="small" @click="viewReport">{{ $t('task.report') }}</el-button>
+        <el-button v-if="user.isAdmin" size="small" :disabled="detailFailed || changingArchive || !canArchiveTask(task)"
+          :title="canArchiveTask(task) ? '' : labels.archiveHint" @click="handleArchive">
+          {{ task.archived ? labels.restore : labels.archive }}
         </el-button>
-        <el-button v-if="['STARTED', 'PENDING'].includes(task.status)" type="warning" size="small" @click="handlePause">
-          {{ $t('task.pause') }}
-        </el-button>
-        <el-button v-if="task.status === 'PAUSED'" type="success" size="small" @click="handleResume">
-          {{ $t('task.resume') }}
-        </el-button>
-        <el-button
-          v-if="['STARTED', 'PAUSED', 'PENDING', 'CREATED', ''].includes(task.status)"
-          type="danger"
-          size="small"
-          @click="handleStop"
-        >
-          {{ $t('task.stop') }}
-        </el-button>
-        <el-button v-if="isTerminalTaskStatus(task.status)" type="warning" size="small" @click="handleRetry">
-          {{ $t('task.retry') }}
-        </el-button>
-        <el-button size="small" @click="goEdit">{{ $t('task.edit') }}</el-button>
-        <el-button size="small" @click="viewReport">{{ $t('task.report') }}</el-button>
-        <el-button type="danger" size="small" @click="handleDelete">{{ $t('task.delete') }}</el-button>
       </div>
     </div>
+
+    <el-alert v-if="detailFailed && (task.id || !loading)" class="detail-error" :closable="false" show-icon
+      :type="task.id ? 'warning' : 'error'"
+      :title="detailIssueText">
+      <el-button link type="primary" :loading="loading" @click="loadDetail">{{ t('task.reloadDetail') }}</el-button>
+    </el-alert>
 
     <!-- 加载骨架 -->
     <el-card v-if="loading && !task.id" shadow="never" class="section-card">
       <el-skeleton :rows="10" animated />
     </el-card>
 
-    <!-- 任务不存在 -->
-    <el-card v-else-if="notFound" shadow="never" class="section-card">
-      <el-empty :description="$t('task.taskNotFound')">
+    <el-card v-else-if="!taskId || notFound || accessBlocked" shadow="never" class="section-card">
+      <el-empty :description="taskId ? taskReadMessage(detailError, t) : $t('task.missingTaskId')">
         <el-button type="primary" @click="goBack">{{ $t('task.backToList') }}</el-button>
       </el-empty>
     </el-card>
 
     <!-- 详情主体 -->
     <template v-else-if="task.id">
-      <!-- 概览卡片 -->
-      <el-card class="section-card overview-card" shadow="never">
+      <el-card class="section-card overview-card" shadow="never" role="region" :aria-label="$t('task.detailOverview')">
         <div class="detail-header">
           <div class="detail-header-main">
-            <div class="task-title-row">
-              <h3 class="task-title">{{ task.name }}</h3>
-            </div>
-            <div class="task-target">
-              <el-icon><Aim /></el-icon>
-              <span class="target-text">{{ task.target }}</span>
-            </div>
             <div class="task-meta">
-              <span v-if="task.profileName" class="meta-item">
-                <el-icon><Document /></el-icon>{{ task.profileName }}
-              </span>
+              <span>{{ $t('task.detailRecordId') }} <code>{{ task.id }}</code></span>
+              <time v-if="lastSuccess" :datetime="lastSuccess.toISOString()">{{ $t('task.lastRead', { time: lastUpdated }) }}</time>
             </div>
+            <h2 class="task-title">{{ task.name || '—' }}</h2>
+            <div class="assessment-line">
+              <span>{{ $t('task.assessmentLabel') }}</span>
+              <AssessmentNote :task="task" />
+            </div>
+            <el-alert v-if="task.status === 'PARTIAL'" class="partial-hint" type="warning" :closable="false"
+              show-icon :title="partialHint.title" :description="partialHint.description" />
+            <el-alert v-else-if="!task.status || task.status === 'COMPLETED'" class="partial-hint" type="warning"
+              :closable="false" show-icon :title="$t(task.status ? 'task.legacyHint' : 'task.statusUnverifiedHint')" />
+            <el-alert v-if="failureReason" class="failure-hint" type="error" :closable="false" show-icon :title="failureReason" />
           </div>
           <div class="progress-circle-wrapper">
             <el-progress
+              v-if="displayProgress != null"
               type="circle"
-              :percentage="Math.min(task.progress || 0, 100)"
-              :width="96"
-              :stroke-width="8"
+              :aria-label="$t('task.progress')"
+              :percentage="displayProgress"
+              :width="80"
+              :stroke-width="7"
               :color="getProgressColor(task.status)"
             >
               <template #default="{ percentage }">
                 <span class="progress-value">{{ percentage }}%</span>
               </template>
             </el-progress>
-            <div class="subtask-info">
-              {{ $t('task.subTask') }}: {{ task.subTaskDone || 0 }}/{{ task.subTaskCount || 0 }}
+            <div v-if="task.subTaskCount > 0" class="subtask-info">
+              {{ $t('task.subTask') }} {{ task.subTaskDone ?? '—' }}/{{ task.subTaskCount }}
             </div>
           </div>
         </div>
+        <dl class="time-cards">
+          <div>
+            <dt>{{ $t('common.createTime') }}</dt>
+            <dd>{{ task.createTime || '—' }}</dd>
+          </div>
+          <div>
+            <dt>{{ copy.dispatch }}</dt>
+            <dd>{{ task.startTime || '—' }}</dd>
+          </div>
+          <div>
+            <dt>{{ $t('task.endTime') }}</dt>
+            <dd>{{ isTerminalTaskStatus(task.status) ? (task.endTime || '—') : '—' }}</dd>
+          </div>
+        </dl>
+        <p v-if="user.canAccess('/report')" class="source-hint">{{ $t('task.detailReportSource') }}</p>
       </el-card>
 
-      <!-- 时间信息 -->
-      <div class="time-cards">
-        <div class="time-card">
-          <el-icon class="time-icon"><Clock /></el-icon>
-          <div class="time-content">
-            <span class="time-label">{{ $t('common.createTime') }}</span>
-            <span class="time-value">{{ task.createTime || '-' }}</span>
-          </div>
-        </div>
-        <div class="time-card">
-          <el-icon class="time-icon"><VideoPlay /></el-icon>
-          <div class="time-content">
-            <span class="time-label">{{ $t('task.startTime') }}</span>
-            <span class="time-value">{{ task.startTime || '-' }}</span>
-          </div>
-        </div>
-        <div class="time-card">
-          <el-icon class="time-icon"><CircleCheck /></el-icon>
-          <div class="time-content">
-            <span class="time-label">{{ $t('task.endTime') }}</span>
-            <span class="time-value">
-              {{ isTerminalTaskStatus(task.status) ? (task.endTime || '-') : '-' }}
-            </span>
-          </div>
-        </div>
-      </div>
-
-      <!-- 扫描工作流 -->
-      <el-card v-if="parsedConfig" class="section-card" shadow="never">
-        <ScanWorkflow :config="parsedConfig" :current-phase="task.currentPhase" :status="task.status" />
+      <el-card class="section-card evidence-card" shadow="never">
+        <h2 class="section-title">{{ $t('task.detailEvidence') }}</h2>
+        <TaskRegistrationReminder v-if="!detailFailed" :key="reminderRevision" :targets="task.target" task-detail />
+        <p v-else class="source-hint">{{ $t('task.detailReadOnly') }}</p>
+        <details v-if="task.target" class="read-panel target-panel">
+          <summary>{{ $t('task.scanTarget') }}</summary>
+          <div class="result-content" tabindex="0" role="region" :aria-label="$t('task.scanTarget')">{{ task.target }}</div>
+        </details>
+        <details v-if="task.result" class="read-panel result-panel">
+          <summary>{{ $t('task.executionResult') }}</summary>
+          <div class="result-content" tabindex="0" role="region" :aria-label="$t('task.executionResult')">{{ task.result }}</div>
+        </details>
       </el-card>
 
-      <!-- 执行结果 -->
-      <el-card v-if="task.result" class="section-card" shadow="never">
-        <div class="section-title">
-          <el-icon><Document /></el-icon>
-          <span>{{ $t('task.executionResult') }}</span>
-        </div>
-        <div class="result-content">{{ task.result }}</div>
-      </el-card>
+      <TaskArchiveHistory class="section-card" :history="task.archiveHistory" :archived="task.archived" :stale="detailFailed" />
 
       <!-- 任务日志 -->
-      <el-card class="section-card" shadow="never">
-        <div class="section-title log-section-title">
-          <div class="title-left">
-            <el-icon><Document /></el-icon>
-            <span>{{ $t('task.taskLog') }}</span>
-          </div>
-          <div class="log-toolbar">
-            <el-input
-              v-model="logSearch"
-              :placeholder="$t('task.searchLogs')"
-              clearable
-              size="small"
-              style="width: 180px"
-              @keyup.enter="loadTaskLogs"
-            >
-              <template #prefix>
-                <el-icon><Search /></el-icon>
-              </template>
-            </el-input>
-            <el-select v-model="logLevelFilter" size="small" style="width: 110px" @change="() => {}">
-              <el-option :label="$t('task.allLevels')" value="all" />
-              <el-option label="ERROR" value="ERROR" />
-              <el-option label="WARN" value="WARN" />
-              <el-option label="INFO" value="INFO" />
-            </el-select>
-            <el-checkbox v-model="includeDebug" size="small" @change="loadTaskLogs">
-              {{ $t('common.includeDebug') }}
-            </el-checkbox>
-            <el-button size="small" type="primary" @click="loadTaskLogs" :loading="logLoading">
-              <el-icon style="margin-right: 4px"><Refresh /></el-icon>
-              {{ $t('task.refreshLogs') }}
-            </el-button>
-            <span class="log-count">{{ $t('task.totalLogs', { count: filteredLogs.length }) }}</span>
-          </div>
-        </div>
-        <div v-if="logLoading && !taskLogs.length" class="log-skeleton">
-          <el-skeleton :rows="5" animated />
-        </div>
-        <div v-else-if="!filteredLogs.length" class="log-empty">
-          <el-empty :description="$t('task.noLogs')" :image-size="60" />
-        </div>
-        <div v-else ref="logBox" class="log-box">
-          <div
-            v-for="(l, idx) in filteredLogs"
-            :key="idx"
-            class="log-line"
-            :class="logLineClass(l)"
-          >
-            <span class="log-ln">{{ idx + 1 }}</span>
-            <span class="log-time">{{ formatLogTime(l.timestamp) }}</span>
-            <span class="log-level" :class="logLevelClass(l.level)">{{ l.level || 'LOG' }}</span>
-            <span v-if="l.workerName" class="log-worker">{{ l.workerName }}</span>
-            <span class="log-body">{{ l.message }}</span>
-          </div>
-        </div>
-      </el-card>
+      <details class="read-panel section-card log-panel" @toggle="toggleLogs">
+        <summary>{{ $t('task.detailLogs') }}</summary>
+        <p class="source-hint">{{ $t('task.detailLogScope') }}</p>
+        <LogFilters v-if="!detailFailed" v-model:keyword="logSearch" v-model:level="logLevelFilter"
+          class="log-toolbar" @submit="loadTaskLogs" @level-change="loadTaskLogs" />
+        <el-alert v-if="logError" type="error" :title="logError" :closable="false" />
+        <div v-else-if="detailFailed && !taskLogs.length" class="log-empty">{{ $t('task.detailReadOnly') }}</div>
+        <LogViewer v-else class="log-container" :lines="taskLogs" :keyword="logSearch.trim()"
+          :label="$t('task.taskLog')" :start-at-end="logPage === 1" :loading="logLoading" :empty-text="logEmpty">
+          <template #status>{{ $t('task.totalLogs', { count: logTotal }) }}</template>
+        </LogViewer>
+        <el-pagination v-if="!detailFailed && logTotal > logPageSize" size="small" :pager-count="5" :total="logTotal" :page-size="logPageSize"
+          :current-page="logPage" layout="prev, pager, next" @current-change="changeLogPage" />
+      </details>
 
-      <!-- 扫描配置概览 -->
-      <el-card v-if="parsedConfig" class="section-card" shadow="never">
-        <div class="section-title">
-          <el-icon><Setting /></el-icon>
-          <span>{{ $t('task.scanConfig') }}</span>
-        </div>
+      <p v-if="!parsedConfig" class="source-hint">{{ $t('task.scanConfig') }} · {{ task.profileName || '' }} {{ copy.configMissing }}</p>
+      <details v-if="parsedConfig" class="read-panel section-card config-panel">
+        <summary>{{ $t('task.scanConfig') }} <span v-if="task.profileName"> · {{ task.profileName }}</span></summary>
+        <ScanWorkflow v-if="enabledModulesCount && task.status && task.status !== 'COMPLETED'" :config="parsedConfig"
+          :current-phase="task.currentPhase" :status="task.status" :summary="task.scanSummary" />
 
         <!-- 策略概览 -->
         <div class="strategy-overview">
@@ -205,15 +170,16 @@
             <div class="strategy-stats">
               <div class="stat-item">
                 <span class="stat-label">{{ $t('task.enabledModules') }}</span>
-                <span class="stat-value">{{ enabledModulesCount }}/8</span>
+                <span class="stat-value">{{ enabledModulesCount }}/{{ moduleKeys.length }}</span>
+                <small v-if="unknownModulesCount">{{ copy.unconfirmed }} {{ unknownModulesCount }}</small>
               </div>
               <div class="stat-item">
                 <span class="stat-label">{{ $t('task.taskSplit') }}</span>
                 <span class="stat-value">{{ parsedConfig.batchSize > 0 ? parsedConfig.batchSize : $t('task.autoCalc') }}</span>
               </div>
-              <div class="stat-item">
+              <div v-if="task.status && !['PARTIAL', 'COMPLETED'].includes(task.status)" class="stat-item">
                 <span class="stat-label">{{ $t('task.currentPhase') }}</span>
-                <span class="stat-value">{{ localizeTaskPhase(task.currentPhase, t) || '-' }}</span>
+                <span class="stat-value">{{ displayPhase(task, t) }}</span>
               </div>
             </div>
           </div>
@@ -221,461 +187,427 @@
 
         <!-- 模块开关状态 -->
         <div class="module-grid">
-          <div class="module-card" :class="{ active: parsedConfig.domainscan?.enable }">
+          <div class="module-card" :class="{ active: parsedConfig.domainscan?.enable === true }">
             <el-icon class="module-icon"><Connection /></el-icon>
             <div class="module-info">
               <span class="module-name">{{ $t('task.subdomainScan') }}</span>
-              <div class="module-details" v-if="parsedConfig.domainscan?.enable">
-                <span class="detail-item">{{ parsedConfig.domainscan?.subfinder !== false ? 'Subfinder' : '' }}</span>
+              <div class="module-details" v-if="parsedConfig.domainscan?.enable === true">
+                <span class="detail-item">{{ parsedConfig.domainscan?.subfinder === true ? 'Subfinder' : '' }}</span>
               </div>
             </div>
-            <el-tag :type="parsedConfig.domainscan?.enable ? 'success' : 'info'" size="small" effect="plain">
-              {{ parsedConfig.domainscan?.enable ? $t('task.enabled') : $t('task.disabled') }}
+            <el-tag :type="parsedConfig.domainscan?.enable === true ? 'success' : 'info'" size="small" effect="plain">
+              {{ moduleStatus(parsedConfig.domainscan?.enable) }}
             </el-tag>
           </div>
-          <div class="module-card" :class="{ active: parsedConfig.portscan?.enable !== false }">
+          <div class="module-card" :class="{ active: parsedConfig.portscan?.enable === true }">
             <el-icon class="module-icon"><Monitor /></el-icon>
             <div class="module-info">
               <span class="module-name">{{ $t('task.portScan') }}</span>
-              <div class="module-details" v-if="parsedConfig.portscan?.enable !== false">
-                <span class="detail-item">{{ parsedConfig.portscan?.tool || 'naabu' }}</span>
-                <span class="detail-item">{{ parsedConfig.portscan?.ports || 'top100' }}</span>
+              <div class="module-details" v-if="parsedConfig.portscan?.enable === true">
+                <span class="detail-item">{{ parsedConfig.portscan?.tool ?? copy.unconfirmed }}</span>
+                <span class="detail-item">{{ parsedConfig.portscan?.ports ?? copy.unconfirmed }}</span>
               </div>
             </div>
-            <el-tag :type="parsedConfig.portscan?.enable !== false ? 'success' : 'info'" size="small" effect="plain">
-              {{ parsedConfig.portscan?.enable !== false ? $t('task.enabled') : $t('task.disabled') }}
+            <el-tag :type="parsedConfig.portscan?.enable === true ? 'success' : 'info'" size="small" effect="plain">
+              {{ moduleStatus(parsedConfig.portscan?.enable) }}
             </el-tag>
           </div>
-          <div class="module-card" :class="{ active: parsedConfig.portidentify?.enable }">
+          <div class="module-card" :class="{ active: parsedConfig.portidentify?.enable === true }">
             <el-icon class="module-icon"><Search /></el-icon>
             <div class="module-info">
               <span class="module-name">{{ $t('task.portIdentify') }}</span>
-              <div class="module-details" v-if="parsedConfig.portidentify?.enable">
-                <span class="detail-item">{{ parsedConfig.portidentify?.tool || 'nmap' }}</span>
-                <span class="detail-item">{{ parsedConfig.portidentify?.timeout || 60 }}s</span>
+              <div class="module-details" v-if="parsedConfig.portidentify?.enable === true">
+                <span class="detail-item">{{ parsedConfig.portidentify?.tool ?? copy.unconfirmed }}</span>
+                <span class="detail-item" v-if="parsedConfig.portidentify?.timeout != null">{{ parsedConfig.portidentify?.timeout }}s</span>
               </div>
             </div>
-            <el-tag :type="parsedConfig.portidentify?.enable ? 'success' : 'info'" size="small" effect="plain">
-              {{ parsedConfig.portidentify?.enable ? $t('task.enabled') : $t('task.disabled') }}
+            <el-tag :type="parsedConfig.portidentify?.enable === true ? 'success' : 'info'" size="small" effect="plain">
+              {{ moduleStatus(parsedConfig.portidentify?.enable) }}
             </el-tag>
           </div>
-          <div class="module-card" :class="{ active: parsedConfig.fingerprint?.enable }">
+          <div class="module-card" :class="{ active: parsedConfig.fingerprint?.enable === true }">
             <el-icon class="module-icon"><Stamp /></el-icon>
             <div class="module-info">
               <span class="module-name">{{ $t('task.fingerprintScan') }}</span>
-              <div class="module-details" v-if="parsedConfig.fingerprint?.enable">
-                <span class="detail-item">{{ parsedConfig.fingerprint?.tool === 'httpx' ? 'Httpx' : 'Wappalyzer' }}</span>
+              <div class="module-details" v-if="parsedConfig.fingerprint?.enable === true">
+                <span class="detail-item">{{ parsedConfig.fingerprint?.tool || copy.unconfirmed }}</span>
                 <span class="detail-item" v-if="parsedConfig.fingerprint?.screenshot">{{ $t('task.screenshot') }}</span>
               </div>
             </div>
-            <el-tag :type="parsedConfig.fingerprint?.enable ? 'success' : 'info'" size="small" effect="plain">
-              {{ parsedConfig.fingerprint?.enable ? $t('task.enabled') : $t('task.disabled') }}
+            <el-tag :type="parsedConfig.fingerprint?.enable === true ? 'success' : 'info'" size="small" effect="plain">
+              {{ moduleStatus(parsedConfig.fingerprint?.enable) }}
             </el-tag>
           </div>
-          <div class="module-card" :class="{ active: parsedConfig.brutescan?.enable }">
+          <div class="module-card" :class="{ active: parsedConfig.brutescan?.enable === true }">
             <el-icon class="module-icon"><Key /></el-icon>
             <div class="module-info">
               <span class="module-name">{{ $t('task.weakpassScan') }}</span>
-              <div class="module-details" v-if="parsedConfig.brutescan?.enable">
-                <span class="detail-item" v-if="parsedConfig.brutescan?.services?.length">{{ parsedConfig.brutescan.services.join(', ') }}</span>
-                <span class="detail-item" v-else>{{ $t('task.allServices') }}</span>
-                <span class="detail-item">{{ parsedConfig.brutescan?.threads || 20 }} {{ $t('task.threads') }}</span>
+              <div class="module-details" v-if="parsedConfig.brutescan?.enable === true">
+                <span class="detail-item" v-if="Array.isArray(parsedConfig.brutescan?.services) && parsedConfig.brutescan.services.length">{{ parsedConfig.brutescan.services.join(', ') }}</span>
+                <span class="detail-item" v-else>{{ copy.unconfirmed }}</span>
+                <span class="detail-item" v-if="parsedConfig.brutescan?.threads != null">{{ parsedConfig.brutescan?.threads }} {{ $t('task.threads') }}</span>
               </div>
             </div>
-            <el-tag :type="parsedConfig.brutescan?.enable ? 'success' : 'info'" size="small" effect="plain">
-              {{ parsedConfig.brutescan?.enable ? $t('task.enabled') : $t('task.disabled') }}
+            <el-tag :type="parsedConfig.brutescan?.enable === true ? 'success' : 'info'" size="small" effect="plain">
+              {{ moduleStatus(parsedConfig.brutescan?.enable) }}
             </el-tag>
           </div>
-          <div class="module-card" :class="{ active: parsedConfig.pocscan?.enable }">
+          <div class="module-card" :class="{ active: parsedConfig.pocscan?.enable === true }">
             <el-icon class="module-icon"><WarnTriangleFilled /></el-icon>
             <div class="module-info">
               <span class="module-name">{{ $t('task.vulScan') }}</span>
-              <div class="module-details" v-if="parsedConfig.pocscan?.enable">
+              <div class="module-details" v-if="parsedConfig.pocscan?.enable === true">
                 <span class="detail-item">Nuclei</span>
-                <span class="detail-item">{{ parsedConfig.pocscan?.severity || 'critical,high,medium' }}</span>
+                <span class="detail-item">{{ parsedConfig.pocscan?.severity ?? copy.unconfirmed }}</span>
               </div>
             </div>
-            <el-tag :type="parsedConfig.pocscan?.enable ? 'success' : 'info'" size="small" effect="plain">
-              {{ parsedConfig.pocscan?.enable ? $t('task.enabled') : $t('task.disabled') }}
+            <el-tag :type="parsedConfig.pocscan?.enable === true ? 'success' : 'info'" size="small" effect="plain">
+              {{ moduleStatus(parsedConfig.pocscan?.enable) }}
             </el-tag>
           </div>
-          <div class="module-card" :class="{ active: parsedConfig.dirscan?.enable }">
+          <div class="module-card" :class="{ active: parsedConfig.dirscan?.enable === true }">
             <el-icon class="module-icon"><FolderOpened /></el-icon>
             <div class="module-info">
               <span class="module-name">{{ $t('task.dirScan') }}</span>
-              <div class="module-details" v-if="parsedConfig.dirscan?.enable">
-                <span class="detail-item">{{ parsedConfig.dirscan?.tool || 'dirsearch' }}</span>
-                <span class="detail-item">{{ parsedConfig.dirscan?.threads || 10 }} {{ $t('task.threads') }}</span>
+              <div class="module-details" v-if="parsedConfig.dirscan?.enable === true">
+                <span class="detail-item">{{ parsedConfig.dirscan?.tool ?? copy.unconfirmed }}</span>
+                <span class="detail-item" v-if="parsedConfig.dirscan?.threads != null">{{ parsedConfig.dirscan?.threads }} {{ $t('task.threads') }}</span>
               </div>
             </div>
-            <el-tag :type="parsedConfig.dirscan?.enable ? 'success' : 'info'" size="small" effect="plain">
-              {{ parsedConfig.dirscan?.enable ? $t('task.enabled') : $t('task.disabled') }}
+            <el-tag :type="parsedConfig.dirscan?.enable === true ? 'success' : 'info'" size="small" effect="plain">
+              {{ moduleStatus(parsedConfig.dirscan?.enable) }}
             </el-tag>
           </div>
-          <div class="module-card" :class="{ active: parsedConfig.jsfinder?.enable }">
+          <div class="module-card" :class="{ active: parsedConfig.jsfinder?.enable === true }">
             <el-icon class="module-icon"><Connection /></el-icon>
             <div class="module-info">
               <span class="module-name">{{ $t('task.jsfinderScan') }}</span>
-              <div class="module-details" v-if="parsedConfig.jsfinder?.enable">
+              <div class="module-details" v-if="parsedConfig.jsfinder?.enable === true">
                 <span class="detail-item">JSFinder</span>
               </div>
             </div>
-            <el-tag :type="parsedConfig.jsfinder?.enable ? 'success' : 'info'" size="small" effect="plain">
-              {{ parsedConfig.jsfinder?.enable ? $t('task.enabled') : $t('task.disabled') }}
+            <el-tag :type="parsedConfig.jsfinder?.enable === true ? 'success' : 'info'" size="small" effect="plain">
+              {{ moduleStatus(parsedConfig.jsfinder?.enable) }}
             </el-tag>
           </div>
         </div>
-      </el-card>
+      </details>
     </template>
   </div>
 </template>
 
 <script setup>
-import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
+import { ref, computed, watch, onMounted, onBeforeUnmount, onUnmounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessageBox } from 'element-plus'
+import { feedback } from '@/utils/feedback'
 import {
-  ArrowLeft, Clock, VideoPlay, CircleCheck, Document, Setting,
+  ArrowLeft,
   Connection, Monitor, Stamp, WarnTriangleFilled, FolderOpened,
-  Aim, Operation, Key, Search, Refresh
+  Operation, Key, Search
 } from '@element-plus/icons-vue'
 import ScanWorkflow from '@/components/ScanWorkflow.vue'
+import AssessmentNote from '@/components/AssessmentNote.vue'
+import LogFilters from '@/components/logs/LogFilters.vue'
+import LogViewer from '@/components/logs/LogViewer.vue'
+import TaskRegistrationReminder from '@/components/TaskRegistrationReminder.vue'
+import TaskArchiveHistory from '@/components/TaskArchiveHistory.vue'
 import {
   getTaskDetail, startTask, pauseTask, resumeTask, stopTask,
-  retryTask, deleteTask, getTaskLogs
+  retryTask
 } from '@/api/task'
-import { isTerminalTaskStatus, localizeTaskPhase } from '@/utils/taskStatus'
+import { canArchiveTask, useTaskHistory } from './useTaskHistory'
+import { useTaskLogPage } from './useTaskLogPage'
+import { useUserStore } from '@/stores/user'
+import { sameTaskState, canEditTask, isTerminalTaskStatus, taskForDisplay, taskStatusText, taskStatusType } from '@/utils/taskStatus'
+import { coverageDetails, displayPhase, failureMessage, phaseLabels, progressValue, taskPresentation } from '@/utils/taskPresentation'
+import { issueMessage } from '@/utils/taskEvidence'
+import { isAccessIssue, recordReadIssue, taskReadMessage } from '@/utils/taskRead'
+import { successfulResponse } from '@/composables/useReadState'
+import { usePageRefresh } from '@/composables/usePageRefresh'
+import { clearTaskFilters, taskEditLocation, taskListQuery } from '@/utils/taskListQuery'
+import { passTaskFocus, takeTaskFocus } from '@/utils/taskRecordFocus'
 
 const route = useRoute()
 const router = useRouter()
-const { t } = useI18n()
+const user = useUserStore()
+const { t, locale } = useI18n()
+const { labels, changingArchive, changeArchive, showRetryResult, pendingChanges, submitOnce } = useTaskHistory()
 
 const task = ref({})
+const copy = computed(() => taskPresentation(locale.value))
+const failureReason = computed(() => task.value.status === 'FAILURE'
+  ? failureMessage(task.value, copy.value, t, issueMessage(task.value.scanSummary, locale.value)) : '')
+const displayProgress = computed(() => progressValue(task.value))
+const partialHint = computed(() => {
+  const { scanSummary, subTaskCount, subTaskDone } = task.value
+  const lines = coverageDetails(scanSummary, t)
+  const issues = issueMessage(scanSummary, locale.value, lines.length > 0)
+  if (!lines.length) return { title: t('task.partialHint'), description: issues }
+  const finished = displayProgress.value === 100 && Number.isSafeInteger(subTaskCount) &&
+    subTaskCount > 0 && subTaskDone === subTaskCount
+  return {
+    title: t('task.coverageTitle', { details: lines.join('\n') }),
+    description: [issues, finished && t('task.coverageProgress'), t('task.coverageScope')].filter(Boolean).join(' ')
+  }
+})
+const reminderRevision = ref(0)
 const loading = ref(false)
-const notFound = ref(false)
+const detailError = ref(null)
+const notFound = computed(() => ['missing', 'invalidId'].includes(detailError.value))
+const accessBlocked = computed(() => isAccessIssue(detailError.value))
+const detailFailed = computed(() => ['failed', 'timeout'].includes(detailError.value))
+const lastSuccess = ref(null)
+const lastUpdated = computed(() => lastSuccess.value?.toLocaleString(locale.value, { hour12: false }))
+const detailIssueText = computed(() => {
+  const timeout = detailError.value === 'timeout'
+  if (!task.value.id) return t(timeout ? 'task.detailLoadTimeout' : 'task.detailLoadFailed')
+  return t(timeout ? 'task.refreshTimeout' : 'task.detailRefreshFailed', { time: lastUpdated.value })
+})
+let detailRequest = 0
+let disposed = false
 let refreshTimer = null
 
 // 日志状态
-const taskLogs = ref([])
-const logLoading = ref(false)
-const logSearch = ref('')
-const logLevelFilter = ref('all')
-const includeDebug = ref(false)
-const logBox = ref(null)
+const {
+  taskLogs, logLoading, logSearch, logLevelFilter, logError, logEmpty,
+  logPage, logPageSize, logTotal, changeLogPage, loadTaskLogs, resetLogs
+} = useTaskLogPage(computed(() => task.value.taskId))
+const logsOpen = ref(false)
 
-const taskId = computed(() => route.query.id || '')
+function toggleLogs(event) {
+  if (disposed || !task.value.id || logsOpen.value === event.currentTarget.open) return
+  logsOpen.value = event.currentTarget.open
+  if (!logsOpen.value) resetLogs()
+  else if (!detailFailed.value) loadTaskLogs()
+}
+
+const taskId = computed(() => typeof route.query.id === 'string' ? route.query.id.trim() : '')
+const backButton = ref(null)
+let origin = takeTaskFocus(user, router.currentRoute?.value)
+if (origin) {
+  onMounted(() => {
+    if (document.activeElement === document.body) backButton.value?.$el.focus()
+  })
+  watch([taskId, accessBlocked], ([id, blocked]) => {
+    if (blocked || (route.path === '/task/detail' && id !== origin?.id)) origin = null
+  }, { flush: 'sync' })
+  onBeforeUnmount(() => passTaskFocus(origin, user, router.currentRoute?.value, '/task'))
+}
 
 // 解析任务配置
 const parsedConfig = computed(() => {
   if (!task.value?.config) return null
   try {
-    return JSON.parse(task.value.config)
+    const value = typeof task.value.config === 'string' ? JSON.parse(task.value.config) : task.value.config
+    return value && typeof value === 'object' && !Array.isArray(value) ? value : null
   } catch (e) {
     return null
   }
 })
 
-// 启用模块数量
-const enabledModulesCount = computed(() => {
-  if (!parsedConfig.value) return 0
-  let count = 0
-  if (parsedConfig.value.domainscan?.enable) count++
-  if (parsedConfig.value.portscan?.enable !== false) count++
-  if (parsedConfig.value.portidentify?.enable) count++
-  if (parsedConfig.value.fingerprint?.enable) count++
-  if (parsedConfig.value.brutescan?.enable) count++
-  if (parsedConfig.value.pocscan?.enable) count++
-  if (parsedConfig.value.dirscan?.enable) count++
-  if (parsedConfig.value.jsfinder?.enable) count++
-  return count
-})
+const moduleKeys = Object.keys(phaseLabels)
+const enabledModulesCount = computed(() => moduleKeys.filter(key => parsedConfig.value?.[key]?.enable === true).length)
+const unknownModulesCount = computed(() => moduleKeys.filter(key => typeof parsedConfig.value?.[key]?.enable !== 'boolean').length)
+function moduleStatus(value) {
+  return typeof value === 'boolean' ? t(value ? 'task.enabled' : 'task.disabled') : copy.value.unconfirmed
+}
 
 // 是否需要自动刷新（执行中/等待中）
 const shouldAutoRefresh = computed(() => {
   return ['STARTED', 'PENDING'].includes(task.value?.status)
 })
 
-// 日志过滤（客户端级别过滤，搜索由后端处理）
-const filteredLogs = computed(() => {
-  const lf = logLevelFilter.value
-  return taskLogs.value.filter(l => {
-    if (lf !== 'all' && (l.level || '').toUpperCase() !== lf) return false
-    return true
-  })
-})
-
-// 加载任务日志（使用 task.taskId UUID，而非 MongoDB _id）
-async function loadTaskLogs() {
-  const logTaskId = task.value?.taskId
-  if (!logTaskId) return
-  logLoading.value = true
-  try {
-    const res = await getTaskLogs({
-      taskId: logTaskId,
-      limit: 500,
-      search: logSearch.value.trim(),
-      includeDebug: includeDebug.value
-    })
-    if (res.code === 0 && res.list) {
-      taskLogs.value = res.list
-    } else {
-      taskLogs.value = []
-    }
-  } catch (e) {
-    console.error('load task logs failed:', e)
-  } finally {
-    logLoading.value = false
-  }
-}
-
-let logSearchTimer = null
-watch(logSearch, () => {
-  if (logSearchTimer) clearTimeout(logSearchTimer)
-  logSearchTimer = setTimeout(() => {
-    loadTaskLogs()
-  }, 500)
-})
-
-function logLineClass(l) {
-  return {
-    'log-error': l.level === 'ERROR' || l.level === 'FATAL',
-    'log-warn': l.level === 'WARN',
-    'log-debug': l.level === 'DEBUG'
-  }
-}
-
-function logLevelClass(level) {
-  if (!level) return ''
-  const map = { ERROR: 'lvl-error', FATAL: 'lvl-error', WARN: 'lvl-warn', INFO: 'lvl-info', DEBUG: 'lvl-debug' }
-  return map[level.toUpperCase()] || ''
-}
-
-function formatLogTime(ts) {
-  if (!ts) return '--:--:--'
-  // ISO 格式 → MM-DD HH:MM:SS
-  if (ts.includes('T')) {
-    const parts = ts.split('T')
-    if (parts.length > 1) {
-      return `${parts[0].substring(5)} ${parts[1].split('.')[0]}`
-    }
-  }
-  return ts
-}
-
-function getStatusType(status, row) {
-  const map = { CREATED: 'info', PENDING: 'warning', STARTED: 'primary', PAUSED: 'warning', SUCCESS: 'success', PARTIAL: 'success', COMPLETED: 'success', FAILURE: 'danger', STOPPED: 'info', REVOKED: 'info' }
-  if (status && map[status]) return map[status]
-  if (!status && row) {
-    if (row.progress >= 100 || (row.subTaskCount > 0 && row.subTaskDone >= row.subTaskCount)) return 'success'
-    if (row.progress > 0 || row.subTaskDone > 0) return 'primary'
-    return 'info'
-  }
-  return 'info'
+function getStatusText(row) {
+  return taskStatusText(row?.status, t)
 }
 
 function getProgressColor(status) {
-  const root = document.documentElement
-  const getVar = (name) => getComputedStyle(root).getPropertyValue(name).trim()
-  const colorMap = {
-    CREATED: getVar('--status-info') || '#909399',
-    PENDING: getVar('--status-warning') || '#E6A23C',
-    STARTED: getVar('--status-primary') || '#409EFF',
-    PAUSED: getVar('--status-warning') || '#E6A23C',
-    SUCCESS: getVar('--status-success') || '#67C23A',
-    PARTIAL: getVar('--status-success') || '#67C23A',
-    COMPLETED: getVar('--status-success') || '#67C23A',
-    FAILURE: getVar('--status-danger') || '#F56C6C',
-    STOPPED: getVar('--status-info') || '#909399',
-    REVOKED: getVar('--status-info') || '#909399'
-  }
-  return colorMap[status] || getVar('--status-primary') || '#409EFF'
+  const tone = taskStatusType(status)
+  const fallback = { info: '#909399', primary: '#409EFF', success: '#67C23A', warning: '#E6A23C', danger: '#F56C6C' }
+  return getComputedStyle(document.documentElement).getPropertyValue('--status-' + tone).trim() || fallback[tone]
 }
 
-function getStatusText(row) {
-  const statusMap = {
-    CREATED: t('task.created'),
-    PENDING: t('task.pendingExec'),
-    STARTED: t('task.executing'),
-    PAUSED: t('task.paused'),
-    PARTIAL: t('task.completed'),
-    SUCCESS: t('task.completed'),
-    FAILURE: t('task.execFailed'),
-    STOPPED: t('task.stopped'),
-    REVOKED: t('task.revoked')
-  }
-  if (row?.status && statusMap[row.status]) return statusMap[row.status]
-  if (!row?.status) {
-    if (row?.progress >= 100 || (row?.subTaskCount > 0 && row?.subTaskDone >= row?.subTaskCount)) return t('task.completed')
-    if (row?.progress > 0 || row?.subTaskDone > 0) return t('task.executing')
-    return t('task.created')
-  }
-  return row?.status || t('task.unknown')
+function clearSnapshot() {
+  task.value = {}
+  lastSuccess.value = null
+  logsOpen.value = false
+  resetLogs()
 }
 
-async function loadDetail() {
-  if (!taskId.value) {
-    notFound.value = true
-    return
-  }
+async function loadDetail({ refreshReminder = false } = {}) {
+  const id = taskId.value
+  if (disposed || !id || accessBlocked.value) return
+  stopAutoRefresh()
+  const request = ++detailRequest
   loading.value = true
   try {
-    const res = await getTaskDetail({ id: taskId.value })
-    if (res.code === 0 && res.data) {
-      task.value = res.data
-      notFound.value = false
-    } else if (res.code === 404) {
-      notFound.value = true
-      task.value = {}
-    } else {
-      ElMessage.error(res.msg || t('task.taskNotFound'))
-      notFound.value = true
+    const res = await getTaskDetail({ id })
+    if (request !== detailRequest) return
+    if (!successfulResponse(res)) throw res?.code === 0 ? res.data : res
+    if (typeof res.data?.id !== 'string' || res.data.id.toLowerCase() !== id.toLowerCase()) {
+      throw new Error('Unexpected task record')
     }
-  } catch (e) {
-    console.error('load task detail failed:', e)
-    ElMessage.error((e && e.message) || t('task.taskNotFound'))
-    notFound.value = true
+    task.value = taskForDisplay(res.data)
+    lastSuccess.value = new Date()
+    detailError.value = null
+    if (refreshReminder) ++reminderRevision.value
+    if (logsOpen.value) await loadTaskLogs()
+  } catch (error) {
+    if (request !== detailRequest) return
+    detailError.value = (error?.response?.status ?? error?.code) === 400 ? 'invalidId' : recordReadIssue(error)
+    if (accessBlocked.value) clearTaskFilters()
+    if (!detailFailed.value) clearSnapshot()
   } finally {
-    loading.value = false
+    // 上次详情处于执行中时，刷新失败后仍允许自动恢复。慢请求不会重叠。
+    if (request === detailRequest) {
+      loading.value = false
+      if (shouldAutoRefresh.value) refreshTimer = setTimeout(loadDetail, 5000)
+    }
   }
-  // 根据状态启停自动刷新
-  scheduleAutoRefresh()
 }
 
-function scheduleAutoRefresh() {
-  stopAutoRefresh()
-  if (shouldAutoRefresh.value) {
-    refreshTimer = setInterval(() => {
-      loadDetail()
-      loadTaskLogs()
-    }, 5000)
-  }
-}
+usePageRefresh(() => loadDetail({ refreshReminder: true }))
 
 function stopAutoRefresh() {
   if (refreshTimer) {
-    clearInterval(refreshTimer)
+    clearTimeout(refreshTimer)
     refreshTimer = null
   }
 }
 
 function goBack() {
-  router.push('/task')
+  const query = taskListQuery(route.query)
+  if (task.value.archived && route.query.from !== 'records') query.archived = '1'
+  router.push({ path: '/task', query })
 }
 
 function goEdit() {
-  router.push({ path: '/task/create', query: { id: task.value.id } })
+  if (detailFailed.value || !canEditTask(task.value, user)) return
+  router.push(taskEditLocation(task.value.id, route.query))
 }
 
 function viewReport() {
-  router.push({ path: '/report', query: { taskId: task.value.id } })
+  router.push({ path: '/report', query: {
+    taskId: task.value.id, from: 'record-detail', ...taskListQuery(route.query),
+    ...(route.query.from === 'records' ? { origin: 'records' } : {})
+  } })
 }
 
-async function handleStart() {
-  const res = await startTask({ id: task.value.id })
-  if (res.code === 0) {
-    ElMessage.success(t('task.taskStarted'))
+function submitChange(expectedStatus, send, confirmed) {
+  const { id, status, archived } = task.value
+  const session = user.loginRevision
+  const current = () => !disposed && user.isAdmin && session === user.loginRevision &&
+    !accessBlocked.value && task.value.id === id
+  if (!current() || detailFailed.value || archived !== false || status !== expectedStatus) return
+  return submitOnce(id, send, current, () => confirmed(id))
+}
+
+function handleStart() {
+  return submitChange('CREATED', startTask, async id => {
+    feedback.success(t('task.taskStarted'))
     await loadDetail()
-    setTimeout(() => loadDetail(), 2000)
-  } else {
-    ElMessage.error(res.msg)
-  }
+    if (!disposed && task.value.id === id) {
+      stopAutoRefresh()
+      refreshTimer = setTimeout(loadDetail, 2000)
+    }
+  })
+}
+
+// 确认弹窗打开时，自动刷新可能失败，或用户已切换到另一个任务。
+async function confirmTaskChange(message) {
+  const { id, status, archived } = task.value
+  const snapshot = task.value
+  if (!user.isAdmin || !id || !status || archived !== false || detailFailed.value) return false
+  const session = user.loginRevision
+  try {
+    await ElMessageBox.confirm(t(message), t('common.tip'), { type: 'warning' })
+  } catch { return false }
+  if (disposed || session !== user.loginRevision) return false
+  const interrupting = message === 'task.confirmPause' || message === 'task.confirmStop'
+  if (user.isAdmin && !detailFailed.value && !loading.value && task.value.id === id && sameTaskState(snapshot, task.value) &&
+      (interrupting || task.value === snapshot)) return true
+  feedback.warning(t('task.interruptionSkipped'))
+  return false
 }
 
 async function handlePause() {
-  await ElMessageBox.confirm(t('task.confirmPause'), t('common.tip'), { type: 'warning' })
+  if (!await confirmTaskChange('task.confirmPause')) return
   const res = await pauseTask({ id: task.value.id })
   if (res.code === 0) {
-    ElMessage.success(t('task.taskPaused'))
+    feedback.success(t('task.taskPaused'))
     await loadDetail()
   } else {
-    ElMessage.error(res.msg)
+    feedback.error(res.msg || t('common.operationFailed'))
   }
 }
 
-async function handleResume() {
-  const res = await resumeTask({ id: task.value.id })
-  if (res.code === 0) {
-    ElMessage.success(t('task.taskResumed'))
-    await loadDetail()
-  } else {
-    ElMessage.error(res.msg)
-  }
+function handleResume() {
+  return submitChange('PAUSED', resumeTask, () => {
+    feedback.success(t('task.taskResumed'))
+    return loadDetail()
+  })
 }
 
 async function handleStop() {
-  await ElMessageBox.confirm(t('task.confirmStop'), t('common.tip'), { type: 'warning' })
+  if (!await confirmTaskChange('task.confirmStop')) return
   const res = await stopTask({ id: task.value.id })
   if (res.code === 0) {
-    ElMessage.success(t('task.taskStopped'))
+    feedback.success(t('task.taskStopped'))
     await loadDetail()
   } else {
-    ElMessage.error(res.msg)
+    feedback.error(res.msg || t('common.operationFailed'))
   }
 }
 
 async function handleRetry() {
-  await ElMessageBox.confirm(t('task.confirmRetry'), t('common.tip'), { type: 'warning' })
-  const res = await retryTask({ id: task.value.id })
-  if (res.code === 0) {
-    ElMessage.success(res.msg || t('task.newTaskCreated'))
-    await loadDetail()
-  } else {
-    ElMessage.error(res.msg)
-  }
+  if (!await confirmTaskChange('task.confirmRetry')) return
+  const id = task.value.id
+  const res = await retryTask({ id })
+  if (!disposed && task.value.id === id) return showRetryResult(res)
 }
 
-async function handleDelete() {
-  await ElMessageBox.confirm(t('task.confirmDeleteTask'), t('common.tip'), { type: 'warning' })
-  const res = await deleteTask({ id: task.value.id })
-  if (res.code === 0) {
-    ElMessage.success(t('task.deleteSuccess'))
-    stopAutoRefresh()
-    router.push('/task')
-  } else {
-    ElMessage.error(res.msg)
-  }
+function handleArchive() {
+  const snapshot = task.value
+  const current = () => user.isAdmin && !disposed && !detailFailed.value && task.value === snapshot && canArchiveTask(snapshot)
+  if (!current()) return
+  return changeArchive([task.value], current, loadDetail)
 }
 
-onMounted(async () => {
-  await loadDetail()
-  loadTaskLogs()
-})
+// 同一路由的不同查询参数会复用组件。切换任务时不能沿用前一条任务的快照。
+watch([taskId, () => user.userId, () => user.token, () => user.role, () => user.canAccess('/task/detail')], () => {
+  stopAutoRefresh()
+  ++detailRequest
+  clearSnapshot()
+  detailError.value = user.token === '' ? 'expired' : user.canAccess('/task/detail') ? null : 'denied'
+  if (accessBlocked.value) clearTaskFilters()
+  loading.value = false
+  loadDetail()
+}, { immediate: true })
 
 onUnmounted(() => {
+  disposed = true
+  ++detailRequest
   stopAutoRefresh()
 })
 </script>
 
 <style lang="scss" scoped>
 .task-detail-page {
-  padding: 16px 20px;
+  container: task-detail / inline-size;
+  min-width: 0;
+  overflow-wrap: anywhere;
 
-  --log-bg: #1a1b26;
-  --log-line-odd-bg: rgba(255, 255, 255, 0.02);
-  --log-line-hover-bg: rgba(255, 255, 255, 0.06);
-  --log-ln-color: #565f89;
-  --log-time-color: #7aa2f7;
-  --log-body-color: #c0caf5;
-  --log-worker-color: #7aa2f7;
-  --log-worker-bg: rgba(122, 162, 247, 0.1);
-  --lvl-error-color: #fff;
-  --lvl-error-bg: rgba(247, 118, 142, 0.8);
-  --lvl-warn-color: #1a1b26;
-  --lvl-warn-bg: rgba(224, 175, 104, 0.85);
-  --lvl-info-color: #9ece6a;
-  --lvl-info-bg: rgba(158, 206, 106, 0.12);
-  --lvl-debug-color: #565f89;
-  --lvl-debug-bg: rgba(86, 95, 137, 0.15);
-  --log-error-color: #f7768e;
-  --log-warn-color: #e0af68;
-  --log-debug-color: #565f89;
+  .detail-error {
+    margin-bottom: var(--ui-gap);
+  }
 
   .detail-toolbar {
     display: flex;
     align-items: center;
-    gap: 16px;
-    margin-bottom: 16px;
+    gap: 12px;
+    margin-bottom: var(--ui-gap);
     flex-wrap: wrap;
 
     .toolbar-title {
@@ -683,9 +615,11 @@ onUnmounted(() => {
       align-items: center;
       gap: 10px;
       flex: 1;
-      min-width: 200px;
+      flex-wrap: wrap;
+      min-width: min(100%, 175px);
 
       .title-text {
+        margin: 0;
         font-size: 18px;
         font-weight: 600;
         color: var(--el-text-color-primary);
@@ -697,252 +631,209 @@ onUnmounted(() => {
       align-items: center;
       gap: 8px;
       flex-wrap: wrap;
+      min-width: 0;
+
+      .el-button {
+        margin-left: 0;
+        max-width: 100%;
+        white-space: normal;
+        height: auto;
+        min-height: 30px;
+      }
     }
   }
 
   .section-card {
-    margin-bottom: 16px;
+    margin-bottom: var(--ui-gap);
   }
 
-  .overview-card {
-    .detail-header {
-      display: flex;
-      align-items: center;
-      gap: 24px;
-      flex-wrap: wrap;
+  .detail-header {
+    display: flex;
+    align-items: center;
+    gap: 12px 24px;
+    flex-wrap: wrap;
+  }
 
-      .detail-header-main {
-        flex: 1;
-        min-width: 280px;
+  .detail-header-main {
+    flex: 1 1 280px;
+    min-width: 0;
+  }
 
-        .task-title {
-          margin: 0;
-          font-size: 20px;
-          font-weight: 600;
-          color: var(--el-text-color-primary);
-        }
+  .task-title {
+    margin: 8px 0;
+    font-size: 21px;
+    line-height: 1.35;
+    font-weight: 600;
+    color: var(--el-text-color-primary);
+  }
 
-        .task-target {
-          display: flex;
-          align-items: center;
-          gap: 6px;
-          margin-top: 10px;
-          color: var(--el-text-color-regular);
+  .task-meta,
+  .assessment-line {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px 12px;
+    color: var(--el-text-color-regular);
+    font-size: 13px;
+  }
 
-          .target-text {
-            word-break: break-all;
-          }
-        }
+  .task-meta,
+  .time-cards {
+    font-variant-numeric: tabular-nums;
+  }
 
-        .task-meta {
-          display: flex;
-          align-items: center;
-          gap: 18px;
-          margin-top: 10px;
-          flex-wrap: wrap;
+  .assessment-line :deep(.assessment-note) {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--el-text-color-primary);
+  }
 
-          .meta-item {
-            display: inline-flex;
-            align-items: center;
-            gap: 4px;
-            font-size: 13px;
-            color: var(--el-text-color-secondary);
-          }
-        }
-      }
+  .partial-hint {
+    margin-top: 12px;
+    color: color-mix(in srgb, var(--el-color-warning) 30%, var(--ui-text));
+    overflow-wrap: anywhere;
+    :deep(.el-alert__title) { line-height: 1.65; white-space: pre-line; }
+    :deep(.el-alert__description) { color: var(--ui-text); line-height: 1.6; }
+  }
 
-      .progress-circle-wrapper {
-        text-align: center;
+  .failure-hint {
+    margin-top: 12px;
+    overflow-wrap: anywhere;
+    :deep(.el-alert__title) { color: var(--ui-text); line-height: 1.6; }
+  }
 
-        .progress-value {
-          font-size: 18px;
-          font-weight: 600;
-          color: var(--el-text-color-primary);
-        }
+  .progress-circle-wrapper {
+    text-align: center;
+    margin-inline: auto;
+  }
 
-        .subtask-info {
-          margin-top: 6px;
-          font-size: 12px;
-          color: var(--el-text-color-secondary);
-        }
-      }
-    }
+  .progress-value {
+    font-size: 17px;
+    font-weight: 600;
+    color: var(--el-text-color-primary);
+  }
+
+  .subtask-info {
+    margin-top: 6px;
+    font-size: 13px;
+    color: var(--el-text-color-regular);
   }
 
   .time-cards {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 176px), 1fr));
     gap: 12px;
-    margin-bottom: 16px;
+    margin: 16px 0 0;
+    padding-top: 14px;
+    border-top: 1px solid var(--ui-border);
 
-    .time-card {
-      display: flex;
-      align-items: center;
-      gap: 12px;
-      padding: 14px 16px;
-      background: var(--el-fill-color-light);
-      border-radius: 8px;
-      border: 1px solid var(--el-border-color-lighter);
-
-      .time-icon {
-        font-size: 22px;
-        color: var(--el-color-primary);
-      }
-
-      .time-content {
-        display: flex;
-        flex-direction: column;
-
-        .time-label {
-          font-size: 12px;
-          color: var(--el-text-color-secondary);
-        }
-
-        .time-value {
-          font-size: 14px;
-          color: var(--el-text-color-primary);
-          margin-top: 2px;
-        }
-      }
+    dt {
+      font-size: 13px;
+      color: var(--el-text-color-regular);
+    }
+    dd {
+      margin: 4px 0 0;
+      font-size: 14px;
+      color: var(--el-text-color-primary);
     }
   }
 
-  .section-title {
-    display: flex;
-    align-items: center;
-    gap: 8px;
+  .source-hint {
+    margin: 0 0 12px;
+    font-size: 13px;
+    line-height: 1.6;
+    color: var(--el-text-color-regular);
+  }
+
+  .overview-card .source-hint { margin: 14px 0 0; }
+
+  .section-title,
+  .read-panel > summary {
+    margin: 0;
     font-size: 15px;
     font-weight: 600;
+    line-height: 1.45;
     color: var(--el-text-color-primary);
-    margin-bottom: 14px;
+  }
+
+  .section-title { margin-bottom: 12px; }
+
+  .read-panel {
+    min-width: 0;
+
+    > summary {
+      cursor: pointer;
+      padding-block: 14px;
+      &::marker { color: var(--el-color-primary); }
+      &:hover { color: var(--el-color-primary); }
+    }
+  }
+
+  .read-panel.section-card {
+    padding-inline: var(--ui-gap);
+    background: var(--ui-surface);
+    border: 1px solid var(--ui-border);
+    border-radius: var(--ui-radius);
+    &[open] { padding-bottom: var(--ui-gap); }
+  }
+
+  .evidence-card .read-panel {
+    border-top: 1px solid var(--ui-border);
+
+    > summary {
+      font-size: 14px;
+      padding-block: 12px;
+    }
+    &[open] { padding-bottom: 12px; }
+  }
+
+  .read-panel :is(summary, [tabindex="0"]):focus-visible {
+    outline: 2px solid var(--el-color-primary);
+    outline-offset: 2px;
+    border-radius: 4px;
   }
 
   .result-content {
+    max-height: min(360px, 50vh);
+    overflow: auto;
     padding: 12px 14px;
     background: var(--el-fill-color-light);
     border-radius: 6px;
     color: var(--el-text-color-regular);
     white-space: pre-wrap;
-    word-break: break-all;
     font-size: 13px;
     line-height: 1.6;
   }
 
-  // 日志区域
-  .log-section-title {
-    justify-content: space-between;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 8px;
-
-    .title-left {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-    }
-  }
-
   .log-toolbar {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
-
-    .log-count {
-      font-size: 12px;
-      color: var(--el-text-color-secondary);
-      white-space: nowrap;
-    }
+    margin-bottom: 12px;
   }
 
-  .log-skeleton {
-    padding: 16px;
+  .log-panel .el-pagination {
+    margin-top: 12px;
+    flex-wrap: wrap;
   }
 
   .log-empty {
     padding: 20px 0;
   }
 
-  .log-box {
-    max-height: 400px;
-    overflow-y: auto;
-    padding: 8px 0;
-    font-family: 'Cascadia Code', 'JetBrains Mono', 'Consolas', 'Menlo', monospace;
-    font-size: 12px;
-    line-height: 1.8;
-    background: var(--log-bg);
-    border-radius: 6px;
+  .log-container {
+    max-height: min(480px, 55dvh);
   }
 
-  .log-line {
-    display: flex;
-    align-items: baseline;
-    gap: 0;
-    padding: 2px 12px 2px 0;
-    transition: background 0.1s;
-    &:nth-child(odd) { background: var(--log-line-odd-bg); }
-    &:hover { background: var(--log-line-hover-bg); }
+  @container task-detail (max-width: 640px) {
+    .toolbar-actions { width: 100%; }
+    .time-cards { grid-template-columns: 1fr; gap: 8px; }
+    .time-cards > div {
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 4px 12px;
+    }
+    .time-cards dd { margin: 0; }
   }
-
-  .log-ln {
-    display: inline-block;
-    width: 42px;
-    min-width: 42px;
-    text-align: right;
-    padding-right: 10px;
-    color: var(--log-ln-color);
-    font-size: 11px;
-    user-select: none;
-    flex-shrink: 0;
-  }
-
-  .log-time {
-    color: var(--log-time-color);
-    font-size: 11px;
-    margin-right: 8px;
-    white-space: nowrap;
-    flex-shrink: 0;
-  }
-
-  .log-level {
-    display: inline-block;
-    min-width: 44px;
-    padding: 0 5px;
-    margin-right: 6px;
-    text-align: center;
-    font-size: 10px;
-    font-weight: 600;
-    border-radius: 3px;
-    flex-shrink: 0;
-  }
-
-  .lvl-error { color: var(--lvl-error-color); background: var(--lvl-error-bg); }
-  .lvl-warn { color: var(--lvl-warn-color); background: var(--lvl-warn-bg); }
-  .lvl-info { color: var(--lvl-info-color); background: var(--lvl-info-bg); }
-  .lvl-debug { color: var(--lvl-debug-color); background: var(--lvl-debug-bg); }
-
-  .log-worker {
-    display: inline-block;
-    padding: 0 5px;
-    margin-right: 6px;
-    font-size: 11px;
-    color: var(--log-worker-color);
-    background: var(--log-worker-bg);
-    border-radius: 3px;
-    flex-shrink: 0;
-  }
-
-  .log-body {
-    color: var(--log-body-color);
-    word-break: break-all;
-    white-space: pre-wrap;
-    flex: 1;
-    min-width: 0;
-  }
-
-  .log-error .log-body { color: var(--log-error-color); }
-  .log-warn .log-body { color: var(--log-warn-color); }
-  .log-debug .log-body { color: var(--log-debug-color); }
 
   .strategy-overview {
     margin-bottom: 16px;
@@ -997,7 +888,7 @@ onUnmounted(() => {
 
   .module-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(min(260px, 100%), 1fr));
     gap: 12px;
 
     .module-card {
@@ -1050,25 +941,4 @@ onUnmounted(() => {
   }
 }
 
-:global(html:not(.dark) .task-detail-page) {
-  --log-bg: #f8f9fc;
-  --log-line-odd-bg: rgba(0, 0, 0, 0.02);
-  --log-line-hover-bg: rgba(0, 0, 0, 0.05);
-  --log-ln-color: #9aa0b8;
-  --log-time-color: #3b6ff5;
-  --log-body-color: #343b58;
-  --log-worker-color: #3b6ff5;
-  --log-worker-bg: rgba(59, 111, 245, 0.08);
-  --lvl-error-color: #fff;
-  --lvl-error-bg: #f56c6c;
-  --lvl-warn-color: #fff;
-  --lvl-warn-bg: #e6a23c;
-  --lvl-info-color: #2d7d2d;
-  --lvl-info-bg: rgba(103, 194, 58, 0.15);
-  --lvl-debug-color: #606266;
-  --lvl-debug-bg: rgba(144, 147, 153, 0.12);
-  --log-error-color: #c64343;
-  --log-warn-color: #8f5e15;
-  --log-debug-color: #909399;
-}
 </style>

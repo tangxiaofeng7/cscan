@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 
+	"cscan/api/internal/middleware"
 	"cscan/api/internal/svc"
 	"cscan/api/internal/types"
 	"cscan/internal/scheduler"
@@ -30,10 +32,10 @@ func NewChunkProgressLogic(ctx context.Context, svcCtx *svc.ServiceContext) *Chu
 
 // ChunkProgress 获取任务分片进度
 func (l *ChunkProgressLogic) ChunkProgress(req *types.ChunkProgressReq) (resp *types.ChunkProgressResp, err error) {
-	if req.TaskId == "" {
+	if strings.TrimSpace(req.TaskId) == "" || !publicSettingText(req.TaskId) {
 		return &types.ChunkProgressResp{
 			Code: 400,
-			Msg:  "任务ID不能为空",
+			Msg:  "任务编号无效",
 		}, nil
 	}
 
@@ -43,16 +45,27 @@ func (l *ChunkProgressLogic) ChunkProgress(req *types.ChunkProgressReq) (resp *t
 	// 获取分片进度
 	progress, err := chunkManager.GetChunkProgress(l.ctx, req.TaskId)
 	if err != nil {
-		l.Logger.Errorf("Failed to get chunk progress for task %s: %v", req.TaskId, err)
+		l.Logger.Errorf("Failed to read chunk progress: %T", err)
 		return &types.ChunkProgressResp{
 			Code: 500,
-			Msg:  fmt.Sprintf("获取分片进度失败: %v", err),
+			Msg:  "无法读取或核对分片信息",
 		}, nil
 	}
 
 	// 转换为响应格式
 	chunks := make([]types.ChunkStatus, 0, len(progress.Chunks))
+	showNames := middleware.CanReadResourceNames(l.ctx)
+	unknown := 0
 	for _, chunk := range progress.Chunks {
+		if !publicSettingText(chunk.ChunkId) {
+			return &types.ChunkProgressResp{Code: 500, Msg: "无法核对分片进度"}, nil
+		}
+		if !showNames || !publicSettingText(chunk.WorkerName) {
+			chunk.WorkerName = ""
+		}
+		if chunk.Status == "UNKNOWN" {
+			unknown++
+		}
 		chunks = append(chunks, types.ChunkStatus{
 			ChunkId:     chunk.ChunkId,
 			Status:      chunk.Status,
@@ -67,9 +80,15 @@ func (l *ChunkProgressLogic) ChunkProgress(req *types.ChunkProgressReq) (resp *t
 		})
 	}
 
+	code, message := 0, "获取成功"
+	if unknown == len(chunks) {
+		code, message = 500, "无法核对分片进度"
+	} else if unknown > 0 {
+		code, message = 206, "部分分片进度无法确认"
+	}
 	return &types.ChunkProgressResp{
-		Code:            0,
-		Msg:             "获取成功",
+		Code:            code,
+		Msg:             message,
 		TaskId:          progress.TaskId,
 		TotalChunks:     progress.TotalChunks,
 		CompletedChunks: progress.CompletedChunks,

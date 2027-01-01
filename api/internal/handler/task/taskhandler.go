@@ -1,11 +1,15 @@
 package task
 
 import (
+	"context"
 	"net/http"
+	"slices"
 
 	"cscan/api/internal/logic"
+	"cscan/api/internal/middleware"
 	"cscan/api/internal/svc"
 	"cscan/api/internal/types"
+	"cscan/internal/model"
 	"cscan/pkg/response"
 
 	"github.com/zeromicro/go-zero/rest/httpx"
@@ -16,7 +20,7 @@ func MainTaskListHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.MainTaskListReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -35,7 +39,7 @@ func MainTaskDetailHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.MainTaskDetailReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -54,7 +58,7 @@ func MainTaskCreateHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.MainTaskCreateReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -68,12 +72,31 @@ func MainTaskCreateHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	}
 }
 
-// MainTaskDeleteHandler 删除任务
+func MainTaskArchiveHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
+	return taskArchiveHandler(svcCtx, true)
+}
+
+func MainTaskRestoreHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
+	return taskArchiveHandler(svcCtx, false)
+}
+
+func taskArchiveHandler(svcCtx *svc.ServiceContext, archive bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req types.MainTaskBatchDeleteReq
+		if !middleware.ReadTaskArchive(w, r, &req) {
+			response.ParamError(w, "请求参数格式错误")
+			return
+		}
+		httpx.OkJson(w, logic.SetTaskArchive(r.Context(), svcCtx, req.Ids, archive))
+	}
+}
+
+// MainTaskDeleteHandler 旧版单条归档入口
 func MainTaskDeleteHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.MainTaskDeleteReq
-		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+		if !middleware.ReadTaskArchive(w, r, &req) {
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -87,12 +110,12 @@ func MainTaskDeleteHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	}
 }
 
-// MainTaskBatchDeleteHandler 批量删除任务
+// MainTaskBatchDeleteHandler 旧版批量归档入口
 func MainTaskBatchDeleteHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.MainTaskBatchDeleteReq
-		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+		if !middleware.ReadTaskArchive(w, r, &req) {
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -111,7 +134,7 @@ func MainTaskRetryHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.MainTaskRetryReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -130,7 +153,7 @@ func MainTaskStartHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.MainTaskControlReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -149,7 +172,7 @@ func MainTaskPauseHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.MainTaskControlReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -168,7 +191,7 @@ func MainTaskResumeHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.MainTaskControlReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -187,7 +210,7 @@ func MainTaskStopHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.MainTaskControlReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -218,8 +241,8 @@ func TaskProfileListHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 func TaskProfileSaveHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.TaskProfileSaveReq
-		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+		if !middleware.ReadTaskProfileWrite(w, r, &req) {
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -237,8 +260,8 @@ func TaskProfileSaveHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 func TaskProfileDeleteHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.TaskProfileDeleteReq
-		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+		if !middleware.ReadTaskProfileWrite(w, r, &req) {
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -265,12 +288,47 @@ func TaskStatHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	}
 }
 
+// 保留中间件的令牌权限检查，并按数据库中的当前账号和角色复核对应页面的编辑权限。
+func checkRecordEditAccess(ctx context.Context, s *svc.ServiceContext, path string) *types.BaseResp {
+	denied := &types.BaseResp{Code: http.StatusForbidden, Msg: "无权编辑该记录"}
+	uid := middleware.GetUserId(ctx)
+	if uid == "" {
+		return denied
+	}
+	if s == nil || s.UserModel == nil || s.RoleModel == nil {
+		return &types.BaseResp{Code: http.StatusInternalServerError, Msg: "无法确认编辑权限"}
+	}
+	user, err := s.UserModel.FindById(ctx, uid)
+	if err != nil {
+		return &types.BaseResp{Code: http.StatusInternalServerError, Msg: "无法确认账号权限"}
+	}
+	if user == nil || user.Status != model.StatusEnable {
+		return denied
+	}
+	roleName := user.Role
+	if roleName == "" {
+		roleName = model.RoleUser
+	}
+	role, err := s.RoleModel.FindByName(ctx, roleName)
+	if err != nil {
+		return &types.BaseResp{Code: http.StatusInternalServerError, Msg: "无法确认编辑权限"}
+	}
+	if role == nil || !slices.Contains(role.MenuPaths, path) {
+		return denied
+	}
+	return nil
+}
+
 // MainTaskUpdateHandler 更新任务
 func MainTaskUpdateHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if failure := checkRecordEditAccess(r.Context(), svcCtx, "/task/edit/:id"); failure != nil {
+			httpx.WriteJson(w, failure.Code, failure)
+			return
+		}
 		var req types.MainTaskUpdateReq
-		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+		if !readRecordRequest(w, r, &req) {
+			response.ParamError(w, "请核对草稿信息和版本")
 			return
 		}
 
@@ -289,7 +347,7 @@ func GetTaskLogsHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.GetTaskLogsReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -307,8 +365,9 @@ func GetTaskLogsHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 func ChunkProgressHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.ChunkProgressReq
-		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+		if r.URL.RawQuery != "" || r.URL.ForceQuery ||
+			!middleware.ReadSettingsObject(w, r, map[string]any{"taskId": &req.TaskId}, "taskId") {
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -327,7 +386,7 @@ func ChunkPreviewHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.ChunkPreviewReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 

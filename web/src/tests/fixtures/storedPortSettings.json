@@ -1,0 +1,17 @@
+{
+  "enable": true,
+  "tool": "naabu",
+  "rate": 500,
+  "ports": "top1000",
+  "portThreshold": 0,
+  "scanType": "c",
+  "targetTimeout": 85,
+  "probeTimeoutMs": 850,
+  "skipHostDiscovery": false,
+  "excludeCDN": true,
+  "excludeHosts": "excluded.invalid",
+  "workers": 17,
+  "retries": 0,
+  "warmUpTime": 0,
+  "verify": true
+}

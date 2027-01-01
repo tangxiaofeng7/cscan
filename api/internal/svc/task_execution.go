@@ -301,7 +301,31 @@ func (s *ServiceContext) UpdateTask(ctx context.Context, taskId, mainTaskId, lea
 	); err != nil {
 		return fmt.Errorf("finalize guarded task update: %w", err)
 	}
+	if isWorkerTerminalState(state) && state != model.TaskStatusSuccess && state != "COMPLETED" {
+		s.reconcilePendingReverify(&leasedTask, state)
+	}
 	return nil
+}
+
+// reconcilePendingReverify closes the reverifying state when a reverify task ends without
+// the worker delivering a conclusion (report failure, lease loss, stop).
+func (s *ServiceContext) reconcilePendingReverify(task *scheduler.TaskInfo, state string) {
+	var cfg struct {
+		TaskType string `json:"taskType"`
+	}
+	if err := json.Unmarshal([]byte(task.Config), &cfg); err != nil || cfg.TaskType != "vuln_reverify" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	changed, err := s.GetVulModel().FailPendingReverifyByTask(ctx, task.TaskId)
+	if err != nil {
+		logx.Errorf("[UpdateTask] fail pending reverify for task %s: %v", task.TaskId, err)
+		return
+	}
+	if changed > 0 {
+		logx.Infof("[UpdateTask] task %s ended with %s before reporting; %d pending reverifies marked inconclusive", task.TaskId, state, changed)
+	}
 }
 
 func isValidObjectID(s string) bool {
@@ -502,7 +526,7 @@ func (s *ServiceContext) IncrSubTaskDone(ctx context.Context, taskId, mainTaskId
 	}
 	canonicalPhase := canonicalTaskPhaseName(phase)
 	normalizedPhase := normalizeWorkerPhaseSummary(taskId, phase, incrAmount, phaseResult, taskSummary)
-	normalizedPhase.LeaseGeneration = scheduler.LeaseGenerationHash(leaseToken)
+	normalizedPhase.LeaseGeneration = scheduler.LeaseGenerationHash(operation.LeaseToken)
 	reportIdentity := canonicalPhase
 	if isCompleted {
 		reportIdentity = "complete"
@@ -511,7 +535,7 @@ func (s *ServiceContext) IncrSubTaskDone(ctx context.Context, taskId, mainTaskId
 		reportIdentity = "complete-intermediate"
 	}
 	reportKey := model.TaskPhaseReportKey(taskId, reportIdentity)
-	task, recorded, err := taskModel.RecordPhaseSummaryForDispatch(mongoCtx, mainTaskId,
+	task, recorded, err := taskModel.RecordLeasedPhaseSummaryForDispatch(mongoCtx, mainTaskId,
 		leasedTask.DispatchGeneration, reportKey, normalizedPhase, incrAmount)
 	if errors.Is(err, model.ErrTaskDispatchConflict) || errors.Is(err, model.ErrTaskParentFenced) {
 		current, findErr := taskModel.FindById(mongoCtx, mainTaskId)
