@@ -27,21 +27,21 @@ type OpenAssetsReq struct {
 
 // OpenAssetsResp 资产列表响应
 type OpenAssetsResp struct {
-	Code int            `json:"code"`
-	Msg  string         `json:"msg"`
-	Data *OpenListData  `json:"data,omitempty"`
+	Code int           `json:"code"`
+	Msg  string        `json:"msg"`
+	Data *OpenListData `json:"data,omitempty"`
 }
 
 // OpenAssetDetailReq 资产详情
 type OpenAssetDetailReq struct {
-	Id string `form:"id"` // 资产文档 id
+	Id string `path:"id"` // 资产文档 id
 }
 
 // OpenAssetDetailResp 资产详情响应
 type OpenAssetDetailResp struct {
-	Code int         `json:"code"`
-	Msg  string      `json:"msg"`
-	Data *OpenAsset  `json:"data,omitempty"`
+	Code int        `json:"code"`
+	Msg  string     `json:"msg"`
+	Data *OpenAsset `json:"data,omitempty"`
 }
 
 // OpenVulnsReq 漏洞列表查询
@@ -60,13 +60,13 @@ type OpenVulnsResp struct {
 
 // OpenVulnDetailReq 漏洞详情
 type OpenVulnDetailReq struct {
-	Id string `form:"id"`
+	Id string `path:"id"`
 }
 
 // OpenVulnDetailResp 漏洞详情响应
 type OpenVulnDetailResp struct {
-	Code int       `json:"code"`
-	Msg  string    `json:"msg"`
+	Code int      `json:"code"`
+	Msg  string   `json:"msg"`
 	Data *OpenVul `json:"data,omitempty"`
 }
 
@@ -85,7 +85,7 @@ type OpenCertsResp struct {
 
 // OpenCertDetailReq 证书详情
 type OpenCertDetailReq struct {
-	Id string `form:"id"`
+	Id string `path:"id"`
 }
 
 // OpenCertDetailResp 证书详情响应
@@ -99,56 +99,56 @@ type OpenCertDetailResp struct {
 
 // OpenAsset 资产安全投影（剔除 httpHeader/httpBody/cert/screenshot/banner/memo/icon 等大字段与敏感内容）
 type OpenAsset struct {
-	Id             string   `json:"id"`
-	Authority      string   `json:"authority"`
-	Host           string   `json:"host"`
-	Port           int      `json:"port"`
-	Category       string   `json:"category"`
-	Domain         string   `json:"domain"`
-	Service        string   `json:"service"`
-	Server         string   `json:"server"`
-	Title          string   `json:"title"`
-	App            []string `json:"app"`
-	Fingerprints   []string `json:"fingerprints"`
-	HttpStatus     string   `json:"httpStatus"`
-	Labels         []string `json:"labels"`
-	OrgId          string   `json:"orgId"`
-	ColorTag       string   `json:"colorTag"`
-	IsCDN          bool     `json:"isCdn"`
-	CName          string   `json:"cname"`
-	IsCloud        bool     `json:"isCloud"`
-	IsHTTP         bool     `json:"isHttp"`
-	TaskId         string   `json:"taskId"`
-	Source         string   `json:"source"`
-	RiskScore      float64  `json:"riskScore"`
-	RiskLevel      string   `json:"riskLevel"`
-	CreateTime     string   `json:"createTime"`
-	UpdateTime     string   `json:"updateTime"`
-	FirstSeenTime  string   `json:"firstSeenTime"`
+	Id            string   `json:"id"`
+	Authority     string   `json:"authority"`
+	Host          string   `json:"host"`
+	Port          int      `json:"port"`
+	Category      string   `json:"category"`
+	Domain        string   `json:"domain"`
+	Service       string   `json:"service"`
+	Server        string   `json:"server"`
+	Title         string   `json:"title"`
+	App           []string `json:"app"`
+	Fingerprints  []string `json:"fingerprints"`
+	HttpStatus    string   `json:"httpStatus"`
+	Labels        []string `json:"labels"`
+	OrgId         string   `json:"orgId"`
+	ColorTag      string   `json:"colorTag"`
+	IsCDN         bool     `json:"isCdn"`
+	CName         string   `json:"cname"`
+	IsCloud       bool     `json:"isCloud"`
+	IsHTTP        bool     `json:"isHttp"`
+	TaskId        string   `json:"taskId"`
+	Source        string   `json:"source"`
+	RiskScore     float64  `json:"riskScore"`
+	RiskLevel     string   `json:"riskLevel"`
+	CreateTime    string   `json:"createTime"`
+	UpdateTime    string   `json:"updateTime"`
+	FirstSeenTime string   `json:"firstSeenTime"`
 }
 
 // OpenVul 漏洞安全投影（剔除 request/response/curlCommand/matcherName/extractedResults/pocFile 等证据链）
 type OpenVul struct {
-	Id            string    `json:"id"`
-	Authority     string    `json:"authority"`
-	Host          string    `json:"host"`
-	Port          int       `json:"port"`
-	Url           string    `json:"url"`
-	Source        string    `json:"source"`
-	Severity      string    `json:"severity"`
-	VulName       string    `json:"vulName"`
-	Tags          []string  `json:"tags"`
-	CvssScore     float64   `json:"cvssScore"`
-	CveId         string    `json:"cveId"`
-	CweId         string    `json:"cweId"`
-	Remediation   string    `json:"remediation"`
-	References    []string  `json:"references"`
-	Status        string    `json:"status"`
-	RiskSource    string    `json:"riskSource"`
-	CreateTime    string    `json:"createTime"`
-	UpdateTime    string    `json:"updateTime"`
-	FirstSeenTime string    `json:"firstSeenTime"`
-	LastSeenTime  string    `json:"lastSeenTime"`
+	Id            string   `json:"id"`
+	Authority     string   `json:"authority"`
+	Host          string   `json:"host"`
+	Port          int      `json:"port"`
+	Url           string   `json:"url"`
+	Source        string   `json:"source"`
+	Severity      string   `json:"severity"`
+	VulName       string   `json:"vulName"`
+	Tags          []string `json:"tags"`
+	CvssScore     float64  `json:"cvssScore"`
+	CveId         string   `json:"cveId"`
+	CweId         string   `json:"cweId"`
+	Remediation   string   `json:"remediation"`
+	References    []string `json:"references"`
+	Status        string   `json:"status"`
+	RiskSource    string   `json:"riskSource"`
+	CreateTime    string   `json:"createTime"`
+	UpdateTime    string   `json:"updateTime"`
+	FirstSeenTime string   `json:"firstSeenTime"`
+	LastSeenTime  string   `json:"lastSeenTime"`
 }
 
 // OpenCert 证书安全投影（ARL 风格结构化字段）
