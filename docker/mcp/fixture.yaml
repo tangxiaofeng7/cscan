@@ -1,0 +1,9 @@
+# TestDockerARTEX only. Keep the original lab's internal bridge and database settings.
+services:
+  artex:
+    entrypoint: ["/app/artex-fixture"]
+    environment:
+      CSCAN_DOCKER_LAB: "1"
+      LAB_PASSWORD: ${LAB_PASSWORD:?missing test password}
+  web:
+    profiles: ["unused-web"]

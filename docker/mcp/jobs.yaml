@@ -1,0 +1,68 @@
+# Dedicated, short-lived network. No published ports, workers, host mounts
+# or upstream model providers. The Go test supplies fixed tool selections.
+services:
+  redis:
+    image: redis:7-alpine
+    networks: [isolated]
+    tmpfs: [/data]
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -h 127.0.0.1 ping | grep -qx PONG"]
+      interval: 2s
+      timeout: 5s
+      retries: 20
+  postgres:
+    image: postgres:16-alpine
+    networks: [isolated]
+    tmpfs: [/var/lib/postgresql/data]
+    environment:
+      POSTGRES_USER: artex
+      POSTGRES_DB: artex
+      POSTGRES_PASSWORD: ${LAB_PG:?run verify-jobs.ps1}
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "artex"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+  fixture:
+    image: mongo:6
+    networks: [isolated]
+    tmpfs: [/data/db, /data/configdb]
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+  artex:
+    image: ${COMPOSE_PROJECT_NAME}:receipts
+    platform: linux/amd64
+    working_dir: /app
+    entrypoint: ["/app/artex", "-addr", ":8787", "-proxy", ""]
+    cap_drop: [NET_RAW]
+    networks: [isolated]
+    environment:
+      ARTEX_PG_DSN: postgres://artex:${LAB_PG}@postgres:5432/artex?sslmode=disable
+    depends_on:
+      postgres:
+        condition: service_healthy
+  checks:
+    image: ${COMPOSE_PROJECT_NAME}:receipts
+    platform: linux/amd64
+    network_mode: service:fixture
+    cap_drop: [NET_RAW]
+    entrypoint: ["/checks", "-test.run", "^TestMCPOriginalARTEXReceipts$$", "-test.v", "-test.timeout=160s"]
+    environment:
+      CSCAN_ARTEX_JOB_LAB: "1"
+      CSCAN_TEST_MONGO_URI: mongodb://127.0.0.1:27017/?directConnection=true
+    depends_on:
+      fixture:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      artex:
+        condition: service_started
+networks:
+  isolated:
+    internal: true
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated

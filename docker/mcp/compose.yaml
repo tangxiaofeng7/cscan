@@ -1,0 +1,78 @@
+# Disposable integration lab. Use verify.ps1 to create a unique project per run.
+services:
+  mongodb:
+    image: mongo:6
+    networks: [backend]
+    tmpfs:
+      - /data/db
+      - /data/configdb
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+  redis:
+    image: redis:7-alpine
+    networks: [backend]
+    tmpfs: ["/data"]
+  postgres:
+    image: postgres:16-alpine
+    networks: [backend]
+    tmpfs: ["/var/lib/postgresql/data"]
+    environment:
+      POSTGRES_DB: artex
+      POSTGRES_USER: artex
+      POSTGRES_PASSWORD: ${LAB_PG:?run verify.ps1}
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "artex"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+  cscan-api:
+    image: ${COMPOSE_PROJECT_NAME}:lab
+    networks: [backend]
+    working_dir: /app
+    entrypoint: ["/app/cscan-api", "-f", "/app/cscan.yaml"]
+    environment:
+      CSCAN_JWT_SECRET: ${LAB_JWT:?run verify.ps1}
+      CSCAN_WORKER_KEY: ${LAB_WORKER:?run verify.ps1}
+      CSCAN_MONGO_DB: cscan_mcp_lab
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      redis:
+        condition: service_started
+  web:
+    image: ${COMPOSE_PROJECT_NAME}:lab
+    depends_on: [cscan-api, artex]
+    networks: [ui, backend]
+    cap_drop: [NET_RAW]
+    ports: ["127.0.0.1::80", "127.0.0.1::8080"]
+  artex:
+    image: ${COMPOSE_PROJECT_NAME}:lab
+    networks: [backend]
+    cap_drop: [NET_RAW]
+    platform: linux/amd64
+    working_dir: /app
+    entrypoint: ["/app/artex", "-addr", ":8787", "-proxy", "127.0.0.1:8788"]
+    environment:
+      ARTEX_PG_DSN: postgres://artex:${LAB_PG}@postgres:5432/artex?sslmode=disable
+    depends_on:
+      postgres:
+        condition: service_healthy
+  checks:
+    image: ${COMPOSE_PROJECT_NAME}:lab
+    networks: [backend]
+    entrypoint: ["/checks", "-test.run", "^(TestDockerARTEX|TestInventoryTransport.*)$$", "-test.v", "-test.timeout=150s"]
+    environment:
+      CSCAN_DOCKER_LAB: "1"
+      LAB_PASSWORD: ${LAB_PASSWORD:?run verify.ps1}
+    profiles: ["test"]
+networks:
+  # Independent network namespaces and Docker DNS, without a route off the bridge.
+  backend:
+    driver: bridge
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+  ui: {}

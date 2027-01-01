@@ -1,0 +1,63 @@
+# Temporary cscan-only summary check. No host ports on the backend or databases.
+services:
+  cscan-api:
+    image: ${SUMMARY_IMAGE:?invoke Invoke-DefaultSummary}
+    pull_policy: never
+    network_mode: ${SUMMARY_NETWORK:-bridge}
+    cap_drop: [NET_RAW]
+    working_dir: /app
+    environment:
+      CSCAN_JWT_SECRET: ${LAB_JWT:?run verify.ps1}
+      CSCAN_WORKER_KEY: ${LAB_WORKER:?run verify.ps1}
+      CSCAN_MONGO_DB: cscan_summary
+      CSCAN_MONGO_URI: mongodb://127.0.0.1:27017
+      CSCAN_REDIS_HOST: "127.0.0.1:6379"
+    # Hold the namespace while the databases initialize. The harness releases
+    # this gate only after checking both listeners and the bridge membership.
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        until test -f /tmp/start-summary-api; do sleep 1; done
+        exec /app/cscan-api -f /app/cscan.yaml
+  mongodb:
+    image: mongo:6
+    pull_policy: never
+    network_mode: service:cscan-api
+    cap_drop: [NET_RAW]
+    command: ["mongod", "--bind_ip", "127.0.0.1"]
+    environment:
+      MONGOSH_DISABLE_TELEMETRY: "1"
+    tmpfs: ["/data/db", "/data/configdb"]
+    healthcheck:
+      test: ["CMD", "mongosh", "--host", "127.0.0.1", "--norc", "--quiet", "--eval", "quit(db.adminCommand('ping').ok ? 0 : 1)"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+  redis:
+    image: redis:7-alpine
+    pull_policy: never
+    network_mode: service:cscan-api
+    cap_drop: [NET_RAW]
+    command: ["redis-server", "--bind", "127.0.0.1", "--protected-mode", "yes", "--save", "", "--appendonly", "no"]
+    tmpfs: ["/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -h 127.0.0.1 ping | grep -qx PONG"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+  web:
+    image: ${SUMMARY_IMAGE:?invoke Invoke-DefaultSummary}
+    pull_policy: never
+    network_mode: ${SUMMARY_NETWORK:-bridge}
+    cap_drop: [NET_RAW]
+    environment:
+      SUMMARY_API_IP: ${SUMMARY_API_IP:-127.0.0.1}
+      NGINX_ENVSUBST_FILTER: "^SUMMARY_API_IP"
+    volumes:
+      - type: bind
+        source: ./default-summary.conf
+        target: /etc/nginx/templates/default.conf.template
+        read_only: true
+        bind:
+          create_host_path: false
+    ports: ["127.0.0.1::80"]

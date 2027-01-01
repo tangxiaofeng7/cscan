@@ -1,0 +1,22 @@
+# Standalone down-only inventory for slots created before backendNetwork was recorded.
+services:
+  mongodb:
+    image: mongo:6
+  redis:
+    image: redis:7-alpine
+  postgres:
+    image: postgres:16-alpine
+  cscan-api:
+    image: ${COMPOSE_PROJECT_NAME}:lab
+    depends_on: [mongodb, redis]
+  artex:
+    image: ${COMPOSE_PROJECT_NAME}:lab
+    depends_on: [postgres]
+  web:
+    image: ${COMPOSE_PROJECT_NAME}:lab
+    depends_on: [cscan-api, artex]
+    networks: [default, ui]
+networks:
+  default:
+    internal: true
+  ui: {}

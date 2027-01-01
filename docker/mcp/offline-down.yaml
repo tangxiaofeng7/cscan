@@ -1,0 +1,32 @@
+# Standalone down-only inventory for the earlier shared loopback namespace.
+services:
+  offline:
+    image: ${COMPOSE_PROJECT_NAME}:lab
+    network_mode: none
+    volumes: ["ui-sockets:/run/lab"]
+  mongodb:
+    image: mongo:6
+    network_mode: service:offline
+  redis:
+    image: redis:7-alpine
+    network_mode: service:offline
+  postgres:
+    image: postgres:16-alpine
+    network_mode: service:offline
+  cscan-api:
+    image: ${COMPOSE_PROJECT_NAME}:lab
+    network_mode: service:offline
+    depends_on: [mongodb, redis]
+  artex:
+    image: ${COMPOSE_PROJECT_NAME}:lab
+    network_mode: service:offline
+    depends_on: [postgres]
+  web:
+    image: ${COMPOSE_PROJECT_NAME}:lab
+    networks: [ui]
+    depends_on: [cscan-api, artex]
+    volumes: ["ui-sockets:/run/lab:ro"]
+networks:
+  ui: {}
+volumes:
+  ui-sockets: {}
