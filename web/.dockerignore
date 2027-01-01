@@ -1,12 +1,39 @@
 # 依赖
 node_modules
+**/.npmrc
+**/*.key
+**/*.pem
+**/*.pfx
 
 # 构建产物
 dist
+demo
+vercel.json
 
 # IDE
 .idea
 .vscode
 
 # 日志
-*.log
+**/log
+**/logs
+**/*.log
+**/*.log.[0-9]*
+
+# 本地环境、示例及编辑器临时副本
+**/.[eE][nN][vV]
+**/.[eE][nN][vV].*
+**/.[eE][nN][vV]~
+**/.[eE][nN][vV]-[0-9]*
+**/.[eE][nN][vV]_[0-9]*
+**/#.[eE][nN][vV]*#
+**/..[eE][nN][vV].sw?
+**/..[eE][nN][vV].*.sw?
+**/.envrc
+.e2e-dist
+.replay-*
+coverage
+playwright-report
+playwright.*1225.config.mjs
+test-results*
+blob-report

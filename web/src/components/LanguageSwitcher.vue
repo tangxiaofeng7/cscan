@@ -1,10 +1,8 @@
 <template>
   <el-dropdown @command="handleCommand" trigger="click" class="language-dropdown">
-    <div class="language-switcher" role="button" tabindex="0">
-      <el-icon><Position /></el-icon>
-      <span>{{ getCurrentLanguageLabel() }}</span>
-      <el-icon class="arrow"><ArrowDown /></el-icon>
-    </div>
+    <button type="button" class="language-switcher" :title="getLanguageName(localeStore.currentLocale)">
+      <Languages :size="20" aria-hidden="true" />
+    </button>
     <template #dropdown>
       <el-dropdown-menu>
         <el-dropdown-item 
@@ -21,14 +19,10 @@
 </template>
 
 <script setup>
+import { Languages } from 'lucide-vue-next'
 import { useLocaleStore } from '@/stores/locale'
-import { Position, ArrowDown } from '@element-plus/icons-vue'
 
 const localeStore = useLocaleStore()
-
-function getCurrentLanguageLabel() {
-  return localeStore.currentLocale === 'zh-CN' ? '中文' : 'EN'
-}
 
 function getLanguageName(locale) {
   const names = {
@@ -50,6 +44,9 @@ function handleCommand(locale) {
 
 .language-switcher {
   display: flex;
+  justify-content: center;
+  border: none;
+  background: none;
   align-items: center;
   gap: 4px;
   padding: 8px 12px;
@@ -57,26 +54,12 @@ function handleCommand(locale) {
   cursor: pointer;
   transition: all 0.2s;
   color: hsl(var(--muted-foreground));
-  outline: none;
   
   &:hover {
     background: hsl(var(--accent));
     color: hsl(var(--accent-foreground));
   }
   
-  .el-icon {
-    font-size: 16px;
-  }
-  
-  .arrow {
-    font-size: 12px;
-    margin-left: 2px;
-  }
-  
-  span {
-    font-size: 14px;
-    font-weight: 500;
-  }
 }
 
 :deep(.el-dropdown-menu__item.active) {

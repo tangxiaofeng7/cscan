@@ -3,20 +3,60 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>CSCAN - 网络安全资产扫描平台</title>
-  <link rel="icon" type="image/x-icon" href="/favicon.ico">
-  <!-- 款式字体预加载 -->
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,300;0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700;1,9..40,400&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <title>CSCAN</title>
+  <link rel="icon" href="/favicon.ico" data-default-icon="/favicon.ico">
+  <link rel="icon" type="image/svg+xml" href="/logo.svg" data-default-icon="/logo.svg">
+  <style>html.dark { color-scheme: dark; }</style>
   <script>
-    // 在页面渲染前尽早设置主题类，避免浅色→深色闪烁
+    // This recovery UI must work even when no application module can run.
+    ;(function () {
+      var timer = setTimeout(showRecovery, 20000)
+      var finished = false
+      function showRecovery() {
+        if (finished) return
+        if (!document.body) {
+          document.addEventListener('DOMContentLoaded', showRecovery, { once: true })
+          return
+        }
+        if (document.getElementById('boot-error')) return
+        var english = false
+        try { english = localStorage.getItem('locale') === 'en-US' } catch {}
+        var panel = document.createElement('main')
+        panel.id = 'boot-error'
+        panel.lang = english ? 'en' : 'zh-CN'
+        panel.style.cssText = 'max-width:36rem;margin:15vh auto;padding:1rem;font:16px/1.6 system-ui;overflow-wrap:anywhere'
+        var message = document.createElement('p')
+        message.setAttribute('role', 'alert')
+        message.textContent = english ? 'The page could not load. Check your connection and try again.' : '页面加载失败，请检查网络连接后重试。'
+        var retry = document.createElement('button')
+        retry.type = 'button'
+        retry.style.cssText = 'padding:.5rem 1.25rem;font:inherit;cursor:pointer'
+        retry.textContent = english ? 'Retry' : '重试'
+        retry.addEventListener('click', function () { location.reload() })
+        panel.append(message, retry, '  CSCAN %VITE_BOOT_VERSION%')
+        document.body.append(panel)
+      }
+      function moduleFailed(event) {
+        if (event.target instanceof HTMLScriptElement && event.target.type === 'module') showRecovery()
+      }
+      window.addEventListener('error', moduleFailed, true)
+      window.addEventListener('cscan:mounted', function () {
+        finished = true
+        clearTimeout(timer)
+        window.removeEventListener('error', moduleFailed, true)
+        document.getElementById('boot-error')?.remove()
+      }, { once: true })
+    })()
+  </script>
+  <script>
+    // 在应用加载前使用同一份安装默认值，避免首屏闪烁。
     ;(function() {
-      var theme = localStorage.getItem('theme') || 'system'
+      var preview = new URLSearchParams(location.search).get('preview') === 'fantastic'
+      var theme = preview ? 'light' : localStorage.getItem('theme')
+      if (!['light', 'dark', 'system'].includes(theme)) theme = '%VITE_DEFAULT_THEME%'
       var isDark = theme === 'dark' || (theme === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches)
       document.documentElement.classList.add(isDark ? 'dark' : 'light')
-      var themeStyle = localStorage.getItem('themeStyle') || 'vercel'
-      document.documentElement.classList.add('style-' + themeStyle)
+      document.documentElement.classList.add('style-fantastic')
     })()
   </script>
 </head>

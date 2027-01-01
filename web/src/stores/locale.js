@@ -6,9 +6,9 @@ export const useLocaleStore = defineStore('locale', () => {
   const currentLocale = ref(getLocale())
 
   function changeLocale(locale) {
-    if (SUPPORT_LOCALES.includes(locale)) {
-      currentLocale.value = locale
+    if (locale === 'system' || SUPPORT_LOCALES.includes(locale)) {
       setLocale(locale)
+      currentLocale.value = getLocale()
     }
   }
 

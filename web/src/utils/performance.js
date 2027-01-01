@@ -22,6 +22,7 @@ export function logPagePerformance() {
   window.addEventListener('load', () => {
     setTimeout(() => {
       const perfData = window.performance.timing
+      if (!perfData || typeof window.performance.getEntriesByType !== 'function') return
       const pageLoadTime = perfData.loadEventEnd - perfData.navigationStart
       const domReadyTime = perfData.domContentLoadedEventEnd - perfData.navigationStart
       const dnsTime = perfData.domainLookupEnd - perfData.domainLookupStart
@@ -94,7 +95,7 @@ export function setupRouterPerformance(router) {
   })
 
   router.afterEach((to, from) => {
-    if (window.__routeStartTime) {
+    if (window.__routeStartTime !== undefined) {
       const endTime = performance.now()
       const duration = (endTime - window.__routeStartTime).toFixed(2)
       log(`🚀 路由切换 [${from.path} → ${to.path}] 耗时: ${duration}ms`)
@@ -117,6 +118,7 @@ export function getWebVitals() {
     const lcpObserver = new PerformanceObserver((list) => {
       const entries = list.getEntries()
       const lastEntry = entries[entries.length - 1]
+      if (!lastEntry) return
       log(`🎨 LCP (最大内容绘制): ${lastEntry.renderTime || lastEntry.loadTime}ms`)
     })
     lcpObserver.observe({ entryTypes: ['largest-contentful-paint'] })

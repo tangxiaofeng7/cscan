@@ -20,13 +20,15 @@ const IMAGE_BASE64_PREFIXES = [
  */
 export function getIconDataUrl(iconData) {
   if (typeof iconData !== 'string' || iconData.length === 0) return ''
-  if (iconData.startsWith('data:')) return iconData
-
-  const base64Str = iconData.replace(/\s/g, '')
-  if (!base64Str) return ''
+  const header = /^data:(image\/[a-z0-9.+-]+);base64,/i.exec(iconData)
+  const base64Str = iconData.slice(header?.[0].length ?? 0).replace(/\s/g, '')
+  if (!/^[a-z0-9+/]+={0,2}$/i.test(base64Str)) return ''
+  const remainder = base64Str.length % 4
+  if (remainder === 1 || (remainder && base64Str.endsWith('='))) return ''
 
   const matched = IMAGE_BASE64_PREFIXES.find(([prefix]) => base64Str.startsWith(prefix))
-  return matched ? `data:${matched[1]};base64,${base64Str}` : ''
+  if (!matched || (header && header[1].toLowerCase() !== matched[1])) return ''
+  return `data:${matched[1]};base64,${base64Str}`
 }
 
 /**

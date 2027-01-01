@@ -1,17 +1,45 @@
-import { defineConfig } from 'vite'
+import { defineConfig, normalizePath } from 'vite'
 import vue from '@vitejs/plugin-vue'
 import fs from 'fs'
 import path from 'path'
+import { stripVTControlCharacters } from 'node:util'
+import installDefaults from './src/config/application-defaults.json' with { type: 'json' }
 
 const versionFile = path.resolve(__dirname, '../VERSION')
-const appVersion = process.env.APP_VERSION || (
-  fs.existsSync(versionFile) ? fs.readFileSync(versionFile, 'utf8').trim() : 'unknown'
-)
+// A standalone web build may only receive APP_VERSION. In a checkout the
+// repository file is authoritative, just as in the browser acceptance tests.
+const repositoryVersion = fs.existsSync(versionFile) ? fs.readFileSync(versionFile, 'utf8').trim() : null
+if (repositoryVersion === '') throw new Error('VERSION must not be empty')
+if (repositoryVersion !== null && process.env.APP_VERSION && process.env.APP_VERSION !== repositoryVersion) {
+  throw new Error('APP_VERSION must match the repository VERSION')
+}
+const appVersion = repositoryVersion || process.env.APP_VERSION || 'unknown'
+
+// Vitest matches loaded files against absolute paths using substring globs.
+// Anchor coverage to this source tree even when the checkout is under src/.
+const coverageRoot = normalizePath(path.resolve(__dirname, 'src')).replace(/[?*[\]{}()!+@]/g, '\\$&')
+
+// Vite logs proxy errors after the proxy's own handlers, including the raw URL.
+// Redact only those diagnostics, keeping the original request intact.
+const privateProxyErrors = {
+  name: 'cscan-private-proxy-errors',
+  configureServer({ config: { logger } }) {
+    const report = logger.error.bind(logger)
+    logger.error = (message, options) => {
+      const kind = /^(http|ws) proxy (?:socket |bypass )?error:/.exec(stripVTControlCharacters(message))
+      if (!kind) return report(message, options)
+      const refused = options?.error?.code === 'ECONNREFUSED'
+      report(`${kind[1]} proxy error: ${refused ? 'backend connection refused' : 'backend unavailable'}`, { timestamp: true })
+    }
+  }
+}
 
 export default defineConfig({
-  plugins: [vue()],
+  plugins: [vue(), privateProxyErrors],
   define: {
-    __APP_VERSION__: JSON.stringify(appVersion)
+    __APP_VERSION__: JSON.stringify(appVersion),
+    'import.meta.env.VITE_BOOT_VERSION': JSON.stringify(appVersion),
+    'import.meta.env.VITE_DEFAULT_THEME': JSON.stringify(installDefaults.theme)
   },
   resolve: {
     alias: {
@@ -19,11 +47,17 @@ export default defineConfig({
     }
   },
   test: {
+    allowOnly: false,
+    include: ['src/**/*.{test,spec}.{js,mjs,ts,jsx,tsx}'],
     globals: true,
+    expect: { requireAssertions: true },
+    maxWorkers: 6,
     environment: 'happy-dom',
     setupFiles: ['./src/tests/setup.js'],
     coverage: {
       provider: 'v8',
+      include: [`${coverageRoot}/**/*.{vue,js,mjs,jsx,ts,tsx}`],
+      exclude: [`${coverageRoot}/tests/**`, `${coverageRoot}/**/*.{test,spec}.*`],
       reporter: ['text', 'json', 'html']
     }
   },
@@ -35,6 +69,9 @@ export default defineConfig({
     }
   },
   build: {
+    // WebKit may retain a failed preloaded module across same-tab reloads.
+    // Keep code splitting and let the module loader fetch JS dependencies.
+    modulePreload: false,
     // 代码分割优化
     rollupOptions: {
       output: {
@@ -45,7 +82,8 @@ export default defineConfig({
           // Element Plus 单独打包
           'element-plus': ['element-plus', '@element-plus/icons-vue'],
           // 其他第三方库
-          'vendor': ['axios', 'dayjs', 'echarts']
+          // 图表仅在工作台使用，跟随路由按需加载。
+          'vendor': ['axios', 'dayjs']
         },
         // 优化 chunk 文件名
         chunkFileNames: 'js/[name]-[hash].js',
@@ -67,6 +105,7 @@ export default defineConfig({
       }
     }
   },
+  preview: { proxy: {} },
   server: {
     host: true,
     port: 7777,
@@ -77,12 +116,10 @@ export default defineConfig({
         ws: true, // 启用 WebSocket 代理
         configure: (proxy, options) => {
           proxy.on('error', (err, req, res) => {
-            if (err.code === 'ECONNREFUSED') {
-              console.log(`[vite] 代理连接失败: ${req.url} (后端服务未启动或正在启动...)`)
-              if (!res.headersSent) {
-                res.writeHead(502, { 'Content-Type': 'application/json' })
-                res.end(JSON.stringify({ code: 502, msg: '后端网络未连接或服务未启动' }))
-              }
+            // WebSocket failures pass a socket here. Vite closes it itself.
+            if (err.code === 'ECONNREFUSED' && typeof res?.writeHead === 'function' && !res.headersSent && !res.writableEnded) {
+              res.writeHead(502, { 'Content-Type': 'application/json' })
+              res.end(JSON.stringify({ code: 502, msg: '后端网络未连接或服务未启动' }))
             }
           })
           proxy.on('proxyReq', (proxyReq, req, res) => {

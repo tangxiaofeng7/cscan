@@ -1,0 +1,499 @@
+/* Local variable fonts keep first paint independent of third-party font services. */
+@font-face {
+  font-family: Inter;
+  font-display: swap;
+  font-weight: 100 900;
+  src: url('@fontsource-variable/inter/files/inter-latin-wght-normal.woff2') format('woff2');
+}
+@font-face {
+  font-family: "JetBrains Mono";
+  font-display: swap;
+  font-weight: 100 800;
+  src: url('@fontsource-variable/jetbrains-mono/files/jetbrains-mono-latin-wght-normal.woff2') format('woff2');
+}
+/* 基础色与主题色来自 config/palettes.js，保留业务页读写的 HSL 变量格式。 */
+html.style-fantastic {
+  color-scheme: light;
+  --radius: .5rem;
+  --popover: var(--card);
+  --card-foreground: var(--foreground);
+  --popover-foreground: var(--foreground);
+  --accent: var(--muted);
+  --accent-foreground: var(--card-foreground);
+  --secondary: var(--muted);
+  --secondary-foreground: var(--accent-foreground);
+  --sidebar: var(--card);
+  --sidebar-primary: var(--primary);
+  --sidebar-primary-foreground: var(--primary-foreground);
+  --sidebar-foreground: var(--accent-foreground);
+  --sidebar-accent: var(--muted);
+  --sidebar-accent-foreground: var(--foreground);
+  --sidebar-border: var(--border);
+  --sidebar-ring: var(--ring);
+  --status-primary: var(--ui-primary);
+  --text-muted: var(--ui-muted);
+  --ui-primary: hsl(var(--primary));
+  --ui-ink: var(--ui-primary);
+  --ui-bg: color-mix(in srgb, var(--ui-soft), var(--ui-surface) 50%);
+  --ui-text: hsl(var(--foreground));
+  --ui-muted: hsl(var(--muted-foreground));
+  --ui-border: hsl(var(--border));
+  --ui-surface: hsl(var(--card));
+  --ui-soft: hsl(var(--muted));
+  --ui-radius: var(--style-radius-card);
+  --ui-gap: 16px;
+  --ui-shadow: none;
+  --style-font-sans: Inter, "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif;
+  --style-font-mono: "JetBrains Mono", Consolas, monospace;
+  --style-tracking: normal;
+  --style-radius-card: calc(var(--radius) * 1.5);
+  --style-radius-btn: calc(var(--radius) * .75);
+  --style-radius-dialog: var(--style-radius-card);
+  --style-radius-drawer: 0px;
+  --style-radius-popover: var(--radius);
+  --style-radius-msg: var(--radius);
+  --style-radius-tag: calc(var(--radius) * .625);
+  --style-radius-checkbox: calc(var(--radius) * .5);
+  --style-radius-avatar: 50%;
+  --style-radius-alert: var(--radius);
+  --style-radius-progress: var(--style-radius-btn);
+  --style-radius-tooltip: var(--style-radius-btn);
+  --style-radius-pager: var(--style-radius-btn);
+  --style-radius-tabs: var(--style-radius-btn);
+  --style-radius-scrollbar: 4px;
+  --style-radius-login: var(--style-radius-card);
+  --style-shadow-card: none;
+  --style-shadow-card-hover: none;
+  --style-shadow-popover: 0 2px 5px #0000000c, 0 6px 20px #0000000a;
+  --style-shadow-dialog: 0 18px 65px #00000020;
+  --style-card-hover-transform: none;
+  --style-btn-hover-filter: none;
+  --style-btn-active-transform: scale(.98);
+  --style-table-hover-bg: var(--ui-soft);
+  --style-scrollbar-width: 6px;
+  --style-overlay-blur: 0px;
+  --style-dialog-blur: 0px;
+  --el-font-family: var(--style-font-sans);
+  --el-border-radius-base: var(--style-radius-btn);
+  --el-border-radius-small: var(--style-radius-tag);
+  --el-bg-color: var(--ui-surface);
+  --el-bg-color-page: var(--ui-bg);
+  --el-bg-color-overlay: hsl(var(--popover));
+  --el-text-color-primary: var(--ui-text);
+  --el-text-color-regular: var(--ui-text);
+  --el-text-color-secondary: var(--ui-muted);
+  --el-text-color-placeholder: var(--ui-muted);
+  --el-border-color: hsl(var(--input));
+  --el-border-color-light: var(--ui-border);
+  --el-border-color-lighter: color-mix(in srgb, var(--ui-border), var(--ui-surface) 27%);
+  --el-border-color-hover: color-mix(in srgb, var(--ui-border), var(--ui-ink) 32%);
+  --el-fill-color-blank: var(--ui-surface);
+  --el-fill-color: var(--ui-soft);
+  --el-fill-color-light: var(--ui-soft);
+  --el-fill-color-lighter: hsl(var(--muted) / .65);
+  --el-color-info: var(--ui-muted);
+  --el-color-primary: var(--ui-primary);
+  --el-color-primary-contrast: hsl(var(--primary-foreground));
+  --el-color-primary-light-3: color-mix(in srgb, var(--ui-primary), var(--ui-surface) 12%);
+  --el-color-primary-light-5: color-mix(in srgb, var(--ui-primary), var(--ui-surface) 49%);
+  --el-color-primary-light-7: color-mix(in srgb, var(--ui-primary), var(--ui-surface) 70%);
+  --el-color-primary-light-8: color-mix(in srgb, var(--ui-primary), var(--ui-surface) 82%);
+  --el-color-primary-light-9: color-mix(in srgb, var(--ui-primary), var(--ui-surface) 92%);
+  --el-color-primary-dark-2: color-mix(in srgb, var(--ui-primary), black 16%);
+}
+html.style-fantastic.dark {
+  color-scheme: dark;
+  --ui-bg: hsl(var(--background));
+  --sidebar-foreground: var(--muted-foreground);
+  --sidebar-primary: var(--accent);
+  --sidebar-primary-foreground: var(--accent-foreground);
+}
+html.style-fantastic.color-amblyopia { filter: invert(80%); }
+
+/* 只截取旧主题。新页面继续接收点击，避免过渡层吞掉第二次切换。 */
+html.theme-transition { view-transition-name: none; }
+html.theme-transition, html.theme-transition *, html.theme-transition *::before, html.theme-transition *::after {
+  transition: none !important;
+}
+html.theme-transition::view-transition { pointer-events: none; }
+html.theme-transition::view-transition-old(root) {
+  mix-blend-mode: normal;
+  animation: theme-circle .4s ease-in both;
+}
+@keyframes theme-circle {
+  from { clip-path: circle(var(--theme-radius) at var(--theme-origin)); }
+  to { clip-path: circle(0px at var(--theme-origin)); }
+}
+@property --theme-reveal {
+  syntax: "<percentage>";
+  inherits: false;
+  initial-value: 0%;
+}
+html.theme-transition.light::view-transition-old(root) {
+  /* Firefox 对关键帧中的可变长度会跳变。半径由当前窗口决定，动画只改变百分比。 */
+  mask-image: radial-gradient(circle var(--theme-radius) at var(--theme-origin), transparent var(--theme-reveal), black var(--theme-reveal));
+  animation: theme-reveal .4s ease-out both;
+}
+@keyframes theme-reveal {
+  from { --theme-reveal: 0%; }
+  to { --theme-reveal: 100%; }
+}
+
+/* 彩色按钮使用主题色原值，文字链接在过亮或过暗的主题中单独提高对比度。 */
+html.style-fantastic.light:is([data-theme="lime"], [data-theme="yellow"]) {
+  --ui-ink: hsl(var(--primary-foreground));
+}
+html.style-fantastic.dark:not([data-theme="default"], [data-theme="lime"], [data-theme="yellow"]) {
+  --ui-ink: color-mix(in srgb, var(--ui-primary), white 58%);
+}
+html.style-fantastic :is(.el-button--primary.is-link, .el-button--primary.is-text, .el-link--primary,
+  .el-checkbox.is-checked .el-checkbox__label, .el-radio.is-checked .el-radio__label, .el-tabs__item.is-active) {
+  color: var(--ui-ink) !important;
+}
+html.style-fantastic.dark .el-table :is(.el-table__empty-block, .el-table__inner-wrapper, .el-table__body-wrapper, .el-scrollbar, .el-scrollbar__wrap, .el-scrollbar__view),
+html.style-fantastic.dark .el-textarea__inner { background-color: var(--ui-surface) !important; }
+
+html.style-fantastic .el-input__inner { font-family: var(--style-font-sans) !important; }
+html.style-fantastic .el-button.is-circle { border-radius: 50% !important; }
+html.style-fantastic .el-button > span { column-gap: 4px; }
+html.style-fantastic .el-alert--info.is-light { color: var(--ui-muted); background: var(--ui-soft); }
+
+/* Small labels must remain legible on muted panels as well as white cards. */
+html.style-fantastic.light {
+  --ui-muted: color-mix(in srgb, hsl(var(--muted-foreground)), var(--ui-text) 19%);
+  --el-color-success: #246b36;
+  --el-color-success-light-3: #29773d;
+  --el-color-success-dark-2: #1d562b;
+  --el-color-warning: #8a5107;
+  --el-color-warning-light-3: #93570b;
+  --el-color-danger: #ac302a;
+  --el-color-danger-light-3: #b8352e;
+  --el-color-error: var(--el-color-danger);
+}
+html.style-fantastic .el-table__body-wrapper .el-scrollbar__wrap:focus-visible {
+  outline: 2px solid var(--ui-ink);
+  outline-offset: -2px;
+}
+html.style-fantastic .el-button:not(.is-text, .is-link, .is-circle) { font-weight: 500; }
+/* 实心按钮的悬停和按下底色应与文字保持反差。浅色文字加深底色，深色文字提亮底色。 */
+html.style-fantastic .el-button:is(.el-button--primary, .el-button--warning, .el-button--danger, .el-button--info):not(.is-plain, .is-link, .is-text, .is-disabled) {
+  --el-button-hover-bg-color: color-mix(in srgb, var(--el-button-bg-color), var(--button-shade, black) 9%);
+  --el-button-active-bg-color: color-mix(in srgb, var(--el-button-bg-color), var(--button-shade, black) 17%);
+  --el-button-hover-border-color: var(--el-button-hover-bg-color);
+  --el-button-active-border-color: var(--el-button-active-bg-color);
+}
+html.style-fantastic:is([data-theme="lime"], [data-theme="yellow"]) .el-button--primary,
+html.style-fantastic.dark[data-theme="default"] .el-button--primary {
+  --button-shade: white;
+}
+/* 亮色主题按钮的前景色留出余量，避免取整前的对比度低于 4.5。 */
+html.style-fantastic:is([data-theme="lime"], [data-theme="yellow"]) {
+  --el-color-primary-contrast: color-mix(in srgb, hsl(var(--primary-foreground)), black 10%);
+}
+html.style-fantastic.dark .el-button:is(.el-button--warning, .el-button--danger, .el-button--info):not(.is-plain, .is-link, .is-text, .is-disabled) {
+  --button-shade: white;
+  --el-button-text-color: #141414;
+  --el-button-hover-text-color: var(--el-button-text-color);
+}
+html.style-fantastic.light .el-button:not(.el-button--primary, .el-button--success, .el-button--warning, .el-button--danger, .el-button--info, .is-plain, .is-link, .is-text, .is-disabled) {
+  --el-button-hover-text-color: color-mix(in srgb, var(--ui-ink), black 10%);
+  --el-button-active-text-color: var(--el-button-hover-text-color);
+}
+html.style-fantastic .el-card {
+  --el-card-padding: var(--ui-gap);
+  --el-card-border-color: var(--ui-border);
+}
+html.style-fantastic .el-card__header { padding-block: 12px; }
+html.style-fantastic .el-table {
+  --el-table-header-text-color: var(--el-text-color-regular);
+  --el-table-header-bg-color: hsl(var(--muted));
+  --el-table-border-color: var(--ui-border);
+  --el-table-row-hover-bg-color: var(--ui-soft);
+  --el-table-tr-bg-color: var(--ui-surface);
+  --el-table-bg-color: var(--ui-surface);
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+html.style-fantastic .el-table th.el-table__cell { font-weight: 500; color: var(--ui-muted); padding-block: 8px; }
+html:lang(en) .el-table th.el-table__cell .cell { word-break: normal; overflow-wrap: anywhere; }
+@media (min-width: 768px) {
+  /* Element Plus 默认从行继承背景，半透明底色会透出下方滚动的控件。 */
+  html.style-fantastic .el-table__body tr > td:is(.el-table-fixed-column--left, .el-table-fixed-column--right) {
+    background-color: var(--ui-surface);
+    z-index: calc(var(--el-table-index) + 2);
+  }
+  html.style-fantastic .el-table__body tr.el-table__row--striped > td:is(.el-table-fixed-column--left, .el-table-fixed-column--right) {
+    background-color: color-mix(in srgb, var(--ui-surface), var(--ui-soft) 50%);
+  }
+  html.style-fantastic .el-table__body tr:is(.hover-row, :hover, .current-row) > td:is(.el-table-fixed-column--left, .el-table-fixed-column--right) {
+    background-color: var(--ui-soft) !important;
+  }
+}
+html.style-fantastic .el-tabs__nav-wrap::after { height: 1px; }
+html.style-fantastic .el-dropdown-menu__item { border-radius: 6px; }
+html.style-fantastic .el-popper .el-dropdown-menu,
+html.style-fantastic .el-popper .el-select-dropdown { box-shadow: none !important; }
+html.style-fantastic :is(.el-dialog, .el-drawer, .el-message-box, .el-notification) {
+  background: var(--ui-surface) !important;
+  border-color: var(--ui-border);
+}
+html.style-fantastic :is(.el-dialog__title, .el-drawer__title, .el-message-box__title) {
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 24px;
+  color: var(--ui-text);
+}
+html.style-fantastic .el-dialog { --el-dialog-padding-primary: 22px; }
+html.style-fantastic .el-dialog__header { padding-bottom: 18px; }
+html.style-fantastic .el-dialog__headerbtn { top: 10px; right: 10px; }
+html.style-fantastic .el-dialog__footer { padding-top: 18px; }
+html.style-fantastic .el-message-box { padding: 20px; }
+html.style-fantastic .el-message-box__content { padding-block: 14px; }
+html.style-fantastic .el-drawer__header {
+  margin: 0;
+  padding: 18px 20px;
+  border-bottom: 1px solid var(--ui-border);
+}
+html.style-fantastic .el-drawer__footer {
+  padding: 14px 20px;
+  border-top: 1px solid var(--ui-border);
+}
+html.style-fantastic .el-message {
+  padding: 14px 18px;
+  box-shadow: var(--style-shadow-popover);
+  background: var(--ui-surface) !important;
+  border-color: var(--ui-border);
+}
+html.style-fantastic .el-message__content { color: var(--ui-text); line-height: 1.5; }
+html.style-fantastic .el-message__icon { font-size: 18px; margin-right: 10px; }
+
+html.style-fantastic.dark :is(.el-input__inner, .el-textarea__inner)::placeholder { color: var(--ui-muted) !important; opacity: 1; }
+html.style-fantastic .el-button { font-family: var(--style-font-sans); }
+html.style-fantastic .el-button:not(.is-link, .is-text, .is-circle, .el-button--small, .el-button--large) { min-height: 32px; }
+html.style-fantastic .el-button:not(.is-link, .is-text, .is-circle, .is-disabled) {
+  box-shadow: 0 1px 2px #00000008;
+}
+html.style-fantastic .el-button:not([class*="el-button--"], .is-link, .is-text) {
+  --el-button-hover-bg-color: var(--ui-soft);
+  --el-button-hover-border-color: var(--ui-border);
+}
+html.style-fantastic .el-popper.is-light { border-color: var(--ui-border); }
+html.style-fantastic .el-table td.el-table__cell { padding-block: 8px; }
+html.style-fantastic .el-table .el-button.is-link { font-size: 13px; }
+html.style-fantastic .el-switch .el-switch__core { border-radius: 20px !important; }
+html.style-fantastic .el-button--primary:not(.is-plain,.is-link,.is-text),
+html.style-fantastic .el-radio-button.is-active .el-radio-button__inner,
+html.style-fantastic .el-pagination.is-background .el-pager li.is-active {
+  color: var(--el-color-primary-contrast) !important;
+}
+/* 空控件与卡片背景分开，勾选标记与开关文字沿用主题的对比色。 */
+html.style-fantastic .el-switch:not(.is-checked, .is-disabled) .el-switch__core,
+html.style-fantastic .el-checkbox__input:not(.is-checked, .is-indeterminate, .is-disabled) .el-checkbox__inner,
+html.style-fantastic .el-radio__input:not(.is-checked, .is-disabled) .el-radio__inner {
+  border-color: var(--ui-muted) !important;
+}
+html.style-fantastic .el-switch:not(.is-checked, .is-disabled) .el-switch__action {
+  background-color: var(--ui-text);
+}
+html.style-fantastic .el-switch:not(.is-checked) .el-switch__inner .is-text { color: var(--ui-text); }
+html.style-fantastic .el-switch.is-checked .el-switch__inner .is-text { color: var(--el-color-primary-contrast); }
+html.style-fantastic .el-switch.is-checked .el-switch__action,
+html.style-fantastic .el-checkbox__input.is-indeterminate .el-checkbox__inner::before {
+  background-color: var(--el-color-primary-contrast);
+}
+html.style-fantastic .el-checkbox__input.is-indeterminate:not(.is-disabled) .el-checkbox__inner {
+  background-color: var(--el-color-primary) !important;
+  border-color: var(--el-color-primary) !important;
+}
+html.style-fantastic .el-checkbox__input.is-checked:not(.is-disabled) .el-checkbox__inner::after {
+  border-color: var(--el-color-primary-contrast) !important;
+}
+html.style-fantastic .el-radio__input.is-checked:not(.is-disabled) .el-radio__inner::after {
+  background-color: var(--el-color-primary-contrast) !important;
+}
+html.style-fantastic .el-switch__input:focus-visible ~ .el-switch__core,
+html.style-fantastic .el-checkbox__original:focus-visible + .el-checkbox__inner,
+html.style-fantastic .el-radio__original:focus-visible + .el-radio__inner,
+html.style-fantastic .el-radio-button__original-radio:focus-visible + .el-radio-button__inner {
+  outline: 2px solid var(--ui-text);
+  outline-offset: 2px;
+}
+html.style-fantastic .el-radio-button.is-active .el-radio-button__inner::after {
+  content: "";
+  position: absolute;
+  inset: auto 20% 2px;
+  border-bottom: 2px solid currentColor;
+  pointer-events: none;
+}
+html.style-fantastic .el-overlay { background: rgb(0 0 0 / 36%) !important; }
+html.style-fantastic.dark .el-overlay { background: rgb(0 0 0 / 63%) !important; }
+@media (max-width: 767px) { html.style-fantastic { --ui-gap: 12px; } }
+
+body :is(button, a, [tabindex="0"]):not(input, textarea):focus-visible {
+  outline: 2px solid var(--ui-ink);
+  outline-offset: 2px;
+}
+.el-overlay-dialog .el-dialog:not(.is-fullscreen) {
+  max-width: calc(100vw - 32px);
+  margin-block: min(var(--el-dialog-margin-top, 12vh), 8vh) 6vh;
+}
+.el-drawer { max-width: 100vw; }
+.el-drawer.app-drawer {
+  --el-drawer-padding-primary: 20px;
+  max-height: 100dvh;
+}
+@media (min-width: 768px) {
+  .el-drawer.app-drawer:not(.expanded) { max-width: calc(100vw - 48px); }
+}
+.app-drawer > .el-drawer__header {
+  min-width: 0;
+  flex-shrink: 0;
+  gap: 12px;
+  overflow-wrap: anywhere;
+}
+.app-drawer .el-drawer__title { min-width: 0; }
+.app-drawer .el-drawer__close-btn {
+  flex: none;
+  width: 32px;
+  height: 32px;
+  border-radius: var(--style-radius-btn);
+}
+.app-drawer .el-drawer__close-btn:hover { background: var(--ui-soft); }
+.app-drawer > .el-drawer__body {
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.app-drawer > .el-drawer__footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+  max-height: 40dvh;
+  overflow: auto;
+  padding-bottom: max(14px, env(safe-area-inset-bottom)) !important;
+}
+.app-drawer > .el-drawer__footer > .el-button { margin: 0; }
+.app-drawer > .el-drawer__footer > :only-child:not(.el-button) { width: 100%; }
+html .el-overlay-dialog .el-dialog.drawer-close-confirm:not(.is-fullscreen) {
+  align-self: center;
+  margin-block: auto !important;
+  max-height: calc(100dvh - 24px);
+  overflow-y: auto;
+}
+.drawer-close-confirm .el-dialog__body { line-height: 1.6; }
+@media (prefers-reduced-motion: reduce) {
+  .app-drawer-mask, .app-drawer-mask .app-drawer { transition: none !important; }
+}
+.el-dialog__body, .el-drawer__body, .el-message-box__message, .el-message__content,
+.el-notification__group, .el-popover { overflow-wrap: anywhere; min-width: 0; }
+/* MessageBox 自带宽度上限和遮罩内边距，不能用视口宽度覆盖其 max-width。 */
+.el-notification, .el-message { max-width: calc(100vw - 32px); }
+.el-popover.el-popper { max-width: calc(100vw - 20px); }
+.el-popper.full-text-tip { max-width: min(480px, calc(100vw - 24px)); white-space: normal; overflow-wrap: anywhere; }
+.el-pagination {
+  flex-wrap: wrap;
+  row-gap: 8px;
+  max-width: 100%;
+}
+.el-pagination .el-pagination__jump { margin-inline-start: 12px; }
+
+@media (max-width: 767px) {
+  html { --ui-gap: 12px; }
+  html .el-overlay-dialog .el-dialog:not(.is-fullscreen, .admin-prompt, .drawer-close-confirm) {
+    width: calc(100vw - 24px) !important;
+  }
+  html .el-overlay-dialog .el-dialog:not(.is-fullscreen) {
+    max-width: calc(100vw - 24px);
+    margin-block: max(12px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-bottom)) !important;
+    --el-dialog-padding-primary: 16px;
+  }
+  .el-dialog__body, .el-drawer__body, .el-message-box__content { overflow-x: auto; }
+  .el-dialog__body :is(.el-input, .el-input-number, .el-select, .el-date-editor, .el-cascader),
+  .el-drawer__body :is(.el-input, .el-input-number, .el-select, .el-date-editor, .el-cascader) {
+    max-width: 100%;
+  }
+  .el-dialog__footer, .el-drawer__footer, .el-message-box__btns {
+    display: flex;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .el-dialog__footer > .el-button, .el-drawer__footer > .el-button { margin: 0; }
+  html .el-drawer:is(.rtl, .ltr) { width: min(100vw, 540px) !important; }
+  html .el-drawer__body { padding: var(--ui-gap); }
+  .el-pagination {
+    --el-pagination-button-width: 26px;
+    --el-pagination-button-height: 28px;
+    --el-pagination-font-size: 12px;
+    justify-content: center;
+  }
+  .el-pagination .el-pager { flex-wrap: wrap; justify-content: center; }
+  .el-pagination.is-background .el-pager li, .el-pagination.is-background button { margin-inline: 1px; }
+  .el-table .el-table__cell:is(.el-table-fixed-column--left, .el-table-fixed-column--right) {
+    position: static !important;
+    box-shadow: none !important;
+  }
+  .el-table .el-table__cell:is(.el-table-fixed-column--left, .el-table-fixed-column--right)::before { display: none; }
+}
+@media (max-width: 640px) {
+  .el-form:not(.el-form--inline) .el-form-item:has(> .el-form-item__label) {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .el-form:not(.el-form--inline) .el-form-item > .el-form-item__label {
+    justify-content: flex-start;
+    width: auto !important;
+    height: auto;
+    line-height: 1.5;
+    margin-bottom: 6px;
+    padding: 0;
+  }
+  .el-form:not(.el-form--inline) .el-form-item > .el-form-item__content {
+    margin-left: 0 !important;
+    min-width: 0;
+    flex-wrap: wrap;
+  }
+  .el-radio-group, .el-checkbox-group { max-width: 100%; }
+  .el-form-item__content > :is(.el-radio, .el-checkbox) { height: auto; min-height: 30px; white-space: normal; }
+}
+@media (prefers-reduced-motion: reduce) {
+  html.app-route-loading::before { animation: none; }
+  html *, html *::before, html *::after {
+    animation-duration: .01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: .01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+@media (max-width: 400px) {
+  .el-pagination .el-pagination__sizes { margin-left: 4px; }
+  .el-pagination .el-pagination__sizes .el-select { width: 96px; }
+}
+@media (forced-colors: active) {
+  /* System palettes can give a control and its selected indicator the same fill. */
+  html.style-fantastic .el-switch__action {
+    outline: 2px solid CanvasText;
+    outline-offset: -2px;
+  }
+  html.style-fantastic .el-radio__input.is-checked .el-radio__inner::after {
+    box-sizing: border-box;
+    width: 6px;
+    height: 6px;
+    border: 3px solid CanvasText;
+  }
+  html.style-fantastic .el-checkbox__input.is-indeterminate .el-checkbox__inner::before {
+    box-sizing: border-box;
+    border-top: 2px solid CanvasText;
+    transform: scaleX(.6);
+  }
+  html.style-fantastic .el-pagination .el-pager li.is-active { position: relative; }
+  html.style-fantastic .el-pagination .el-pager li.is-active::after {
+    content: "";
+    position: absolute;
+    inset: auto 20% 2px;
+    border-bottom: 2px solid currentColor;
+    pointer-events: none;
+  }
+}

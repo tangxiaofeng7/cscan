@@ -12,6 +12,7 @@ import router from './router'
 import { setupI18n, i18n } from './i18n'
 
 import './styles/index.css'
+import './styles/console.css'
 
 // 性能监控（仅开发环境）
 import { enablePerformanceMonitoring, setupRouterPerformance } from './utils/performance'
@@ -52,9 +53,7 @@ themeStore.watchSystemTheme()
 // 未登录时 request 拦截器需放行该接口（见 request.js publicEndpoints）
 import { useBrandingStore } from './stores/branding'
 const brandingStore = useBrandingStore()
-brandingStore.load().then(() => {
-  if (brandingStore.displayTitle) document.title = brandingStore.displayTitle
-})
+brandingStore.initialize(router)
 
 // 启用性能监控（仅开发环境）
 if (import.meta.env.DEV) {
@@ -63,4 +62,5 @@ if (import.meta.env.DEV) {
 }
 
 app.mount('#app')
+window.dispatchEvent(new Event('cscan:mounted'))
 

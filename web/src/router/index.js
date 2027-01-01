@@ -1,28 +1,20 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import { useUserStore } from '@/stores/user'
+import { isTaskCreationPath, taskFormExit } from '@/config/taskNavigation'
+import { unavailableTaskFilters } from '@/utils/taskListQuery'
+import RouteLoadError from './RouteLoadError.vue'
+import { matchedRoutePath, canEnterRoute } from './routeAccess'
 
-// 动态导入重试包装器，解决 chunk 加载失败问题
-// 返回纯异步函数（非 defineAsyncComponent），避免 Vue Router 警告
-function lazyLoad(importFn) {
-  return () => importFn().then((module) => {
-    sessionStorage.removeItem('cscan:chunk-reload')
-    return module
-  }).catch((err) => {
+export { canEnterRoute }
+
+// 失败时先让路由完成导航，菜单跳转的地址此时才会写入浏览器历史。
+export function lazyLoad(importFn) {
+  return () => importFn().catch((err) => {
     const message = err instanceof Error ? err.message : String(err)
-    const isChunkError = message.includes('Failed to fetch dynamically imported module') ||
-      message.includes('Loading chunk') ||
-      message.includes('Loading CSS chunk')
-    if (!isChunkError) throw err
-
-    const hasRetried = sessionStorage.getItem('cscan:chunk-reload') === '1'
-    if (!hasRetried) {
-      sessionStorage.setItem('cscan:chunk-reload', '1')
-      window.location.reload()
-      return new Promise(() => {})
+    if (/Failed to fetch dynamically imported module|Loading (CSS )?chunk|Unable to preload CSS|Importing a module script failed|error loading dynamically imported module/i.test(message)) {
+      return RouteLoadError
     }
-
-    sessionStorage.removeItem('cscan:chunk-reload')
-    throw new Error('页面资源加载失败，请刷新后重试')
+    throw err
   })
 }
 
@@ -39,9 +31,7 @@ const routes = [
     redirect: '/dashboard',
     meta: { requiresAuth: true },
     children: [
-      // 本数组与 MainLayout.vue 侧边栏菜单严格同序、一一对应。
-      // 分节标题与菜单分组同名；
-      // 标注「非菜单」的是仅由页面内 router.push 进入的详情/表单页。
+      // 菜单在 config/menu.js 中定义。记录子页用 activeMenu 指定所属列表。
 
       // ===== 主控台 =====
       {
@@ -55,7 +45,7 @@ const routes = [
       // 单一入口提供目标视图与带分类 Tab 的全局视图；旧地址重定向到对应 Tab。
       {
         path: 'asset-management',
-        redirect: 'asset-management/space-search',
+        redirect: '/asset-management/space-search',
         children: [
           {
             path: 'space-search',
@@ -82,37 +72,60 @@ const routes = [
         ]
       },
 
-      // ===== 任务管理 =====
+      // ===== 扫描中心 =====
       {
         path: 'task',
         name: 'Task',
         component: lazyLoad(() => import('@/views/Task.vue')),
         meta: { title: 'menu.Task', icon: 'List' }
       },
-      // 非菜单：由 Task.vue / AssetManagement.vue 内跳转
       {
         path: 'task/create',
         name: 'TaskCreate',
         component: lazyLoad(() => import('@/views/TaskCreate.vue')),
-        meta: { title: 'menu.TaskCreate', icon: 'List' }
+        meta: { title: 'menu.TaskCreate', icon: 'ListPlus' }
       },
       {
-        path: 'task/edit/:id',
-        name: 'TaskEdit',
-        component: lazyLoad(() => import('@/views/TaskCreate.vue')),
-        meta: { title: 'menu.TaskEdit', icon: 'List' }
+        path: 'cron-task',
+        name: 'CronTask',
+        component: lazyLoad(() => import('@/views/CronTask.vue')),
+        meta: { title: 'menu.CronTask', icon: 'Timer' }
       },
       {
-        path: 'task/detail',
-        name: 'TaskDetail',
-        component: lazyLoad(() => import('@/views/TaskDetail.vue')),
-        meta: { title: 'menu.TaskDetail', icon: 'List' }
+        path: 'cron-task/create',
+        name: 'CronTaskCreate',
+        component: lazyLoad(() => import('@/views/CronTaskCreate.vue')),
+        meta: { title: 'menu.CronTaskCreate', icon: 'CalendarPlus' }
       },
       {
         path: 'task/template',
         name: 'ScanTemplate',
         component: lazyLoad(() => import('@/views/ScanTemplate.vue')),
         meta: { title: 'menu.ScanTemplate', icon: 'Document' }
+      },
+      // 非菜单：编辑、详情按本页路径独立验权。
+      {
+        path: 'task/edit/:id',
+        name: 'TaskEdit',
+        component: lazyLoad(() => import('@/views/TaskCreate.vue')),
+        meta: { title: 'menu.TaskEdit', icon: 'List', activeMenu: '/task' }
+      },
+      // 缺少 ID 或多出路径段的旧书签不能通过默认菜单回落到新建表单。
+      {
+        path: 'task/edit/:invalid(.*)*',
+        redirect: () => ({ path: taskEditFallback(useUserStore()), query: {}, hash: '' })
+      },
+      {
+        path: 'task/detail',
+        name: 'TaskDetail',
+        component: lazyLoad(() => import('@/views/TaskDetail.vue')),
+        meta: { title: 'menu.TaskDetail', icon: 'List', requiresQueryId: true, activeMenu: '/task' }
+      },
+      {
+        path: 'cron-task/edit/:id',
+        name: 'CronTaskEdit',
+        component: lazyLoad(() => import('@/views/CronTaskCreate.vue')),
+        meta: { title: 'menu.CronTaskEdit', icon: 'Timer', activeMenu: '/cron-task' }
       },
 
       // ===== 空间引擎 =====
@@ -136,25 +149,6 @@ const routes = [
       },
 
       // ===== 扫描配置 =====
-      {
-        path: 'cron-task',
-        name: 'CronTask',
-        component: lazyLoad(() => import('@/views/CronTask.vue')),
-        meta: { title: 'menu.CronTask', icon: 'Timer' }
-      },
-      // 非菜单：由 CronTask.vue 内跳转
-      {
-        path: 'cron-task/create',
-        name: 'CronTaskCreate',
-        component: lazyLoad(() => import('@/views/CronTaskCreate.vue')),
-        meta: { title: 'menu.CronTaskCreate', icon: 'Timer' }
-      },
-      {
-        path: 'cron-task/edit/:id',
-        name: 'CronTaskEdit',
-        component: lazyLoad(() => import('@/views/CronTaskCreate.vue')),
-        meta: { title: 'menu.CronTaskEdit', icon: 'Timer' }
-      },
       {
         path: 'settings-subfinder',
         name: 'SubfinderConfig',
@@ -180,6 +174,14 @@ const routes = [
         meta: { title: 'menu.Blacklist', icon: 'CircleClose' }
       },
 
+      {
+        path: 'proxy-pool',
+        name: 'ProxyConfig',
+        component: lazyLoad(() => import('@/views/settings/ProxyConfig.vue')),
+        meta: { title: 'navigation.proxyConfig', icon: 'Globe', roles: ['admin', 'superadmin'] }
+      },
+      { path: 'settings-proxy', redirect: '/proxy-pool' },
+
       // ===== AI 配置 / Worker =====
       {
         path: 'ai-config',
@@ -191,13 +193,13 @@ const routes = [
         path: 'worker',
         name: 'Worker',
         component: lazyLoad(() => import('@/views/Worker.vue')),
-        meta: { title: 'menu.Worker', icon: 'Connection' }
+        meta: { title: 'menu.Worker', icon: 'Connection', roles: ['admin', 'superadmin'] }
       },
       {
         path: 'worker-logs',
         name: 'WorkerLogs',
         component: lazyLoad(() => import('@/views/WorkerLogs.vue')),
-        meta: { title: 'menu.WorkerLogs', icon: 'Document' }
+        meta: { title: 'menu.WorkerLogs', icon: 'Document', roles: ['admin', 'superadmin'] }
       },
 
       // ===== 高级配置 =====
@@ -205,7 +207,7 @@ const routes = [
         path: 'settings-notify',
         name: 'NotifyConfig',
         component: lazyLoad(() => import('@/views/settings/NotifyConfig.vue')),
-        meta: { title: 'menu.notifyConfig', icon: 'Bell' }
+        meta: { title: 'menu.notifyConfig', icon: 'Bell', roles: ['admin', 'superadmin'] }
       },
       {
         path: 'high-risk-filter',
@@ -214,6 +216,13 @@ const routes = [
         meta: { title: 'menu.HighRiskFilter', icon: 'Warning' }
       },
 
+      // MCP 中心保留原路径，兼容现有角色和收藏。
+      {
+        path: 'settings-mcp',
+        name: 'MCPManagement',
+        component: lazyLoad(() => import('@/views/settings/MCPManagement.vue')),
+        meta: { title: 'navigation.mcpManagement', icon: 'Connection', roles: ['admin', 'superadmin'] }
+      },
       // ===== 系统管理 =====
       {
         path: 'user',
@@ -246,13 +255,12 @@ const routes = [
         meta: { title: 'menu.RoleManagement', icon: 'User', roles: ['admin', 'superadmin'] }
       },
 
-      // ===== 非菜单页 =====
-      // report：由 Task.vue / TaskDetail.vue 的「查看报告」跳转
+      // ===== 报告管理 =====
       {
         path: 'report',
         name: 'Report',
         component: lazyLoad(() => import('@/views/Report.vue')),
-        meta: { title: 'menu.Report', icon: 'Document' }
+        meta: { title: 'navigation.reportManagement', icon: 'Document' }
       },
       // profile：由顶栏用户下拉菜单跳转
       {
@@ -276,49 +284,121 @@ const router = createRouter({
   routes
 })
 
+function taskEditFallback(user) {
+  return taskFormExit(user, '/task')
+}
+
+// 新建页只在没有 id 参数时表示新建。旧编辑链接先转为正式路由，再按编辑权限检查。
+function taskEditRedirect(to, user) {
+  const legacy = to.name === 'TaskCreate' && Object.hasOwn(to.query, 'id')
+  if (!legacy && to.name !== 'TaskEdit') return
+
+  const id = legacy ? to.query.id : to.params.id
+  const ambiguous = (!legacy && Object.hasOwn(to.query, 'id')) || Object.hasOwn(to.query, 'targetId')
+  if (ambiguous || typeof id !== 'string' || !/^[0-9a-f]{24}$/i.test(id) || /^0+$/.test(id)) {
+    return taskEditFallback(user)
+  }
+  if (legacy || id !== id.toLowerCase()) {
+    const query = { ...to.query }
+    delete query.id
+    return { name: 'TaskEdit', params: { id: id.toLowerCase() }, query, hash: to.hash, replace: true }
+  }
+}
+
+let hideProgressTimer
 // 路由守卫
-router.beforeEach((to, from, next) => {
+router.beforeEach(async (to, from, next) => {
   const userStore = useUserStore()
+  // 首次直达管理员页或新建表单时，先核对服务端授权，避免误用上次缓存。
+  if (userStore.token) {
+    const needsCheck = !!to.meta.roles || isTaskCreationPath(matchedRoutePath(to)) ||
+      (to.meta.requiresAuth !== false && !canEnterRoute(userStore, to))
+    await userStore.checkAdminEntry(needsCheck)
+  }
+  const editRedirect = userStore.token && taskEditRedirect(to, userStore)
 
   // 路由切换时显示顶部加载进度条（修复 BUG #4：懒加载 chunk 首次加载空白）
   if (to.name !== from.name) {
+    clearTimeout(hideProgressTimer)
     document.documentElement.classList.add('app-route-loading')
   }
 
   if (to.meta.requiresAuth !== false && !userStore.token) {
-    next('/login')
-  } else if (to.path === '/login' && userStore.token) {
-    next('/dashboard')
-  } else if (to.meta.roles && !to.meta.roles.includes(userStore.role) && !userStore.isAdmin) {
-    // 角色不匹配：拦截直接输入 URL 的越权访问（后端亦有对应校验）
-    next('/dashboard')
-  } else if (userStore.token && !userStore.canAccess(matchedRoutePath(to))) {
-    // 菜单权限不足：拦截直接输入 URL 绕过侧边栏过滤（后端管理接口亦有对应校验）
-    next(fallbackRoute(userStore))
+    // Keep only the matched internal route and an optional record ID. Search text
+    // and other account-specific parameters never go into the login URL.
+    const id = to.query.id
+    const destination = to.path + (typeof id === 'string' && /^[a-f0-9]{24}$/i.test(id) ? '?id=' + id : '')
+    next({ name: 'Login', query: { redirect: destination }, replace: true })
+  } else if (to.name === 'Login' && userStore.token) {
+    next(fallbackRoute(userStore, to))
+  } else if (editRedirect) {
+    next(editRedirect)
+  } else if (userStore.token && !canEnterRoute(userStore, to)) {
+    const path = matchedRoutePath(to)
+    if (userStore.menuUnavailable && path === to.path && /^\/[a-z0-9/-]+$/i.test(path) &&
+      !path.startsWith('//') && !to.meta.requiresQueryId && !to.matched.at(-1)?.redirect) {
+      userStore.recoveryPath = path
+    }
+    next(to.name === 'TaskEdit' ? taskEditFallback(userStore) : fallbackRoute(userStore, to))
+  } else if (to.name === 'Report' && !Object.hasOwn(to.query, 'taskId') &&
+    (['periodic', 'certs'].includes(to.query.kind) || to.query.filter === 'periodic')) {
+    // 旧入口统一回到任务报告，不能将周期版本号当成任务报告读取。
+    next({ name: 'Report', replace: true })
+  } else if (to.name === 'Report' && Object.hasOwn(to.query, 'search')) {
+    // 旧报告书签可能携带上一个账号输入的检索词，不再复用或保留到页签中。
+    const query = { ...to.query }
+    delete query.search
+    if (!Object.hasOwn(query, 'taskId') || query.kind === 'task' || query.from === 'task') {
+      delete query.page
+      query.reportFilters = unavailableTaskFilters
+    }
+    next({ name: 'Report', query, hash: to.hash, replace: true })
   } else {
     next()
   }
 })
 
-// matchedRoutePath 取匹配到的最深层路由的路径模式（如 /task/edit/:id），
-// 而非带实参的 to.path，以便与角色配置的菜单路径精确比对。
-function matchedRoutePath(to) {
-  const matched = to.matched
-  return matched.length > 0 ? matched[matched.length - 1].path : to.path
+// 与直接访问共用角色及菜单判断。落点必须是无需上下文即可打开的页面。
+function fallbackRoute(user, denied) {
+  const paths = Array.isArray(user.menuPaths) ? user.menuPaths : []
+  if (!paths.length) return '/profile'
+  const rejected = matchedRoutePath(denied)
+  for (const path of ['/dashboard', ...paths]) {
+    if (typeof path !== 'string' || !path.startsWith('/') || path.startsWith('//') ||
+        path === rejected || path.includes(':')) continue
+    const target = router.resolve(path)
+    const record = target.matched.at(-1)
+    if (!record || record.path !== path || record.redirect || target.meta.requiresAuth === false ||
+        target.meta.requiresQueryId) continue
+    if (canEnterRoute(user, target)) return path
+  }
+  return '/profile'
 }
 
-// fallbackRoute 无权访问时的落点：优先仪表盘，否则取角色第一个有权限的菜单
-function fallbackRoute(userStore) {
-  if (userStore.canAccess('/dashboard')) return '/dashboard'
-  const first = (userStore.menuPaths || []).find(p => !p.includes(':'))
-  return first || '/profile'
-}
-
-// 路由加载完成后隐藏顶部进度条
-router.afterEach(() => {
-  setTimeout(() => {
-    document.documentElement.classList.remove('app-route-loading')
-  }, 300)
+// 不在单个分包完成时重置标记，外壳和页面可能同时加载。仅保存路由模式，不保存查询内容。
+router.afterEach((to, from, failure) => {
+  const failed = to.matched.some(record => record.components?.default === RouteLoadError)
+  const hideProgress = () => document.documentElement.classList.remove('app-route-loading')
+  if (failure || failed) hideProgress()
+  else hideProgressTimer = setTimeout(hideProgress, 300)
+  if (failure) return
+  if (to.path !== '/profile') {
+    const user = useUserStore()
+    if (user.recoveryPath) user.recoveryPath = ''
+  }
+  const key = 'cscan:chunk-reload:' + matchedRoutePath(to)
+  try {
+    if (!failed) {
+      sessionStorage.removeItem(key)
+      return
+    }
+    if (sessionStorage.getItem(key)) return
+    sessionStorage.setItem(key, '1')
+  } catch {
+    // 无法持久化重试次数时只提供手动入口，避免死循环。
+    return
+  }
+  window.location.reload()
 })
 
 export default router

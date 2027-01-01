@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <title>CSCAN</title>
+  <style>
+    :root {
+      --crest: #292d36;
+      --core: #07080c;
+      --base: #14151b;
+      --glint: #747987;
+      --edge: #323744;
+      --steel: #515666;
+      --shade: #14151c;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --crest: #e2e8f4;
+        --core: #50586c;
+        --base: #8994a9;
+        --glint: #ffffff;
+        --edge: #c2cee0;
+        --steel: #e7eeff;
+        --shade: #8d9bb1;
+      }
+    }
+  </style>
+  <defs>
+    <linearGradient id="body" x2=".14" y2="1">
+      <stop stop-color="var(--crest)"/>
+      <stop offset=".5" stop-color="var(--core)"/>
+      <stop offset="1" stop-color="var(--base)"/>
+    </linearGradient>
+    <linearGradient id="rim" x2=".35" y2="1">
+      <stop stop-color="var(--glint)"/>
+      <stop offset="1" stop-color="var(--edge)"/>
+    </linearGradient>
+    <linearGradient id="steel" x2=".55" y2="1">
+      <stop stop-color="var(--steel)"/>
+      <stop offset="1" stop-color="var(--shade)"/>
+    </linearGradient>
+    <linearGradient id="eye" x2="1" y2=".15">
+      <stop stop-color="#d9001e"/>
+      <stop offset=".5" stop-color="#ff0926"/>
+      <stop offset="1" stop-color="#ff452f"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#body)" d="M4 3 82 17 107 42 106 48 120 60Q129 72 120 90Q113 72 89 68L78 73V68L58 64Q44 68 35 77L47 97H107L82 122H35L10 97 16 68 2 83Q6 62 22 44L44 34 1 41 25 25 50 26 31 21Z"/>
+  <g fill="url(#rim)">
+    <path d="M4 3 82 17 107 42 74 26Z"/>
+    <path d="M47 97H107L55 109Z"/>
+  </g>
+  <g fill="url(#steel)">
+    <path d="M10 97 16 68 40 51Z"/>
+    <path d="M39 47 63 46 79 60Z"/>
+    <path d="M85 59 100 54 105 57 103 51 106 48 120 60Q129 72 120 90Q119 77 110 65Z"/>
+  </g>
+  <path fill="#07080c" d="M31 21 106 45 100 51 73 55Z"/>
+  <path fill="url(#eye)" d="M42 26 100 49 70 48Z"/>
+</svg>
