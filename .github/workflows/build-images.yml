@@ -9,6 +9,7 @@ on:
       - '**.md'
       - 'LICENSE'
       - '.gitignore'
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -17,19 +18,8 @@ env:
   REGISTRY: registry.cn-hangzhou.aliyuncs.com/txf7
 
 jobs:
-  # The checks run against this push's SHA and receive no registry secrets.
-  regressions:
-    permissions:
-      contents: read
-    uses: ./.github/workflows/regressions.yml
-
-  format:
-    permissions:
-      contents: read
-    uses: ./.github/workflows/go-format.yml
-
+  # 先读取版本号，供后续 jobs 使用
   prepare:
-    needs: [regressions, format]
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}

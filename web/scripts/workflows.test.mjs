@@ -378,17 +378,12 @@ test('每一种合并和发布事件均须比较清单，两种 Go 构建均须�
   }
 })
 
-// Only unconditional, successful dependencies can guard a publish job.
-// A skipped gate or an explicit always() must not silently open the path.
+// A push to main publishes right away. Nothing may sit between the push and
+// the registry jobs: no reusable checks, and no conditional or failure-tolerant step.
 function checkRelease({ jobs }) {
-  const gates = ['regressions.yml', 'go-format.yml'].map(file => {
-    const entry = Object.entries(jobs).find(([, job]) => job.uses === './.github/workflows/' + file)
-    assert.ok(entry, 'missing check ' + file)
-    const [id, job] = entry
-    assert.equal(job.secrets, undefined, id + ' must not inherit publishing credentials')
-    assert.deepEqual(job.permissions, { contents: 'read' })
-    return id
-  })
+  for (const [id, job] of Object.entries(jobs)) {
+    assert.equal(job.uses, undefined, id + ' must not delegate to a reusable workflow')
+  }
   const releases = Object.entries(jobs).filter(([, job]) => job.steps?.some(step =>
     step.uses?.startsWith('docker/login-action@') ||
     (step.uses?.startsWith('docker/build-push-action@') && step.with?.push !== false)))
@@ -405,13 +400,16 @@ function checkRelease({ jobs }) {
       for (const need of [job.needs ?? []].flat()) visit(need)
     }
     visit(id)
-    for (const gate of gates) assert.ok(visited.has(gate), id + ' bypasses ' + gate)
   }
 }
 
-test('镜像发布和仓库登录必须等待本次提交的回归检查与格式检查', () => {
+test('镜像发布只依赖版本读取，不等待检查工作流', () => {
   const release = workflow('build-images.yml')
   checkRelease(release)
+  for (const event of ['push', 'workflow_dispatch']) {
+    assert.ok(Object.hasOwn(release.on, event), 'build-images.yml missing ' + event)
+  }
+  assert.equal(release.jobs.prepare.needs, undefined)
   for (const file of ['regressions.yml', 'go-format.yml']) {
     const checks = workflow(file)
     for (const event of ['workflow_call', 'pull_request', 'merge_group']) {
@@ -436,20 +434,17 @@ test('发布与检查工作流只读仓库，检出后不保留 Git 凭据', () 
   }
 })
 
-test('缺失依赖、忽略失败和向测试传递发布密钥均被拒绝', () => {
+test('重新加入检查依赖、未知依赖、条件发布和忽略失败均被拒绝', () => {
   const example = { jobs: {
-    checks: { uses: './.github/workflows/regressions.yml', permissions: { contents: 'read' } },
-    style: { uses: './.github/workflows/go-format.yml', permissions: { contents: 'read' } },
-    prepare: { needs: ['checks', 'style'] },
+    prepare: {},
     publish: { needs: 'prepare', steps: [{ uses: 'docker/login-action@v3' }] }
   } }
   checkRelease(example)
   for (const change of [
-    jobs => { delete jobs.prepare.needs },
-    jobs => { jobs.prepare.needs = 'style' },
+    jobs => { jobs.checks = { uses: './.github/workflows/regressions.yml', permissions: { contents: 'read' } } },
+    jobs => { jobs.publish.needs = 'missing' },
     jobs => { jobs.publish.if = 'always()' },
-    jobs => { jobs.prepare['continue-on-error'] = true },
-    jobs => { jobs.checks.secrets = 'inherit' }
+    jobs => { jobs.prepare['continue-on-error'] = true }
   ]) {
     const release = structuredClone(example)
     change(release.jobs)

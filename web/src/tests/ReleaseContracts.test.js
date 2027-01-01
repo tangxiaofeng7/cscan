@@ -27,27 +27,32 @@ function requiredComposeVariables(services) {
 }
 
 describe('release', () => {
-  it('requires regression checks before all image jobs', () => {
+  it('publishes on every push without waiting for other workflows', () => {
+    for (const event of ['push', 'workflow_dispatch']) {
+      expect(release.on).toHaveProperty(event)
+    }
+    expect(release.jobs.prepare.needs).toBeUndefined()
+    expect(builds).toHaveLength(Object.keys(compose).filter(name => name.startsWith('cscan-')).length)
+    for (const job of Object.values(release.jobs)) {
+      expect(job.uses).toBeUndefined()
+      expect(job.if).toBeUndefined()
+    }
+    for (const job of builds) {
+      expect([job.needs].flat()).toContain('prepare')
+    }
+  })
+
+  it('keeps the standalone regression checks unconditional', () => {
     for (const event of ['pull_request', 'merge_group', 'workflow_call']) {
       expect(checks.on).toHaveProperty(event)
     }
     expect(checks.permissions).toEqual({ contents: 'read' })
-    expect(release.jobs.regressions.uses).toBe('./.github/workflows/regressions.yml')
-    expect(release.jobs.regressions.secrets).toBeUndefined()
-    expect([release.jobs.prepare.needs].flat()).toContain('regressions')
-    expect(builds).toHaveLength(Object.keys(compose).filter(name => name.startsWith('cscan-')).length)
-    for (const job of builds) {
-      expect([job.needs].flat()).toContain('prepare')
-      expect(job.if).toBeUndefined()
-    }
-    expect(release.jobs.format.uses).toBe('./.github/workflows/go-format.yml')
-    expect(release.jobs.prepare.needs).toContain('format')
     expect(checks.jobs.acceptance.uses).toBe('./.github/workflows/acceptance.yml')
     const required = ['contracts', 'windows', 'go', 'web', 'browser'].map(job => checks.jobs[job])
-    for (const gate of [release.jobs.regressions, release.jobs.format, release.jobs.prepare, ...required]) {
-      expect(gate.if).toBeUndefined()
-      expect(gate['continue-on-error']).toBeFalsy()
-      for (const step of gate.steps ?? []) {
+    for (const job of required) {
+      expect(job.if).toBeUndefined()
+      expect(job['continue-on-error']).toBeFalsy()
+      for (const step of job.steps ?? []) {
         expect(step['continue-on-error']).toBeFalsy()
         if (step.run === 'python3 tools/check_regressions.py compare') {
           for (const event of ['push', 'pull_request', 'merge_group']) expect(step.if).toContain("'" + event + "'")

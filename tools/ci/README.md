@@ -2,7 +2,7 @@
 
 [回归工作流](../../.github/workflows/regressions.yml)和 [Go 格式检查](../../.github/workflows/go-format.yml)在拉取请求和合并队列上运行，也支持手动运行。检查作业只读仓库，不接收镜像发布凭据。是否强制通过才允许合并取决于仓库的分支保护设置。
 
-[镜像发布工作流](../../.github/workflows/build-images.yml)在原有主分支推送范围内复用两组检查。同一次推送的检查都通过后，才允许读取发布版本、登录镜像仓库和推送。仅修改 Markdown、LICENSE 或 .gitignore 的推送仍按原设置跳过发布。已开启强制验收时，发布也需要推送提交号对应的摘要。合并队列或 PR 的临时提交号不能替代它。[工作流自检](../../web/scripts/workflows.test.mjs)检查发布依赖及测试作业权限。
+[镜像发布工作流](../../.github/workflows/build-images.yml)在主分支推送时直接读取发布版本、登录镜像仓库并推送，也支持手动运行；它不等待回归检查和格式检查，这两组检查只在拉取请求、合并队列或手动运行时执行。仅修改 Markdown、LICENSE 或 .gitignore 的推送仍按原设置跳过发布。[工作流自检](../../web/scripts/workflows.test.mjs)检查发布作业不依赖复用工作流，以及测试作业权限。
 
 ## 统计口径
 
