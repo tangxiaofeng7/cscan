@@ -8,7 +8,6 @@ import (
 	"cscan/api/internal/types"
 	"cscan/pkg/response"
 
-	"github.com/zeromicro/go-zero/core/logx"
 	"github.com/zeromicro/go-zero/rest/httpx"
 )
 
@@ -19,8 +18,7 @@ func ContainerListHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 		l := logic.NewContainerListLogic(r.Context(), svcCtx)
 		resp, err := l.ContainerList()
 		if err != nil {
-			logx.Errorf("[ContainerList] err=%v", err)
-			response.Error(w, err)
+			response.ErrorWithCode(w, 500, "container list unavailable")
 			return
 		}
 		// resp 自身已含 code/msg/list 字段,直接 OkJson 避免外层再套 data
@@ -33,6 +31,7 @@ func ContainerListHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 func ContainerLogsFetchHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.ContainerLogsFetchReq
+		r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
 		if err := parseBody(r, &req); err != nil {
 			response.ParamError(w, "invalid request body")
 			return
@@ -44,8 +43,7 @@ func ContainerLogsFetchHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 		l := logic.NewContainerLogStreamLogic(r.Context(), svcCtx)
 		resp, err := l.FetchLogs(&req)
 		if err != nil {
-			logx.Errorf("[ContainerLogsFetch] name=%s err=%v", req.Name, err)
-			response.Error(w, err)
+			response.ErrorWithCode(w, 500, "container logs unavailable")
 			return
 		}
 		httpx.OkJson(w, resp)

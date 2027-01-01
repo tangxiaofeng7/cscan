@@ -8,11 +8,15 @@ import (
 
 // parseBody 解析 JSON 请求体
 func parseBody(r *http.Request, v interface{}) error {
-	body, err := io.ReadAll(r.Body)
+	// net/http owns the incoming body and closes it when the handler returns.
+	const maxBody = 64 << 10
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxBody+1))
 	if err != nil {
 		return err
 	}
-	defer r.Body.Close()
+	if len(body) > maxBody {
+		return &http.MaxBytesError{Limit: maxBody}
+	}
 	if len(body) == 0 {
 		return nil
 	}

@@ -4,18 +4,21 @@ import (
 	"context"
 	"time"
 
+	"cscan/internal/logprivacy"
 	"cscan/internal/model"
 	"go.mongodb.org/mongo-driver/mongo"
 )
 
 // WorkerLogEntry Worker 日志条目（API 响应格式）
 type WorkerLogEntry struct {
-	Ts     string `json:"ts"`
-	Level  string `json:"level"`
-	Worker string `json:"worker"`
-	TaskId string `json:"taskId,omitempty"`
-	Msg    string `json:"msg"`
-	Seq    int64  `json:"-"` // 用于 cursor 游标，不返回前端
+	ID       string `json:"id,omitempty"`
+	Incident string `json:"incident,omitempty"`
+	Ts       string `json:"ts"`
+	Level    string `json:"level"`
+	Worker   string `json:"worker"`
+	TaskId   string `json:"taskId,omitempty"`
+	Msg      string `json:"msg"`
+	Seq      int64  `json:"-"` // 用于 cursor 游标，不返回前端
 }
 
 // WorkerLogReader Worker 日志读取器（从 MongoDB 读取）
@@ -30,6 +33,11 @@ func NewWorkerLogReader(db *mongo.Database) *WorkerLogReader {
 
 // toEntry 将 MongoDB 文档转为 API 响应格式
 func toEntry(log model.WorkerLog) WorkerLogEntry {
+	log.Msg = logprivacy.Text(log.Msg)
+	return visibleLogEntry(log)
+}
+
+func visibleLogEntry(log model.WorkerLog) WorkerLogEntry {
 	return WorkerLogEntry{
 		Ts:     log.CreateTime.Local().Format("2006-01-02T15:04:05.000-07:00"),
 		Level:  log.Level,
@@ -40,11 +48,62 @@ func toEntry(log model.WorkerLog) WorkerLogEntry {
 	}
 }
 
-// ReadTail 读取指定 Worker 在指定日期的最后 N 条日志
-func (r *WorkerLogReader) ReadTail(workerName, date string, lines int) ([]WorkerLogEntry, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+type WorkerLogPage struct {
+	Entries    []WorkerLogEntry
+	HasMore    bool
+	NextBefore string
+	Partial    bool
+}
+
+func (r *WorkerLogReader) ReadWorkerLogPage(ctx context.Context, query model.WorkerLogFilter, lines int) (WorkerLogPage, error) {
+	if err := ctx.Err(); err != nil {
+		return WorkerLogPage{}, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	logs, err := r.model.ReadTail(ctx, workerName, date, lines)
+	page, err := r.model.ReadWorkerLogPage(ctx, query, lines)
+	if err != nil {
+		return WorkerLogPage{}, err
+	}
+	entries := make([]WorkerLogEntry, len(page.Logs))
+	for i, log := range page.Logs {
+		// 分页查询在匹配之前已对正文脱敏，直接返回用户可检索的同一份文本。
+		entries[i] = visibleLogEntry(log)
+		entries[i].ID = log.Id.Hex()
+		entries[i].Incident = log.Incident
+	}
+	if err := ctx.Err(); err != nil {
+		return WorkerLogPage{}, err
+	}
+	return WorkerLogPage{
+		Entries: entries, HasMore: page.HasMore, NextBefore: page.NextBefore, Partial: page.Partial,
+	}, nil
+}
+
+func (r *WorkerLogReader) ReadTaskLogPage(ctx context.Context, query model.TaskLogQuery) ([]WorkerLogEntry, int64, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	logs, total, err := r.model.ReadTaskLogPage(ctx, query)
+	if err != nil {
+		return nil, 0, err
+	}
+	entries := make([]WorkerLogEntry, len(logs))
+	for i, log := range logs {
+		entries[i] = toEntry(log)
+		entries[i].ID = log.Id.Hex()
+	}
+	return entries, total, nil
+}
+
+// ReadTail 读取指定 Worker 在指定日期的最后 N 条日志
+func (r *WorkerLogReader) ReadTail(workerName, date string, lines int, level model.LogLevelFilter) ([]WorkerLogEntry, error) {
+	return r.ReadFilteredTail(context.Background(), model.WorkerLogFilter{Worker: workerName, Date: date, LogLevelFilter: level}, lines)
+}
+
+func (r *WorkerLogReader) ReadFilteredTail(ctx context.Context, query model.WorkerLogFilter, lines int) ([]WorkerLogEntry, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	logs, err := r.model.ReadFilteredTail(ctx, query, lines)
 	if err != nil {
 		return []WorkerLogEntry{}, err
 	}
@@ -83,24 +142,6 @@ func (r *WorkerLogReader) ReadByTaskIdAll(taskId string, lines int) ([]WorkerLog
 		entries[i] = toEntry(log)
 	}
 	return entries, nil
-}
-
-// ReadByTaskIdAfter 增量读取：返回 seq > afterSeq 且 createTime > afterTime 的新日志
-func (r *WorkerLogReader) ReadByTaskIdAfter(taskId string, afterSeq int64, afterTime string, lines int) ([]WorkerLogEntry, int64, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	logs, err := r.model.ReadByTaskIdAfter(ctx, taskId, afterSeq, afterTime, lines)
-	if err != nil {
-		return []WorkerLogEntry{}, 0, err
-	}
-	entries := make([]WorkerLogEntry, 0, len(logs))
-	var nextCursor int64
-	for _, log := range logs {
-		entry := toEntry(log)
-		nextCursor = log.Seq
-		entries = append(entries, entry)
-	}
-	return entries, nextCursor, nil
 }
 
 // ListDates 返回有日志的日期列表（降序）

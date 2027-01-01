@@ -1,9 +1,10 @@
 package svc
 
 import (
-	"bufio"
 	"context"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -12,17 +13,29 @@ import (
 	"time"
 
 	"cscan/api/internal/config"
+	"cscan/internal/logprivacy"
 
+	"github.com/containerd/errdefs"
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/client"
-	"github.com/docker/docker/pkg/stdcopy"
 	"github.com/zeromicro/go-zero/core/logx"
 )
+
+type logSource interface {
+	ContainerList(context.Context, container.ListOptions) ([]container.Summary, error)
+	ContainerLogs(context.Context, string, container.LogsOptions) (io.ReadCloser, error)
+	Close() error
+}
+
+type logFollower struct {
+	id     string
+	cancel context.CancelFunc
+}
 
 // LogCollector 后台持续采集 cscan 容器日志,写入本地文件(按日轮转)
 // 模仿 flocks 日志架构: YYYY-MM-DD/{container}.log,自动清理过期文件
 type LogCollector struct {
-	cli         *client.Client
+	cli         logSource
 	logDir      string
 	prefix      string
 	registry    string
@@ -30,10 +43,12 @@ type LogCollector struct {
 	retention   int // 保留天数
 	maxFileSize int64
 
-	mu      sync.RWMutex
-	writers map[string]*dayWriter // container -> current writer
-	stopCh  chan struct{}
-	wg      sync.WaitGroup
+	mu        sync.Mutex
+	writers   map[string]*dayWriter // container -> current writer
+	followers map[string]logFollower
+	ctx       context.Context
+	cancel    context.CancelFunc
+	wg        sync.WaitGroup
 
 	// 修复 D8：docker.sock ContainerList 失败计数与节流时间，避免 daemon
 	// 抖动时 error 刷屏。仅由 discoverLoop 单一 goroutine 访问，无需加锁。
@@ -56,6 +71,15 @@ type LogFileInfo struct {
 	Date    string `json:"date"`    // YYYY-MM-DD
 	Size    int64  `json:"size"`    // 字节
 	ModTime string `json:"modTime"` // 修改时间
+}
+
+// NewLogArchive opens a read-only archive. It has no Docker client, writer,
+// retention policy or background lifecycle to start or stop.
+func NewLogArchive(root string) *LogCollector {
+	if root == "" {
+		return nil
+	}
+	return &LogCollector{logDir: root}
 }
 
 // NewLogCollector 创建日志采集器;若 Docker 不可达返回 error
@@ -93,6 +117,7 @@ func NewLogCollector(cfg config.DockerConfig, logDir string, retentionDays int) 
 		}
 	}
 
+	root, stop := context.WithCancel(context.Background())
 	lc := &LogCollector{
 		cli:         cli,
 		logDir:      logDir,
@@ -102,13 +127,17 @@ func NewLogCollector(cfg config.DockerConfig, logDir string, retentionDays int) 
 		retention:   retentionDays,
 		maxFileSize: 200 * 1024 * 1024, // 200MB 单文件上限
 		writers:     make(map[string]*dayWriter),
-		stopCh:      make(chan struct{}),
+		followers:   make(map[string]logFollower),
+		ctx:         root, cancel: stop,
 	}
 	return lc, nil
 }
 
 // Start 启动后台采集循环
 func (lc *LogCollector) Start() {
+	if lc.cancel == nil {
+		return
+	}
 	// 确保根目录存在
 	_ = os.MkdirAll(lc.logDir, 0o755)
 
@@ -123,17 +152,20 @@ func (lc *LogCollector) Start() {
 	lc.wg.Add(1)
 	go lc.maintenanceLoop()
 
-	logx.Infof("[LogCollector] started, dir=%s retention=%dd", lc.logDir, lc.retention)
+	logx.Infof("[LogCollector] started, retention=%dd", lc.retention)
 }
 
 // Stop 优雅停止
 func (lc *LogCollector) Stop() {
-	close(lc.stopCh)
+	if lc.cancel == nil {
+		return
+	}
+	lc.cancel()
 	lc.wg.Wait()
 	lc.mu.Lock()
 	for name, w := range lc.writers {
 		if err := w.file.Close(); err != nil {
-			logx.Errorf("[LogCollector] failed to close writer %s on stop: %v", name, err)
+			logx.Errorf("[LogCollector] failed to close writer on stop: %T", err)
 		}
 		delete(lc.writers, name)
 	}
@@ -155,7 +187,7 @@ func (lc *LogCollector) discoverLoop() {
 
 	for {
 		select {
-		case <-lc.stopCh:
+		case <-lc.ctx.Done():
 			return
 		case <-ticker.C:
 			lc.discoverAndTail()
@@ -166,7 +198,7 @@ func (lc *LogCollector) discoverLoop() {
 func (lc *LogCollector) discoverAndTail() {
 	// 修复 D8：超时由 5s 提到 20s。docker daemon 高负载时 ContainerList 偶发
 	// >5s，原超时会导致每次 15s 轮询都打一条 error，刷屏且无意义。
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(lc.ctx, 20*time.Second)
 	defer cancel()
 
 	list, err := lc.cli.ContainerList(ctx, container.ListOptions{All: false})
@@ -176,9 +208,9 @@ func (lc *LogCollector) discoverAndTail() {
 		lc.discoverFails++
 		if time.Since(lc.lastDiscoverErr) > 30*time.Second {
 			if lc.discoverFails > 3 {
-				logx.Errorf("[LogCollector] list containers failed %d times (throttled): %v", lc.discoverFails, err)
+				logx.Errorf("[LogCollector] list containers failed %d times (throttled)", lc.discoverFails)
 			} else {
-				logx.Errorf("[LogCollector] list containers: %v", err)
+				logx.Error("[LogCollector] list containers failed")
 			}
 			lc.lastDiscoverErr = time.Now()
 		}
@@ -187,272 +219,156 @@ func (lc *LogCollector) discoverAndTail() {
 	// 成功则重置失败计数
 	lc.discoverFails = 0
 
+	// 使用实际容器名分别记录副本的位置，只有展示时才合并同一服务。
+	running := make(map[string]string, len(list))
 	for _, c := range list {
-		name := ""
-		if len(c.Names) > 0 {
-			name = strings.TrimPrefix(c.Names[0], "/")
-		}
-		name = normalizeContainerName(name)
-		if name == "" || !lc.isCscanContainer(name, c.Image) {
+		if len(c.Names) == 0 || c.ID == "" || c.State != "running" {
 			continue
 		}
-		// Worker 容器也纳入采集：Worker 业务日志走游标同步写文件，
-		// Worker 框架日志（go-zero/panic/runtime）通过 LogCollector tail stdout 捕获
-		lc.ensureTailing(name)
-	}
-}
-
-// ensureTailing 确保某容器有活跃的 tail goroutine
-func (lc *LogCollector) ensureTailing(name string) {
-	lc.mu.RLock()
-	_, active := lc.writers[name]
-	lc.mu.RUnlock()
-	if active {
-		return
-	}
-
-	lc.wg.Add(1)
-	go lc.tailContainer(name)
-}
-
-// tailContainer 持续跟踪单个容器日志,断线自动重连
-func (lc *LogCollector) tailContainer(name string) {
-	defer lc.wg.Done()
-	backoff := time.Second
-
-	for {
-		select {
-		case <-lc.stopCh:
-			return
-		default:
-		}
-
-		err := lc.streamToFile(name)
-		if err != nil {
-			select {
-			case <-lc.stopCh:
-				return
-			default:
-			}
-			logx.Errorf("[LogCollector] tail %s error: %v, retry in %v", name, err, backoff)
-			time.Sleep(backoff)
-			backoff = min(backoff*2, 30*time.Second)
+		name := strings.TrimPrefix(c.Names[0], "/")
+		if !allowedLogSource(normalizeContainerName(name), c.Image, lc.prefix, lc.registry, lc.extraNames) {
 			continue
 		}
-		// streamToFile 正常返回(容器停止),等待后重试
-		select {
-		case <-lc.stopCh:
-			return
-		case <-time.After(5 * time.Second):
-		}
-		backoff = time.Second
+		running[name] = c.ID
 	}
-}
-
-// streamToFile 从 Docker API 读取日志流并写入文件
-// 修复 M-13：goroutine 同时监听 stopCh 和 ctx.Done()，ctx 取消（断流/重连）时 goroutine 立即退出，
-// 原实现仅监听全局 stopCh，正常断流后 ctx 已 cancel 但 goroutine 仍阻塞在 <-lc.stopCh，造成泄漏。
-func (lc *LogCollector) streamToFile(name string) error {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	// 监听 stop 信号或 ctx 取消
-	go func() {
-		select {
-		case <-lc.stopCh:
-			cancel()
-		case <-ctx.Done():
-			// 流结束/重连时退出，不泄漏 goroutine
-		}
-	}()
-
-	reader, err := lc.cli.ContainerLogs(ctx, name, container.LogsOptions{
-		ShowStdout: true,
-		ShowStderr: true,
-		Follow:     true,
-		Tail:       "10000", // 重连时取最近10000行，减小日志丢失窗口
-		Timestamps: true,
-	})
-	if err != nil {
-		return fmt.Errorf("container logs: %w", err)
-	}
-	defer reader.Close()
-
-	// 标记为活跃
-	lc.mu.Lock()
-	lc.writers[name] = &dayWriter{date: ""} // placeholder, getWriter 会初始化
-	lc.mu.Unlock()
-
-	defer func() {
-		lc.mu.Lock()
-		delete(lc.writers, name)
-		lc.mu.Unlock()
-	}()
-
-	// 用 stdcopy 解复用 stdout/stderr
-	out := &fileLineWriter{lc: lc, name: name, stream: "stdout"}
-	errW := &fileLineWriter{lc: lc, name: name, stream: "stderr"}
-
-	_, err = stdcopy.StdCopy(out, errW, reader)
-	if ctx.Err() != nil {
-		return nil // 正常停止
-	}
-	return err
-}
-
-// fileLineWriter 将 stdcopy 输出按行写入日志文件
-type fileLineWriter struct {
-	lc     *LogCollector
-	name   string
-	stream string
-	carry  []byte
-}
-
-func (w *fileLineWriter) Write(p []byte) (int, error) {
-	w.carry = append(w.carry, p...)
-	for {
-		idx := strings.IndexByte(string(w.carry), '\n')
-		if idx < 0 {
-			// 修复 D5：单行超过 256KB 直接截断落盘，避免日志文件残留超大行，
-			// 导致 ReadLog 读回时 bufio.Scanner 报 "token too long" 并返回 500。
-			if len(w.carry) > 256*1024 {
-				w.carry = w.carry[:256*1024]
-				w.flushLine()
-			}
-			break
-		}
-		line := string(w.carry[:idx])
-		w.carry = w.carry[idx+1:]
-		w.writeLine(line)
-	}
-	return len(p), nil
-}
-
-func (w *fileLineWriter) flushLine() {
-	if len(w.carry) > 0 {
-		w.writeLine(string(w.carry))
-		w.carry = w.carry[:0]
-	}
-}
-
-// writeLine 写入一行: {docker_ts}\t{stream}\t{body}
-func (w *fileLineWriter) writeLine(line string) {
-	if line == "" {
-		return
-	}
-	f, err := w.lc.getWriter(w.name)
-	if err != nil {
-		return
-	}
-	// 格式: 原始 Docker 时间戳行,前缀 stream 标记
-	// "2026-07-28T08:37:34.123Z [stdout] actual log content"
-	entry := fmt.Sprintf("%s [%s] %s\n", extractTs(line), w.stream, stripTs(line))
-	n, _ := f.WriteString(entry)
-
-	w.lc.mu.Lock()
-	if dw, ok := w.lc.writers[w.name]; ok {
-		dw.size += int64(n)
-	}
-	w.lc.mu.Unlock()
-}
-
-// extractTs 从 Docker 日志行提取时间戳部分
-// Docker 守护进程通过 Timestamps:true 返回的时间戳恒为 UTC，
-// 直接当作本地时间展示会让 mongodb/worker 等容器慢 8 小时，
-// 这里统一转换为 Asia/Shanghai(+0800) 本地时区后再落盘。
-func extractTs(line string) string {
-	// Docker Timestamps:true 格式: "2026-07-28T08:37:34.123456789Z message"
-	idx := strings.IndexByte(line, ' ')
-	if idx > 0 && idx < 40 {
-		ts := line[:idx]
-		if t, err := time.Parse(time.RFC3339Nano, ts); err == nil {
-			if loc, lerr := time.LoadLocation("Asia/Shanghai"); lerr == nil {
-				return t.In(loc).Format(time.RFC3339Nano)
-			}
-			return t.Local().Format(time.RFC3339Nano)
-		}
-		return ts
-	}
-	if loc, lerr := time.LoadLocation("Asia/Shanghai"); lerr == nil {
-		return time.Now().In(loc).Format(time.RFC3339Nano)
-	}
-	return time.Now().Local().Format(time.RFC3339Nano)
-}
-
-// stripTs 去掉 Docker 时间戳前缀
-func stripTs(line string) string {
-	idx := strings.IndexByte(line, ' ')
-	if idx > 0 && idx < 40 {
-		return line[idx+1:]
-	}
-	return line
-}
-
-// getWriter 获取容器当天的日志文件(自动轮转)
-// 修复 M-12：达到 maxFileSize 后按序号切分新文件（name.log → name.1.log → name.2.log），
-// 原实现关闭后以 O_APPEND 重开同名文件，导致文件无限增长，上限形同虚设。
-func (lc *LogCollector) getWriter(name string) (*os.File, error) {
-	today := time.Now().Format("2006-01-02")
-
 	lc.mu.Lock()
 	defer lc.mu.Unlock()
-
-	dw, ok := lc.writers[name]
-	if ok && dw.date == today && dw.file != nil {
-		if dw.size < lc.maxFileSize {
-			return dw.file, nil
-		}
-		// 达到上限：关闭当前分片，序号递增
-		if err := dw.file.Close(); err != nil {
-			logx.Errorf("[LogCollector] failed to close writer %s on rotate: %v", name, err)
-		}
-		dw.file = nil
-		dw.seq++
+	if lc.ctx.Err() != nil {
+		return
 	}
-
-	// 关闭旧文件（日期切换场景）
-	if ok && dw.file != nil {
-		if err := dw.file.Close(); err != nil {
-			logx.Errorf("[LogCollector] failed to close writer %s on date switch: %v", name, err)
+	for name, active := range lc.followers {
+		if running[name] != active.id {
+			active.cancel()
 		}
 	}
-
-	if !ok {
-		dw = &dayWriter{name: name}
+	for name, id := range running {
+		if _, ok := lc.followers[name]; ok {
+			continue
+		}
+		ctx, cancel := context.WithCancel(lc.ctx)
+		// 在请求日志之前占位，避免 Docker 响应慢时下一轮重复启动。
+		lc.followers[name] = logFollower{id: id, cancel: cancel}
+		lc.wg.Add(1)
+		go lc.tailContainer(ctx, name, id)
 	}
-	dw.date = today
-	// 日期切换时重置序号
-	if dw.date != today {
-		dw.seq = 0
-	}
+}
 
-	dir := filepath.Join(lc.logDir, today)
-	_ = os.MkdirAll(dir, 0o755)
-	safeName := sanitizeFilename(name)
-	// 分片文件名：seq=0 → name.log；seq>0 → name.{seq}.log
-	var fname string
-	if dw.seq == 0 {
-		fname = safeName + ".log"
-	} else {
-		fname = fmt.Sprintf("%s.%d.log", safeName, dw.seq)
+// EOF 和删除都结束本次跟随。临时故障由下一次成功发现运行中容器时重连，
+// 不对已停止的来源盲目重放历史。
+func (lc *LogCollector) tailContainer(ctx context.Context, name, id string) {
+	defer lc.wg.Done()
+	defer func() {
+		lc.mu.Lock()
+		defer lc.mu.Unlock()
+		lc.followers[name].cancel()
+		delete(lc.followers, name)
+		if w := lc.writers[name]; w != nil {
+			if err := w.file.Close(); err != nil {
+				logx.Errorf("[LogCollector] close %s failed", name)
+			}
+			delete(lc.writers, name)
+		}
+	}()
+	if err := lc.streamToFile(ctx, name, id); err != nil && ctx.Err() == nil && !errdefs.IsNotFound(err) {
+		logx.Errorf("[LogCollector] tail %s interrupted, waiting for next discovery", name)
 	}
-	fpath := filepath.Join(dir, fname)
+}
 
-	f, err := os.OpenFile(fpath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+func (lc *LogCollector) streamToFile(ctx context.Context, name, id string) error {
+	pos, err := lc.lastPosition(name)
 	if err != nil {
-		return nil, err
+		return err
 	}
-
-	info, _ := f.Stat()
-	var size int64
-	if info != nil {
-		size = info.Size()
+	opts := container.LogsOptions{ShowStdout: true, ShowStderr: true, Follow: true, Tail: "10000", Timestamps: true}
+	if !pos.timestamp.IsZero() {
+		opts.Since = pos.timestamp.UTC().Format(time.RFC3339Nano)
+		opts.Tail = "all"
 	}
+	reader, err := lc.cli.ContainerLogs(ctx, id, opts)
+	if err != nil {
+		return err
+	}
+	save := func(line ContainerLogLine) error {
+		timestamp, err := time.Parse(time.RFC3339Nano, line.TS)
+		if err != nil {
+			return fmt.Errorf("missing Docker timestamp")
+		}
+		if timestamp.Before(pos.timestamp) {
+			return nil
+		}
+		if timestamp.Equal(pos.timestamp) && pos.count > 0 {
+			pos.count--
+			return nil
+		}
+		return lc.appendLog(name, timestamp, line.Stream, line.Line)
+	}
+	out := &lineWriter{stream: "stdout", onLine: save}
+	errOut := &lineWriter{stream: "stderr", onLine: save}
+	return consumeLogStream(reader, out, errOut)
+}
 
-	dw.file = f
-	dw.size = size
-	lc.writers[name] = dw
-	return f, nil
+var logZone = func() *time.Location {
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		return time.FixedZone("CST", 8*3600)
+	}
+	return loc
+}()
+
+func (lc *LogCollector) appendLog(name string, ts time.Time, stream, body string) error {
+	event := ts.In(logZone)
+	date := event.Format(time.DateOnly)
+	entry := event.Format(time.RFC3339Nano) + " [" + stream + "] " + logprivacy.Text(body) + "\n"
+	lc.mu.Lock()
+	defer lc.mu.Unlock()
+	w := lc.writers[name]
+	if w == nil || w.date != date || (w.size > 0 && w.size+int64(len(entry)) > lc.maxFileSize) {
+		if w != nil {
+			delete(lc.writers, name)
+			if err := w.file.Close(); err != nil {
+				return err
+			}
+		}
+		dir := filepath.Join(lc.logDir, date)
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			return err
+		}
+		seq := 0
+		var size int64
+		if w != nil && w.date == date {
+			seq = w.seq + 1
+		} else {
+			parts, err := listLogParts(dir)
+			if err != nil {
+				return err
+			}
+			for _, part := range parts {
+				if part.source == name {
+					seq, size = part.seq, part.size
+				}
+			}
+			if size > 0 && size+int64(len(entry)) > lc.maxFileSize {
+				seq++
+				size = 0
+			}
+		}
+		fname := sanitizeFilename(name)
+		if seq > 0 {
+			fname += fmt.Sprintf(".%d", seq)
+			if size == 0 {
+				logx.Infof("[LogCollector] rotated %s on %s to part %d", name, date, seq)
+			}
+		}
+		f, err := os.OpenFile(filepath.Join(dir, fname+".log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		if err != nil {
+			return err
+		}
+		w = &dayWriter{file: f, date: date, seq: seq, size: size, name: name}
+		lc.writers[name] = w
+	}
+	n, err := w.file.WriteString(entry)
+	w.size += int64(n)
+	return err
 }
 
 // maintenanceLoop 每小时执行清理
@@ -463,7 +379,7 @@ func (lc *LogCollector) maintenanceLoop() {
 
 	for {
 		select {
-		case <-lc.stopCh:
+		case <-lc.ctx.Done():
 			return
 		case <-ticker.C:
 			lc.cleanup()
@@ -473,20 +389,41 @@ func (lc *LogCollector) maintenanceLoop() {
 
 // cleanup 删除超过保留天数的日志目录
 func (lc *LogCollector) cleanup() {
-	entries, err := os.ReadDir(lc.logDir)
+	root, err := os.OpenRoot(lc.logDir)
 	if err != nil {
 		return
 	}
-	cutoff := time.Now().AddDate(0, 0, -lc.retention).Format("2006-01-02")
-	for _, e := range entries {
-		if !e.IsDir() {
+	defer root.Close()
+	cutoff := time.Now().In(logZone).AddDate(0, 0, -lc.retention).Format(time.DateOnly)
+	dates, err := lc.ListDates()
+	if err != nil {
+		logx.Errorf("[LogCollector] list log directories failed: %v", err)
+		return
+	}
+	for _, date := range dates {
+		if date >= cutoff {
 			continue
 		}
-		// 目录名格式: YYYY-MM-DD
-		if len(e.Name()) == 10 && e.Name() < cutoff {
-			dirPath := filepath.Join(lc.logDir, e.Name())
-			_ = os.RemoveAll(dirPath)
-			logx.Infof("[LogCollector] cleaned old log dir: %s", e.Name())
+		entries, err := fs.ReadDir(root.FS(), date)
+		if err != nil {
+			logx.Errorf("[LogCollector] read old log dir %s: %v", date, err)
+			continue
+		}
+		empty := true
+		for _, e := range entries {
+			if !e.Type().IsRegular() || !strings.HasSuffix(e.Name(), ".log") {
+				empty = false
+				continue
+			}
+			if err := root.Remove(filepath.Join(date, e.Name())); err != nil {
+				empty = false
+				logx.Errorf("[LogCollector] remove old log: %v", err)
+			}
+		}
+		if empty {
+			if err := root.Remove(date); err != nil {
+				logx.Errorf("[LogCollector] remove empty directory %s: %v", date, err)
+			}
 		}
 	}
 }
@@ -494,144 +431,27 @@ func (lc *LogCollector) cleanup() {
 // ==================== 读取接口 ====================
 
 // ListDates 返回有日志的日期列表(降序)
-func (lc *LogCollector) ListDates() []string {
+func (lc *LogCollector) ListDates() ([]string, error) {
 	entries, err := os.ReadDir(lc.logDir)
 	if err != nil {
-		return nil
+		return nil, err
 	}
-	var dates []string
+	dates := make([]string, 0)
 	for _, e := range entries {
-		if e.IsDir() && len(e.Name()) == 10 {
+		if !e.IsDir() {
+			continue
+		}
+		if _, err := time.Parse(time.DateOnly, e.Name()); err == nil {
 			dates = append(dates, e.Name())
 		}
 	}
 	sort.Sort(sort.Reverse(sort.StringSlice(dates)))
-	return dates
-}
-
-// ListContainersForDate 返回某天有日志的容器列表
-func (lc *LogCollector) ListContainersForDate(date string) []LogFileInfo {
-	dir := filepath.Join(lc.logDir, date)
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil
-	}
-	var files []LogFileInfo
-	seen := make(map[string]bool)
-	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".log") {
-			continue
-		}
-		info, err := e.Info()
-		if err != nil {
-			continue
-		}
-		name := strings.TrimSuffix(e.Name(), ".log")
-		name = normalizeContainerName(name)
-		if seen[name] {
-			continue
-		}
-		seen[name] = true
-		files = append(files, LogFileInfo{
-			Name:    name,
-			Date:    date,
-			Size:    info.Size(),
-			ModTime: info.ModTime().Format(time.RFC3339),
-		})
-	}
-	return files
-}
-
-// ReadLog 读取指定日期+容器的日志(tail 行)
-// 修复 H-4：严格解析日期格式（YYYY-MM-DD）、清洗容器名，并校验最终绝对路径位于日志根目录内，防止路径穿越
-func (lc *LogCollector) ReadLog(date, name string, tail int) ([]string, int, error) {
-	// 路径安全检查：容器名
-	if strings.Contains(name, "..") || strings.Contains(name, "/") || strings.Contains(name, "\\") {
-		return nil, 0, fmt.Errorf("invalid container name")
-	}
-	safeName := sanitizeFilename(name)
-	if safeName == "" || safeName != name {
-		return nil, 0, fmt.Errorf("invalid container name")
-	}
-
-	// 严格校验日期格式 YYYY-MM-DD（原仅检查长度 == 10，攻击者可传 "..\\..\\etc" 等 10 字节字符串穿越）
-	if len(date) != 10 {
-		return nil, 0, fmt.Errorf("invalid date format")
-	}
-	if _, err := time.Parse("2006-01-02", date); err != nil {
-		return nil, 0, fmt.Errorf("invalid date format: %w", err)
-	}
-	// 日期格式固定为 10 位 ASCII，不含路径分隔符，二次防御
-	if strings.ContainsAny(date, `/\`) {
-		return nil, 0, fmt.Errorf("invalid date format")
-	}
-
-	fpath := filepath.Join(lc.logDir, date, safeName+".log")
-	// 校验最终绝对路径位于日志根目录内（防符号链接/拼接穿越）
-	absLogDir, err1 := filepath.Abs(lc.logDir)
-	absPath, err2 := filepath.Abs(fpath)
-	if err1 == nil && err2 == nil {
-		if !strings.HasPrefix(absPath, absLogDir+string(os.PathSeparator)) && absPath != absLogDir {
-			return nil, 0, fmt.Errorf("path traversal detected")
-		}
-	}
-
-	f, err := os.Open(fpath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, 0, nil
-		}
-		return nil, 0, err
-	}
-	defer f.Close()
-
-	if tail <= 0 {
-		tail = 500
-	}
-	if tail > 10000 {
-		tail = 10000
-	}
-
-	// 逐行扫描,保留最后 tail 行
-	var lines []string
-	scanner := bufio.NewScanner(f)
-	// 修复 D5：读缓冲上限由 1MB 提到 16MB，避免日志文件中残留的超大单行
-	//（如 base64 截图数据/大 JSON）触发 "bufio.Scanner: token too long"。
-	scanner.Buffer(make([]byte, 0, 4*1024*1024), 16*1024*1024)
-	total := 0
-	for scanner.Scan() {
-		total++
-		lines = append(lines, scanner.Text())
-		if len(lines) > tail {
-			lines = lines[1:]
-		}
-	}
-	return lines, total, scanner.Err()
+	return dates, nil
 }
 
 // ==================== 工具函数 ====================
 
-func (lc *LogCollector) isCscanContainer(name string, image string) bool {
-	if _, ok := lc.extraNames[name]; ok {
-		return true
-	}
-	if strings.HasPrefix(name, lc.prefix+"-") || strings.HasPrefix(name, lc.prefix+"_") {
-		return true
-	}
-	if lc.registry != "" && strings.HasPrefix(image, lc.registry) {
-		return true
-	}
-	return false
-}
-
 func sanitizeFilename(name string) string {
 	r := strings.NewReplacer("/", "_", "\\", "_", ":", "_", "*", "_", "?", "_", "\"", "_", "<", "_", ">", "_", "|", "_")
 	return r.Replace(name)
-}
-
-func min(a, b time.Duration) time.Duration {
-	if a < b {
-		return a
-	}
-	return b
 }

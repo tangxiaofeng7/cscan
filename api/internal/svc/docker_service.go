@@ -1,26 +1,30 @@
 package svc
 
 import (
+	"bufio"
+	"bytes"
 	"context"
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"cscan/api/internal/config"
+	"cscan/internal/logprivacy"
 
-	"github.com/docker/docker/api/types"
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/client"
 	"github.com/docker/docker/pkg/stdcopy"
-	"github.com/zeromicro/go-zero/core/logx"
 )
 
 // DockerService 封装 Docker SDK,提供 cscan 相关容器发现与日志读取能力
 type DockerService struct {
-	cli        *client.Client
+	cli        logSource
 	prefix     string
 	registry   string
 	extraNames map[string]struct{}
@@ -35,13 +39,12 @@ type ContainerLogLine struct {
 
 // ContainerInfo 对外暴露的容器摘要
 type ContainerInfo struct {
-	ID     string            `json:"id"`
-	Name   string            `json:"name"`
-	Image  string            `json:"image"`
-	State  string            `json:"state"`
-	Status string            `json:"status"`
-	Ports  []types.Port      `json:"ports"`
-	Labels map[string]string `json:"labels,omitempty"`
+	ID     string           `json:"id"`
+	Name   string           `json:"name"`
+	Image  string           `json:"image"`
+	State  string           `json:"state"`
+	Status string           `json:"status"`
+	Ports  []container.Port `json:"ports"`
 }
 
 // NewDockerService 构造 DockerService;若 Docker 守护不可达,返回错误
@@ -79,18 +82,31 @@ func (s *DockerService) Close() {
 	}
 }
 
-// isCscanContainer 根据名称前缀/镜像仓库/额外名单判断
-func (s *DockerService) isCscanContainer(name string, image string) bool {
-	if _, ok := s.extraNames[name]; ok {
+// Apply the same repository boundary to listing, live reads and collection.
+// For example, a repository named "demo" does not include "demo-extra".
+func allowedLogSource(name, image, prefix, registry string, extra map[string]struct{}) bool {
+	if name == "" {
+		return false
+	}
+	if _, ok := extra[name]; ok {
 		return true
 	}
-	if strings.HasPrefix(name, s.prefix+"-") || strings.HasPrefix(name, s.prefix+"_") {
+	if prefix != "" && (strings.HasPrefix(name, prefix+"-") || strings.HasPrefix(name, prefix+"_")) {
 		return true
 	}
-	if s.registry != "" && strings.HasPrefix(image, s.registry) {
+	repo := strings.TrimSuffix(registry, "/")
+	if repo == "" {
+		return false
+	}
+	rest, ok := strings.CutPrefix(image, repo)
+	if !ok {
+		return false
+	}
+	if rest == "" || strings.HasPrefix(rest, "/") {
 		return true
 	}
-	return false
+	// Do not mistake a registry port followed by another path for an image tag.
+	return (rest[0] == ':' || rest[0] == '@') && !strings.Contains(rest, "/")
 }
 
 // swarmReplicaSuffix 匹配 Docker Swarm 任务容器名后缀：.<replica>.<task_id>
@@ -109,7 +125,7 @@ func normalizeContainerName(name string) string {
 func (s *DockerService) ListCscanContainers(ctx context.Context) ([]ContainerInfo, error) {
 	list, err := s.cli.ContainerList(ctx, container.ListOptions{All: true})
 	if err != nil {
-		return nil, err
+		return nil, errors.New("container list unavailable")
 	}
 	out := make([]ContainerInfo, 0, len(list))
 	for _, c := range list {
@@ -118,9 +134,10 @@ func (s *DockerService) ListCscanContainers(ctx context.Context) ([]ContainerInf
 			name = strings.TrimPrefix(c.Names[0], "/")
 		}
 		name = normalizeContainerName(name)
-		if !s.isCscanContainer(name, c.Image) {
+		if c.ID == "" || !allowedLogSource(name, c.Image, s.prefix, s.registry, s.extraNames) {
 			continue
 		}
+		// Labels may contain credentials. Do not send them to the console.
 		out = append(out, ContainerInfo{
 			ID:     c.ID,
 			Name:   name,
@@ -128,164 +145,229 @@ func (s *DockerService) ListCscanContainers(ctx context.Context) ([]ContainerInf
 			State:  c.State,
 			Status: c.Status,
 			Ports:  c.Ports,
-			Labels: c.Labels,
 		})
 	}
 	return out, nil
 }
 
-// FetchLogs 一次性拉取最近 N 行日志
-func (s *DockerService) FetchLogs(ctx context.Context, name, tail, since string) ([]ContainerLogLine, error) {
+// Resolve a display name or a full ID against the current authorized list.
+// A normalized name can identify more than one replica. Never let the daemon
+// interpret a user-provided string as a partial ID or resolve it again.
+var (
+	ErrLogSourceUnavailable = errors.New("log source unavailable")
+	ErrLogTail              = errors.New("invalid log tail")
+	errLogRead              = errors.New("container log read failed")
+)
+
+func (s *DockerService) openLogs(ctx context.Context, name, tail, since string, follow bool) (io.ReadCloser, error) {
 	if tail == "" {
 		tail = "1000"
 	}
-	reader, err := s.cli.ContainerLogs(ctx, name, container.LogsOptions{
-		ShowStdout: true,
-		ShowStderr: true,
-		Follow:     false,
-		Tail:       tail,
-		Since:      since,
-		Timestamps: true,
+	n, err := strconv.ParseUint(tail, 10, 32)
+	if err != nil || n == 0 || n > 10000 {
+		return nil, ErrLogTail
+	}
+	rows, err := s.ListCscanContainers(ctx)
+	if err != nil {
+		return nil, errLogRead
+	}
+	var id string
+	for _, row := range rows {
+		if row.Name != name && row.ID != name {
+			continue
+		}
+		if id != "" && row.ID != id {
+			return nil, ErrLogSourceUnavailable
+		}
+		id = row.ID
+	}
+	if id == "" {
+		return nil, ErrLogSourceUnavailable
+	}
+	r, err := s.cli.ContainerLogs(ctx, id, container.LogsOptions{
+		ShowStdout: true, ShowStderr: true, Follow: follow, Tail: strconv.FormatUint(n, 10), Since: since, Timestamps: true,
 	})
+	if err != nil {
+		return nil, errLogRead
+	}
+	return r, nil
+}
+
+// FetchLogs only returns a complete, successfully closed response.
+func (s *DockerService) FetchLogs(ctx context.Context, name, tail, since string) ([]ContainerLogLine, error) {
+	r, err := s.openLogs(ctx, name, tail, since, false)
 	if err != nil {
 		return nil, err
 	}
-	defer reader.Close()
-	return parseLogStream(reader), nil
+	return parseLogStream(r)
 }
 
-// StreamLogs 阻塞推送实时日志事件,直到 ctx 取消或容器停止
 func (s *DockerService) StreamLogs(ctx context.Context, name, tail, since string, onLine func(ContainerLogLine), onEnd func(string)) error {
-	if tail == "" {
-		tail = "1000"
-	}
-	reader, err := s.cli.ContainerLogs(ctx, name, container.LogsOptions{
-		ShowStdout: true,
-		ShowStderr: true,
-		Follow:     true,
-		Tail:       tail,
-		Since:      since,
-		Timestamps: true,
-	})
+	r, err := s.openLogs(ctx, name, tail, since, true)
 	if err != nil {
 		return err
 	}
-	defer reader.Close()
-
-	// 使用 Docker 官方 stdcopy.StdCopy 进行多路复用解码(修复 H2):
-	//   - 原手写实现逐字节读取、不校验 stream-type、1MiB 截断后会丢失同行的剩余字节;
-	//   - StdCopy 内部以 io.ReadFull 读满帧体, 与 SDK 行为对齐;
-	//   - 按 stream 路由到 lineWriter,onLine 按整行回调,跨帧拼接由 bufio 切分逻辑保证。
-	out := newLineWriter("stdout", onLine)
-	errW := newLineWriter("stderr", onLine)
-	if _, copyErr := stdcopy.StdCopy(out, errW, reader); copyErr != nil {
-		if ctx.Err() != nil {
-			return nil
-		}
-		if copyErr == io.EOF {
-			if onEnd != nil {
-				onEnd("container stopped or stream closed")
-			}
-			return nil
-		}
-		logx.Errorf("[ContainerLogs] stdcopy err: %v", copyErr)
-		return copyErr
+	err = consumeLogStream(r, newLineWriter("stdout", onLine), newLineWriter("stderr", onLine))
+	if ctx.Err() != nil {
+		return nil
+	}
+	if err != nil {
+		return errLogRead
 	}
 	if onEnd != nil {
 		onEnd("container stopped or stream closed")
 	}
-	out.flush()
-	errW.flush()
 	return nil
 }
 
 // splitDockerTimestamp 拆分 docker Timestamps:true 格式: `2026-07-24T10:11:12.345678901Z <body>`
 func splitDockerTimestamp(line string) (ts string, body string) {
 	idx := strings.IndexByte(line, ' ')
-	if idx <= 0 {
+	if idx <= 0 || idx > 40 {
+		return "", line
+	}
+	if _, err := time.Parse(time.RFC3339Nano, line[:idx]); err != nil {
 		return "", line
 	}
 	return line[:idx], line[idx+1:]
 }
 
-// parseLogStream 从静态日志流同步解析所有行
-func parseLogStream(r io.Reader) []ContainerLogLine {
-	out := make([]ContainerLogLine, 0, 256)
-	collect := func(line ContainerLogLine) { out = append(out, line) }
-	w := newLineWriter("stdout", collect)
-	errW := newLineWriter("stderr", collect)
-	if _, err := stdcopy.StdCopy(w, errW, r); err != nil && err != io.EOF {
-		logx.Errorf("[ContainerLogs] parseLogStream stdcopy err: %v", err)
+// The SDK's StdCopy treats EOF in an incomplete header or payload as success.
+// Read the documented multiplexed format strictly for both display and archive.
+// Never forward Systemerr content, even through the error chain.
+func consumeLogStream(r io.ReadCloser, stdout, stderr *lineWriter) (err error) {
+	defer func() {
+		if closeErr := r.Close(); closeErr != nil && err == nil {
+			err = errLogRead
+		}
+	}()
+	const maxFrameBytes = 16 << 20
+	var header [8]byte
+	var frame []byte
+	reader := bufio.NewReader(r)
+	for {
+		if _, readErr := io.ReadFull(reader, header[:]); readErr != nil {
+			if readErr == io.EOF {
+				break
+			}
+			return errLogRead
+		}
+		dst := stdout
+		switch stdcopy.StdType(header[0]) {
+		case stdcopy.Stdout, stdcopy.Stdin:
+		case stdcopy.Stderr:
+			dst = stderr
+		default:
+			return errLogRead
+		}
+		size := binary.BigEndian.Uint32(header[4:])
+		if size > maxFrameBytes || header[1] != 0 || header[2] != 0 || header[3] != 0 {
+			return errLogRead
+		}
+		if int(size) > cap(frame) {
+			frame = make([]byte, size)
+		}
+		frame = frame[:size]
+		if _, readErr := io.ReadFull(reader, frame); readErr != nil {
+			return errLogRead
+		}
+		if _, writeErr := dst.Write(frame); writeErr != nil {
+			return writeErr
+		}
 	}
-	w.flush()
-	errW.flush()
-	return out
+	if err := stdout.flush(); err != nil {
+		return err
+	}
+	return stderr.flush()
 }
 
-// lineWriter 按 \n 切分 stdcopy 输出,按整行回调 onLine。
-// stdcopy.StdCopy 保证写到 writer 的内容限于单个 stream,但一次 Write 可能是半行、多行、或跨帧延续,
-// 因此内部用 bufio 风格的 carry 缓冲跨帧拼接,遇到 \n 触发回调。
-//
-// 1MiB 上限保护:单个超长行(无 \n)在达到 1MiB 时强制 flush,避免内存膨胀;
-// 这与原"丢掉剩余字节"的 bug 不同,StdCopy 写入是按帧体的,1MiB 后下一帧仍被正确解码。
+func parseLogStream(r io.ReadCloser) ([]ContainerLogLine, error) {
+	out := make([]ContainerLogLine, 0, 256)
+	// Bound the accumulated data independently of daemon-side tail handling.
+	remaining := 32 << 20
+	collect := func(line ContainerLogLine) error {
+		remaining -= len(line.Line) + len(line.TS)
+		if len(out) >= 10000 || remaining < 0 {
+			return errLogRead
+		}
+		out = append(out, line)
+		return nil
+	}
+	if err := consumeLogStream(r, &lineWriter{stream: "stdout", onLine: collect}, &lineWriter{stream: "stderr", onLine: collect}); err != nil {
+		return nil, errLogRead
+	}
+	return out, nil
+}
+
+// 一条逻辑行可能跨越多个 Docker 帧。超长行只保留时间戳和明确的省略标记，
+// 直到换行才恢复读取，防止被拆开的敏感信息绕过过滤。
 const maxLineBytes = 1 << 20
 
 type lineWriter struct {
-	stream string
-	onLine func(ContainerLogLine)
-	carry  []byte
-	mu     sync.Mutex
+	stream   string
+	onLine   func(ContainerLogLine) error
+	carry    []byte
+	overflow bool
+	private  logprivacy.PrivateBlock
+	mu       sync.Mutex
 }
 
 func newLineWriter(stream string, onLine func(ContainerLogLine)) *lineWriter {
-	return &lineWriter{stream: stream, onLine: onLine}
+	return &lineWriter{stream: stream, onLine: func(line ContainerLogLine) error {
+		onLine(line)
+		return nil
+	}}
 }
 
 func (w *lineWriter) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	wrote := 0
-	for {
-		nl := indexByte(p, '\n')
-		if nl < 0 {
-			w.carry = append(w.carry, p...)
-			wrote += len(p)
-			if len(w.carry) >= maxLineBytes {
-				w.flushLocked()
+	n := len(p)
+	for len(p) > 0 {
+		chunk, rest, end := bytes.Cut(p, []byte{'\n'})
+		if !w.overflow {
+			used := min(len(chunk), maxLineBytes-len(w.carry))
+			w.carry = append(w.carry, chunk[:used]...)
+			chunk = chunk[used:]
+			if len(chunk) > 0 {
+				w.overflow = true
+				// Keep the private-block state even when this row itself is omitted.
+				_, body := splitDockerTimestamp(string(w.carry))
+				w.private.Contains(body)
 			}
-			return wrote, nil
 		}
-		w.carry = append(w.carry, p[:nl]...)
-		w.flushLocked()
-		wrote += nl + 1
-		p = p[nl+1:]
+		for len(chunk) > 0 {
+			n := min(len(chunk), maxLineBytes)
+			w.private.Contains(string(chunk[:n]))
+			chunk = chunk[n:]
+		}
+		if end {
+			if err := w.flushLocked(); err != nil {
+				return 0, err
+			}
+		}
+		p = rest
 	}
+	return n, nil
 }
 
-func (w *lineWriter) flush() {
+func (w *lineWriter) flush() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.flushLocked()
+	return w.flushLocked()
 }
 
-func (w *lineWriter) flushLocked() {
+func (w *lineWriter) flushLocked() error {
 	if len(w.carry) == 0 {
-		return
+		return nil
 	}
-	line := string(w.carry)
+	ts, body := splitDockerTimestamp(string(w.carry))
 	w.carry = w.carry[:0]
-	ts, body := splitDockerTimestamp(line)
-	if w.onLine != nil {
-		w.onLine(ContainerLogLine{Stream: w.stream, TS: ts, Line: body})
+	if w.overflow {
+		body = "[truncated] line exceeds 1 MiB"
+		w.overflow = false
+	} else if w.private.Contains(body) {
+		body = logprivacy.Omitted
 	}
-}
-
-// indexByte 复刻 strings.IndexByte,避免在 hot 路径引入额外分配
-func indexByte(p []byte, b byte) int {
-	for i, c := range p {
-		if c == b {
-			return i
-		}
-	}
-	return -1
+	return w.onLine(ContainerLogLine{Stream: w.stream, TS: ts, Line: logprivacy.Text(body)})
 }

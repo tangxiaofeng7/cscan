@@ -2,6 +2,7 @@ package logic
 
 import (
 	"context"
+	"errors"
 
 	"cscan/api/internal/svc"
 	"cscan/api/internal/types"
@@ -26,8 +27,14 @@ func (l *ContainerLogStreamLogic) FetchLogs(req *types.ContainerLogsFetchReq) (*
 	}
 	lines, err := l.svcCtx.DockerService.FetchLogs(l.ctx, req.Name, req.Tail, req.Since)
 	if err != nil {
-		l.Errorf("[ContainerLogsFetch] name=%s err=%v", req.Name, err)
-		return &types.ContainerLogsFetchResp{Code: 500, Msg: err.Error()}, nil
+		switch {
+		case errors.Is(err, svc.ErrLogSourceUnavailable):
+			return &types.ContainerLogsFetchResp{Code: 404, Msg: "log source unavailable"}, nil
+		case errors.Is(err, svc.ErrLogTail):
+			return &types.ContainerLogsFetchResp{Code: 400, Msg: "tail must be between 1 and 10000"}, nil
+		}
+		l.Errorf("[ContainerLogsFetch] unavailable: %T", err)
+		return &types.ContainerLogsFetchResp{Code: 500, Msg: "container logs unavailable"}, nil
 	}
 	out := make([]types.ContainerLogLine, 0, len(lines))
 	for _, ln := range lines {

@@ -25,8 +25,8 @@ func (l *ContainerListLogic) ContainerList() (*types.ContainerListResp, error) {
 	}
 	list, err := l.svcCtx.DockerService.ListCscanContainers(l.ctx)
 	if err != nil {
-		l.Errorf("[ContainerList] err=%v", err)
-		return &types.ContainerListResp{Code: 500, Msg: err.Error()}, nil
+		l.Errorf("[ContainerList] unavailable: %T", err)
+		return &types.ContainerListResp{Code: 500, Msg: "container list unavailable"}, nil
 	}
 	out := make([]types.ContainerInfo, 0, len(list))
 	for _, c := range list {
@@ -46,7 +46,6 @@ func (l *ContainerListLogic) ContainerList() (*types.ContainerListResp, error) {
 			State:  c.State,
 			Status: c.Status,
 			Ports:  ports,
-			Labels: c.Labels,
 		})
 	}
 	return &types.ContainerListResp{Code: 0, Msg: "success", List: out}, nil
