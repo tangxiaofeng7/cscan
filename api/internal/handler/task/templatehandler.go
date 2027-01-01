@@ -17,7 +17,7 @@ func ScanTemplateListHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.ScanTemplateListReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -36,8 +36,8 @@ func ScanTemplateListHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 func ScanTemplateSaveHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.ScanTemplateSaveReq
-		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+		if !middleware.ReadTemplateWrite(w, r, &req) {
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -56,8 +56,8 @@ func ScanTemplateSaveHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 func ScanTemplateDeleteHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.ScanTemplateDeleteReq
-		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+		if !middleware.ReadTemplateWrite(w, r, &req) {
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -77,7 +77,7 @@ func ScanTemplateDetailHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.ScanTemplateDetailReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -95,8 +95,8 @@ func ScanTemplateDetailHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 func ScanTemplateFromTaskHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.ScanTemplateFromTaskReq
-		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+		if !middleware.ReadTemplateWrite(w, r, &req) {
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -128,8 +128,8 @@ func ScanTemplateCategoriesHandler(svcCtx *svc.ServiceContext) http.HandlerFunc 
 func ScanTemplateExportHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.ScanTemplateExportReq
-		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+		if !middleware.ReadTemplateExport(w, r, &req) {
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -147,8 +147,8 @@ func ScanTemplateExportHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 func ScanTemplateImportHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.ScanTemplateImportReq
-		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+		if !middleware.ReadTemplateWrite(w, r, &req) {
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -168,7 +168,7 @@ func ScanTemplateUseHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.ScanTemplateUseReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 

@@ -3,12 +3,17 @@ package logic
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"net/http"
+	"strings"
 
 	"cscan/api/internal/svc"
 	"cscan/api/internal/types"
 	"cscan/internal/model"
+	"cscan/pkg/xerr"
 
 	"github.com/zeromicro/go-zero/core/logx"
+	"go.mongodb.org/mongo-driver/bson/primitive"
 )
 
 // ==================== 模板列表 ====================
@@ -43,18 +48,8 @@ func (l *ScanTemplateListLogic) ScanTemplateList(req *types.ScanTemplateListReq,
 	}
 
 	list := make([]types.ScanTemplate, 0, len(templates))
-	for _, t := range templates {
-		list = append(list, types.ScanTemplate{
-			Id:          t.Id.Hex(),
-			Name:        t.Name,
-			Description: t.Description,
-			Category:    t.Category,
-			Tags:        t.Tags,
-			Config:      t.Config,
-			IsBuiltin:   t.IsBuiltin,
-			UseCount:    t.UseCount,
-			CreateTime:  t.CreateTime.Local().Format("2006-01-02 15:04:05"),
-		})
+	for i := range templates {
+		list = append(list, templateManagementItem(&templates[i]))
 	}
 
 	return &types.ScanTemplateListResp{
@@ -82,21 +77,30 @@ func NewScanTemplateSaveLogic(ctx context.Context, svcCtx *svc.ServiceContext) *
 }
 
 func (l *ScanTemplateSaveLogic) ScanTemplateSave(req *types.ScanTemplateSaveReq, userId string) (*types.BaseRespWithId, error) {
-	// 验证名称
-	if req.Name == "" {
-		return &types.BaseRespWithId{Code: 400, Msg: "模板名称不能为空"}, nil
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		return &types.BaseRespWithId{Code: xerr.ParamError, Msg: "模板名称不能为空"}, nil
 	}
 
-	// 验证配置JSON格式
-	if req.Config != "" {
-		var configMap map[string]interface{}
-		if err := json.Unmarshal([]byte(req.Config), &configMap); err != nil {
-			return &types.BaseRespWithId{Code: 400, Msg: "配置格式无效"}, nil
+	template := &model.ScanTemplate{
+		Name:        name,
+		Description: req.Description,
+		Category:    req.Category,
+		Tags:        req.Tags,
+		Config:      req.Config,
+		SortNumber:  req.SortNumber,
+	}
+	if template.ManagementRestricted() {
+		return &types.BaseRespWithId{Code: xerr.ParamError, Msg: "模板格式无效或包含受保护的内容"}, nil
+	}
+	if req.Id != "" {
+		if id, err := primitive.ObjectIDFromHex(req.Id); err != nil || id.IsZero() {
+			return &types.BaseRespWithId{Code: xerr.ParamError, Msg: "模板编号无效"}, nil
 		}
 	}
 
 	// 检查名称是否重复
-	exists, err := l.svcCtx.ScanTemplateModel.ExistsName(l.ctx, req.Name, req.Id)
+	exists, err := l.svcCtx.ScanTemplateModel.ExistsName(l.ctx, name, req.Id)
 	if err != nil {
 		return &types.BaseRespWithId{Code: 500, Msg: "检查名称失败"}, nil
 	}
@@ -104,20 +108,10 @@ func (l *ScanTemplateSaveLogic) ScanTemplateSave(req *types.ScanTemplateSaveReq,
 		return &types.BaseRespWithId{Code: 400, Msg: "模板名称已存在"}, nil
 	}
 
-	template := &model.ScanTemplate{
-		Name:        req.Name,
-		Description: req.Description,
-		Category:    req.Category,
-		Tags:        req.Tags,
-		Config:      req.Config,
-		SortNumber:  req.SortNumber,
-	}
-
 	if req.Id != "" {
 		// 更新
 		existing, err := l.svcCtx.ScanTemplateModel.FindById(l.ctx, req.Id)
 		if err != nil {
-			l.Logger.Errorf("ScanTemplateSave: find template failed, id=%s, error=%v", req.Id, err)
 			return &types.BaseRespWithId{Code: 500, Msg: "查询模板失败"}, nil
 		}
 		if existing == nil {
@@ -129,7 +123,10 @@ func (l *ScanTemplateSaveLogic) ScanTemplateSave(req *types.ScanTemplateSaveReq,
 			return &types.BaseRespWithId{Code: 403, Msg: "内置模板不允许修改"}, nil
 		}
 
-		err = l.svcCtx.ScanTemplateModel.Update(l.ctx, req.Id, template)
+		err = l.svcCtx.ScanTemplateModel.Update(l.ctx, existing, template)
+		if errors.Is(err, model.ErrTemplateImportConflict) {
+			return &types.BaseRespWithId{Code: http.StatusConflict, Msg: "模板受保护或已变化，请刷新后重试"}, nil
+		}
 		if err != nil {
 			return &types.BaseRespWithId{Code: 500, Msg: "更新失败"}, nil
 		}
@@ -163,9 +160,11 @@ func NewScanTemplateDeleteLogic(ctx context.Context, svcCtx *svc.ServiceContext)
 }
 
 func (l *ScanTemplateDeleteLogic) ScanTemplateDelete(req *types.ScanTemplateDeleteReq, userId string) (*types.BaseResp, error) {
+	if id, err := primitive.ObjectIDFromHex(req.Id); err != nil || id.IsZero() {
+		return &types.BaseResp{Code: xerr.ParamError, Msg: "模板编号无效"}, nil
+	}
 	template, err := l.svcCtx.ScanTemplateModel.FindById(l.ctx, req.Id)
 	if err != nil {
-		l.Logger.Errorf("ScanTemplateDelete: find template failed, id=%s, error=%v", req.Id, err)
 		return &types.BaseResp{Code: 500, Msg: "查询模板失败"}, nil
 	}
 	if template == nil {
@@ -177,9 +176,12 @@ func (l *ScanTemplateDeleteLogic) ScanTemplateDelete(req *types.ScanTemplateDele
 		return &types.BaseResp{Code: 403, Msg: "内置模板不允许删除"}, nil
 	}
 
-	err = l.svcCtx.ScanTemplateModel.DeleteById(l.ctx, req.Id)
+	deleted, err := l.svcCtx.ScanTemplateModel.DeleteCustom(l.ctx, template)
 	if err != nil {
-		return &types.BaseResp{Code: 500, Msg: "删除失败"}, nil
+		return &types.BaseResp{Code: xerr.ServerError, Msg: "删除失败"}, nil
+	}
+	if !deleted {
+		return &types.BaseResp{Code: http.StatusConflict, Msg: "模板已变化，请刷新后重试"}, nil
 	}
 
 	return &types.BaseResp{Code: 0, Msg: "删除成功"}, nil
@@ -201,31 +203,39 @@ func NewScanTemplateDetailLogic(ctx context.Context, svcCtx *svc.ServiceContext)
 	}
 }
 
+func templateManagementItem(t *model.ScanTemplate) types.ScanTemplate {
+	if t.ManagementRestricted() {
+		return types.ScanTemplate{Id: t.Id.Hex(), Name: "[redacted]", Restricted: true, IsBuiltin: t.IsBuiltin}
+	}
+	return types.ScanTemplate{
+		Id: t.Id.Hex(), Name: t.Name, Description: t.Description, Category: t.Category,
+		Tags: t.Tags, Config: t.Config, IsBuiltin: t.IsBuiltin, UseCount: t.UseCount,
+		CreateTime: t.CreateTime.Local().Format("2006-01-02 15:04:05"),
+	}
+}
+
 func (l *ScanTemplateDetailLogic) ScanTemplateDetail(req *types.ScanTemplateDetailReq) (*types.ScanTemplateDetailResp, error) {
-	template, err := l.svcCtx.ScanTemplateModel.FindById(l.ctx, req.Id)
+	_, resp := readTemplateDetail(l.ctx, l.svcCtx.ScanTemplateModel, req.Id)
+	return resp, nil
+}
+
+func readTemplateDetail(ctx context.Context, store *model.ScanTemplateModel, rawID string) (*model.ScanTemplate, *types.ScanTemplateDetailResp) {
+	id, err := primitive.ObjectIDFromHex(rawID)
+	if err != nil || id.IsZero() {
+		return nil, &types.ScanTemplateDetailResp{Code: xerr.ParamError, Msg: "模板编号无效"}
+	}
+	template, err := store.FindById(ctx, rawID)
 	if err != nil {
-		l.Logger.Errorf("ScanTemplateDetail: find template failed, id=%s, error=%v", req.Id, err)
-		return &types.ScanTemplateDetailResp{Code: 500, Msg: "查询模板失败"}, nil
+		return nil, &types.ScanTemplateDetailResp{Code: xerr.ServerError, Msg: "查询模板失败"}
 	}
 	if template == nil {
-		return &types.ScanTemplateDetailResp{Code: 400, Msg: "模板不存在"}, nil
+		return nil, &types.ScanTemplateDetailResp{Code: xerr.NotFound, Msg: "模板不存在"}
 	}
-
-	return &types.ScanTemplateDetailResp{
-		Code: 0,
-		Msg:  "success",
-		Data: &types.ScanTemplate{
-			Id:          template.Id.Hex(),
-			Name:        template.Name,
-			Description: template.Description,
-			Category:    template.Category,
-			Tags:        template.Tags,
-			Config:      template.Config,
-			IsBuiltin:   template.IsBuiltin,
-			UseCount:    template.UseCount,
-			CreateTime:  template.CreateTime.Local().Format("2006-01-02 15:04:05"),
-		},
-	}, nil
+	item := templateManagementItem(template)
+	if item.Restricted {
+		return nil, &types.ScanTemplateDetailResp{Code: xerr.Forbidden, Msg: "模板包含受保护的配置"}
+	}
+	return template, &types.ScanTemplateDetailResp{Code: xerr.OK, Msg: "success", Data: &item}
 }
 
 // ==================== 从任务创建模板 ====================
@@ -245,11 +255,17 @@ func NewScanTemplateFromTaskLogic(ctx context.Context, svcCtx *svc.ServiceContex
 }
 
 func (l *ScanTemplateFromTaskLogic) ScanTemplateFromTask(req *types.ScanTemplateFromTaskReq, userId string) (*types.BaseRespWithId, error) {
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		return &types.BaseRespWithId{Code: xerr.ParamError, Msg: "模板名称不能为空"}, nil
+	}
+	if model.PrivateSetting(name) || model.PrivateSetting(req.Description) {
+		return &types.BaseRespWithId{Code: xerr.ParamError, Msg: "模板信息包含受保护的内容"}, nil
+	}
 	// 获取任务
 	taskModel := l.svcCtx.GetMainTaskModel()
 	task, err := taskModel.FindById(l.ctx, req.TaskId)
 	if err != nil {
-		l.Logger.Errorf("ScanTemplateFromTask: find task failed, taskId=%s, error=%v", req.TaskId, err)
 		return &types.BaseRespWithId{Code: 500, Msg: "查询任务失败"}, nil
 	}
 	if task == nil {
@@ -257,8 +273,11 @@ func (l *ScanTemplateFromTaskLogic) ScanTemplateFromTask(req *types.ScanTemplate
 	}
 
 	// 从任务配置中提取扫描配置（移除target等任务特定字段）
-	var taskConfig map[string]interface{}
-	if err := json.Unmarshal([]byte(task.Config), &taskConfig); err != nil {
+	if model.RestrictedConfig(task.Config) {
+		return &types.BaseRespWithId{Code: xerr.ParamError, Msg: "任务配置无效或包含受保护的内容"}, nil
+	}
+	var taskConfig map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(task.Config), &taskConfig); err != nil || taskConfig == nil {
 		return &types.BaseRespWithId{Code: 500, Msg: "解析任务配置失败"}, nil
 	}
 
@@ -272,7 +291,7 @@ func (l *ScanTemplateFromTaskLogic) ScanTemplateFromTask(req *types.ScanTemplate
 	configBytes, _ := json.Marshal(taskConfig)
 
 	// 检查名称是否重复
-	exists, err := l.svcCtx.ScanTemplateModel.ExistsName(l.ctx, req.Name, "")
+	exists, err := l.svcCtx.ScanTemplateModel.ExistsName(l.ctx, name, "")
 	if err != nil {
 		return &types.BaseRespWithId{Code: 500, Msg: "检查名称失败"}, nil
 	}
@@ -281,7 +300,7 @@ func (l *ScanTemplateFromTaskLogic) ScanTemplateFromTask(req *types.ScanTemplate
 	}
 
 	template := &model.ScanTemplate{
-		Name:        req.Name,
+		Name:        name,
 		Description: req.Description,
 		Category:    "custom",
 		Tags:        []string{"from-task"},
@@ -314,13 +333,11 @@ func NewScanTemplateCategoriesLogic(ctx context.Context, svcCtx *svc.ServiceCont
 }
 
 func (l *ScanTemplateCategoriesLogic) ScanTemplateCategories() (*types.ScanTemplateCategoriesResp, error) {
-	categories, err := l.svcCtx.ScanTemplateModel.GetCategories(l.ctx)
+	categories, tags, err := l.svcCtx.ScanTemplateModel.PublicFacets(l.ctx)
 	if err != nil {
-		return &types.ScanTemplateCategoriesResp{Code: 500, Msg: "获取分类失败"}, nil
+		return &types.ScanTemplateCategoriesResp{Code: xerr.ServerError, Msg: "获取分类和标签失败"}, nil
 	}
-
-	tags, err := l.svcCtx.ScanTemplateModel.GetAllTags(l.ctx)
-	if err != nil {
+	if tags == nil {
 		tags = []string{}
 	}
 

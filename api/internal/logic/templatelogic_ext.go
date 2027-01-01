@@ -1,14 +1,23 @@
 package logic
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
 
 	"cscan/api/internal/svc"
 	"cscan/api/internal/types"
+	"cscan/internal/jsonform"
 	"cscan/internal/model"
+	"cscan/pkg/xerr"
 
 	"github.com/zeromicro/go-zero/core/logx"
+	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/bson/primitive"
 )
 
 // ==================== 导出模板 ====================
@@ -32,12 +41,27 @@ func (l *ScanTemplateExportLogic) ScanTemplateExport(req *types.ScanTemplateExpo
 	var err error
 
 	if len(req.Ids) > 0 {
-		// 导出指定模板
-		for _, id := range req.Ids {
-			t, err := l.svcCtx.ScanTemplateModel.FindById(l.ctx, id)
-			if err == nil && t != nil {
-				templates = append(templates, *t)
+		// 先校验整个选择，再一次读取并恢复请求顺序。任何缺失都不能变成部分成功。
+		ids := make([]primitive.ObjectID, 0, len(req.Ids))
+		positions := make(map[primitive.ObjectID]int, len(req.Ids))
+		for i, raw := range req.Ids {
+			id, err := primitive.ObjectIDFromHex(raw)
+			if _, duplicate := positions[id]; err != nil || id.IsZero() || duplicate {
+				return &types.ScanTemplateExportResp{Code: xerr.ParamError, Msg: "模板编号无效或重复"}, nil
 			}
+			positions[id] = i
+			ids = append(ids, id)
+		}
+		rows, err := l.svcCtx.ScanTemplateModel.Find(l.ctx, bson.M{"_id": bson.M{"$in": ids}}, 0, 0)
+		if err != nil {
+			return &types.ScanTemplateExportResp{Code: xerr.ServerError, Msg: "查询模板失败"}, nil
+		}
+		if len(rows) != len(ids) {
+			return &types.ScanTemplateExportResp{Code: xerr.NotFound, Msg: "部分模板不存在"}, nil
+		}
+		templates = make([]model.ScanTemplate, len(ids))
+		for _, row := range rows {
+			templates[positions[row.Id]] = row
 		}
 	} else {
 		// 导出所有模板
@@ -50,6 +74,9 @@ func (l *ScanTemplateExportLogic) ScanTemplateExport(req *types.ScanTemplateExpo
 	// 转换为导出格式
 	exportData := make([]types.ScanTemplateExportItem, 0, len(templates))
 	for _, t := range templates {
+		if t.ManagementRestricted() {
+			return &types.ScanTemplateExportResp{Code: xerr.Forbidden, Msg: "所选模板包含受保护的配置"}, nil
+		}
 		exportData = append(exportData, types.ScanTemplateExportItem{
 			Name:        t.Name,
 			Description: t.Description,
@@ -87,35 +114,45 @@ func NewScanTemplateImportLogic(ctx context.Context, svcCtx *svc.ServiceContext)
 	}
 }
 
+// 导入内容也是独立的 JSON。先核对整批结构，避免后出现的同名字段改变覆盖对象。
+func readTemplateBatch(data string) ([]types.ScanTemplateExportItem, bool) {
+	var rows []json.RawMessage
+	if json.Unmarshal([]byte(data), &rows) != nil || len(rows) == 0 {
+		return nil, false
+	}
+	items := make([]types.ScanTemplateExportItem, len(rows))
+	for i, raw := range rows {
+		fields, ok := jsonform.Object(json.NewDecoder(bytes.NewReader(raw)))
+		if !ok || !jsonform.StringLists(fields, "tags") {
+			return nil, false
+		}
+		for key, value := range fields {
+			switch key {
+			case "name", "description", "category", "config":
+				if value == nil {
+					return nil, false
+				}
+			case "tags":
+			default:
+				return nil, false
+			}
+		}
+		if json.Unmarshal(raw, &items[i]) != nil {
+			return nil, false
+		}
+	}
+	return items, true
+}
+
 func (l *ScanTemplateImportLogic) ScanTemplateImport(req *types.ScanTemplateImportReq, userId string) (*types.ScanTemplateImportResp, error) {
-	var importData []types.ScanTemplateExportItem
-	if err := json.Unmarshal([]byte(req.Data), &importData); err != nil {
+	importData, ok := readTemplateBatch(req.Data)
+	if !ok {
 		return &types.ScanTemplateImportResp{Code: 400, Msg: "数据格式无效"}, nil
 	}
 
-	imported := 0
-	skipped := 0
-	errors := []string{}
-
-	for _, item := range importData {
-		// 检查名称是否存在
-		if req.SkipExisting {
-			exists, _ := l.svcCtx.ScanTemplateModel.ExistsName(l.ctx, item.Name, "")
-			if exists {
-				skipped++
-				continue
-			}
-		}
-
-		// 验证配置格式
-		if item.Config != "" {
-			var configMap map[string]interface{}
-			if err := json.Unmarshal([]byte(item.Config), &configMap); err != nil {
-				errors = append(errors, "模板 "+item.Name+" 配置格式无效")
-				continue
-			}
-		}
-
+	resp := &types.ScanTemplateImportResp{Msg: "导入完成", Errors: []string{}}
+	storageFailure := false
+	for i, item := range importData {
 		template := &model.ScanTemplate{
 			Name:        item.Name,
 			Description: item.Description,
@@ -124,36 +161,34 @@ func (l *ScanTemplateImportLogic) ScanTemplateImport(req *types.ScanTemplateImpo
 			Config:      item.Config,
 			IsBuiltin:   false,
 		}
-
-		// 如果名称已存在且不跳过，则更新
-		if !req.SkipExisting {
-			exists, _ := l.svcCtx.ScanTemplateModel.ExistsName(l.ctx, item.Name, "")
-			if exists {
-				// 查找并更新
-				templates, _, _ := l.svcCtx.ScanTemplateModel.SearchTemplates(l.ctx, item.Name, "", nil, 1, 1)
-				if len(templates) > 0 {
-					l.svcCtx.ScanTemplateModel.Update(l.ctx, templates[0].Id.Hex(), template)
-					imported++
-					continue
-				}
-			}
-		}
-
-		err := l.svcCtx.ScanTemplateModel.Insert(l.ctx, template)
-		if err != nil {
-			errors = append(errors, "模板 "+item.Name+" 导入失败: "+err.Error())
+		if strings.TrimSpace(item.Name) == "" || template.ManagementRestricted() {
+			resp.Errors = append(resp.Errors, fmt.Sprintf("第 %d 项名称或配置无效，或包含受保护的内容", i+1))
 			continue
 		}
-		imported++
-	}
 
-	return &types.ScanTemplateImportResp{
-		Code:     0,
-		Msg:      "导入完成",
-		Imported: imported,
-		Skipped:  skipped,
-		Errors:   errors,
-	}, nil
+		written, err := l.svcCtx.ScanTemplateModel.ImportCustom(l.ctx, template, req.SkipExisting)
+		switch {
+		case errors.Is(err, model.ErrTemplateImportConflict):
+			resp.Errors = append(resp.Errors, fmt.Sprintf("第 %d 项为内置、重名或已变更的模板", i+1))
+		case err != nil:
+			storageFailure = true
+			resp.Errors = append(resp.Errors, fmt.Sprintf("第 %d 项读取或写入失败", i+1))
+		case written:
+			resp.Imported++
+		default:
+			resp.Skipped++
+		}
+	}
+	switch {
+	case len(resp.Errors) == 0:
+	case resp.Imported > 0:
+		resp.Code, resp.Msg = 206, "部分导入"
+	case storageFailure:
+		resp.Code, resp.Msg = 500, "导入失败"
+	default:
+		resp.Code, resp.Msg = 400, "导入失败"
+	}
+	return resp, nil
 }
 
 // ==================== 使用模板 ====================
@@ -173,31 +208,17 @@ func NewScanTemplateUseLogic(ctx context.Context, svcCtx *svc.ServiceContext) *S
 }
 
 func (l *ScanTemplateUseLogic) ScanTemplateUse(req *types.ScanTemplateUseReq) (*types.ScanTemplateDetailResp, error) {
-	template, err := l.svcCtx.ScanTemplateModel.FindById(l.ctx, req.Id)
+	current, resp := readTemplateDetail(l.ctx, l.svcCtx.ScanTemplateModel, req.Id)
+	if current == nil {
+		return resp, nil
+	}
+	updated, err := l.svcCtx.ScanTemplateModel.RecordVisibleUse(l.ctx, current)
 	if err != nil {
-		l.Logger.Errorf("ScanTemplateUse: find template failed, id=%s, error=%v", req.Id, err)
-		return &types.ScanTemplateDetailResp{Code: 500, Msg: "查询模板失败"}, nil
+		return &types.ScanTemplateDetailResp{Code: xerr.ServerError, Msg: "记录模板使用次数失败"}, nil
 	}
-	if template == nil {
-		return &types.ScanTemplateDetailResp{Code: 400, Msg: "模板不存在"}, nil
+	if !updated {
+		return &types.ScanTemplateDetailResp{Code: http.StatusConflict, Msg: "模板已变化，请刷新后重试"}, nil
 	}
-
-	// 增加使用计数
-	l.svcCtx.ScanTemplateModel.IncrUseCount(l.ctx, req.Id)
-
-	return &types.ScanTemplateDetailResp{
-		Code: 0,
-		Msg:  "success",
-		Data: &types.ScanTemplate{
-			Id:          template.Id.Hex(),
-			Name:        template.Name,
-			Description: template.Description,
-			Category:    template.Category,
-			Tags:        template.Tags,
-			Config:      template.Config,
-			IsBuiltin:   template.IsBuiltin,
-			UseCount:    template.UseCount + 1,
-			CreateTime:  template.CreateTime.Local().Format("2006-01-02 15:04:05"),
-		},
-	}, nil
+	resp.Data.UseCount++
+	return resp, nil
 }

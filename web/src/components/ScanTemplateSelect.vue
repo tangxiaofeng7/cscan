@@ -23,13 +23,7 @@
       </el-button>
     </div>
 
-    <!-- 模板选择对话框 -->
-    <el-dialog 
-      v-model="dialogVisible" 
-      :title="$t('task.selectScanTemplate')" 
-      width="900px"
-      destroy-on-close
-    >
+    <AppDrawer v-model="dialogVisible" :title="$t('task.selectScanTemplate')" size="900px" destroy-on-close read-only>
       <!-- 筛选区域 -->
       <div class="template-filter">
         <el-input 
@@ -41,7 +35,8 @@
         >
           <template #prefix><el-icon><Search /></el-icon></template>
         </el-input>
-        <el-select v-model="filter.category" :placeholder="$t('task.allCategories')" clearable style="width: 140px" @change="loadTemplates">
+        <el-select v-model="filter.category" :aria-label="$t('task.category')"
+          :placeholder="$t('task.allCategories')" clearable style="width: 140px" @change="loadTemplates">
           <el-option :label="$t('task.quickScan')" value="quick" />
           <el-option :label="$t('task.standardScan')" value="standard" />
           <el-option :label="$t('task.fullScan')" value="full" />
@@ -55,7 +50,7 @@
           <template #default="{ row }">
             <div class="template-name-cell">
               <el-tag v-if="row.isBuiltin" type="info" size="small">{{ $t('task.builtin') }}</el-tag>
-              <span>{{ row.name }}</span>
+              <span>{{ row.restricted ? t('task.restrictedRecord') : row.name }}</span>
             </div>
           </template>
         </el-table-column>
@@ -70,7 +65,7 @@
         <el-table-column prop="useCount" :label="$t('task.useCount')" width="80" align="center" />
         <el-table-column :label="$t('common.operation')" width="120" align="center">
           <template #default="{ row }">
-            <el-button type="primary" size="small" @click.stop="confirmSelect(row)">{{ $t('common.select') }}</el-button>
+            <el-button type="primary" size="small" :disabled="!ready || row.restricted" @click.stop="confirmSelect(row)">{{ $t('common.select') }}</el-button>
           </template>
         </el-table-column>
       </el-table>
@@ -87,10 +82,9 @@
           @current-change="loadTemplates"
         />
       </div>
-    </el-dialog>
+    </AppDrawer>
 
-    <!-- 保存模板对话框 -->
-    <el-dialog v-model="saveDialogVisible" :title="$t('task.saveAsTemplate')" width="500px">
+    <AppDrawer v-model="saveDialogVisible" :title="$t('task.saveAsTemplate')" size="500px" :locked="saving">
       <el-form ref="saveFormRef" :model="saveForm" :rules="saveRules" label-width="100px">
         <el-form-item :label="$t('task.templateName')" prop="name">
           <el-input v-model="saveForm.name" :placeholder="$t('task.pleaseEnterTemplateName')" />
@@ -108,17 +102,23 @@
         </el-form-item>
       </el-form>
       <template #footer>
-        <el-button @click="saveDialogVisible = false">{{ $t('common.cancel') }}</el-button>
-        <el-button type="primary" :loading="saving" @click="handleSaveTemplate">{{ $t('common.save') }}</el-button>
+        <el-button :disabled="saving" @click="saveDialogVisible = false">{{ $t('common.cancel') }}</el-button>
+        <el-button type="primary" :loading="saving" @click="handleSaveTemplate">
+          {{ t(hasFeedbackError('template-save') ? 'feedback.saveAgain' : 'common.save') }}
+        </el-button>
       </template>
-    </el-dialog>
+    </AppDrawer>
   </div>
 </template>
 
 <script setup>
-import { ref, reactive, onMounted } from 'vue'
+import AppDrawer from '@/components/common/AppDrawer.vue'
+import { ref, reactive, onBeforeUnmount, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { ElMessage } from 'element-plus'
+import { feedback, hasFeedbackError } from '@/utils/feedback'
+import { successfulResponse, useTableRead } from '@/composables/useReadState'
+import { readTemplateConfig, readTemplatePage } from '@/utils/templatePrivacy'
+import { showSaveError } from '@/views/settings/saveFeedback'
 import { Search, Close } from '@element-plus/icons-vue'
 import { getScanTemplateList, saveScanTemplate, useScanTemplate } from '@/api/task'
 
@@ -133,10 +133,12 @@ const emit = defineEmits(['update:modelValue', 'select', 'configLoaded'])
 const { t } = useI18n()
 const dialogVisible = ref(false)
 const saveDialogVisible = ref(false)
-const loading = ref(false)
 const saving = ref(false)
 const templateList = ref([])
-const selectedTemplate = ref(props.modelValue)
+const selectedTemplate = ref(null)
+watch(() => props.modelValue, value => {
+  selectedTemplate.value = readTemplateConfig(value) ? value : null
+}, { immediate: true })
 const saveFormRef = ref()
 
 const filter = reactive({
@@ -161,6 +163,21 @@ const saveRules = {
 }
 
 let searchTimer = null
+let selectionSequence = 0
+const { loading, ready, invalidate, load } = useTableRead(templateList, pagination)
+
+function clearPage() {
+  ++selectionSequence
+  clearTimeout(searchTimer)
+  invalidate()
+  templateList.value = []
+  pagination.total = 0
+}
+
+watch(dialogVisible, open => {
+  if (!open) clearPage()
+}, { flush: 'sync' })
+onBeforeUnmount(() => clearTimeout(searchTimer))
 
 function getCategoryType(category) {
   const map = { quick: 'success', standard: 'primary', full: 'warning', custom: 'info' }
@@ -189,28 +206,22 @@ function showSaveDialog() {
   saveDialogVisible.value = true
 }
 
-async function loadTemplates() {
-  loading.value = true
-  try {
-    const res = await getScanTemplateList({
-      page: pagination.page,
-      pageSize: pagination.pageSize,
-      keyword: filter.keyword,
-      category: filter.category
-    })
-    if (res.code === 0) {
-      templateList.value = res.list || []
-      pagination.total = res.total || 0
-    }
-  } catch (e) {
-    console.error('Load templates failed:', e)
-  } finally {
-    loading.value = false
-  }
+function loadTemplates() {
+  clearTimeout(searchTimer)
+  ++selectionSequence
+  templateList.value = []
+  return load(() => getScanTemplateList({
+    page: pagination.page,
+    pageSize: pagination.pageSize,
+    keyword: filter.keyword,
+    category: filter.category
+  }).then(readTemplatePage), ({ list }) => {
+    if (list.some(row => row.restricted && row.id === selectedTemplate.value?.id)) clearTemplate()
+  })
 }
 
 function handleSearch() {
-  if (searchTimer) clearTimeout(searchTimer)
+  clearPage()
   searchTimer = setTimeout(() => {
     pagination.page = 1
     loadTemplates()
@@ -222,70 +233,70 @@ function handleSelectTemplate(row) {
 }
 
 async function confirmSelect(template) {
-  // 增加使用计数
+  if (!dialogVisible.value || !ready.value || !templateList.value.includes(template) || template.restricted) return
+  const seq = ++selectionSequence
+  const current = () => seq === selectionSequence && dialogVisible.value && ready.value &&
+    templateList.value.includes(template) && !template.restricted
   try {
-    await useScanTemplate({ id: template.id })
-  } catch (e) { /* ignore */ }
-
-  selectedTemplate.value = template
-  emit('update:modelValue', template)
-  emit('select', template)
-  
-  // 解析配置并触发事件
-  if (template.config) {
-    try {
-      const config = JSON.parse(template.config)
-      emit('configLoaded', config)
-    } catch (e) {
-      console.error('Parse template config failed:', e)
-    }
+    const result = await useScanTemplate({ id: template.id })
+    if (!current()) return
+    // 仅从当前授权回执取值。服务器若拒绝或省略配置，不能回退到缓存的列表。
+    const record = result?.data
+    const config = readTemplateConfig(record)
+    if (!successfulResponse(result) || record?.id !== template.id || !config) throw new Error('Template unavailable')
+    selectedTemplate.value = record
+    emit('update:modelValue', record)
+    emit('select', record)
+    emit('configLoaded', config)
+    dialogVisible.value = false
+    feedback.announce(t('task.templateSelected'))
+  } catch {
+    if (!current()) return
+    if (selectedTemplate.value?.id === template.id) clearTemplate()
+    clearPage()
+    feedback.error(t('common.operationFailed'))
   }
-  
-  dialogVisible.value = false
-  ElMessage.success(t('task.templateSelected'))
 }
 
 function clearTemplate() {
+  ++selectionSequence
   selectedTemplate.value = null
   emit('update:modelValue', null)
 }
 
 async function handleSaveTemplate() {
-  try {
-    await saveFormRef.value.validate()
-  } catch (e) { return }
+  if (saving.value || !saveFormRef.value) return
+  const valid = await saveFormRef.value.validate().catch(() => false)
+  if (!valid || saving.value) return
 
   if (!props.currentConfig) {
-    ElMessage.warning(t('task.noConfigToSave'))
+    feedback.warning(t('task.noConfigToSave'), 'template-save')
     return
   }
 
   saving.value = true
   try {
+    // 共享模板不应携带当前任务的名称、目标或已选模板的完整内容。
+    const { name, target, template, ...sharedConfig } = props.currentConfig
     const res = await saveScanTemplate({
       name: saveForm.name,
       description: saveForm.description,
       category: saveForm.category,
-      config: JSON.stringify(props.currentConfig)
+      config: JSON.stringify(sharedConfig)
     })
-    if (res.code === 0) {
-      ElMessage.success(t('task.templateSaved'))
+    if (successfulResponse(res)) {
+      feedback.success(t('task.templateSaved'), 'template-save')
       saveDialogVisible.value = false
     } else {
-      ElMessage.error(res.msg || t('common.operationFailed'))
+      feedback.error((res?.code !== 0 && res?.msg) || t('feedback.failed'), 'template-save')
     }
-  } catch (e) {
-    ElMessage.error(t('common.operationFailed'))
+  } catch (error) {
+    showSaveError(t, error, { operation: 'template-save', fallback: 'feedback.connectionFailed' })
   } finally {
     saving.value = false
   }
 }
 
-onMounted(() => {
-  if (props.modelValue) {
-    selectedTemplate.value = props.modelValue
-  }
-})
 </script>
 
 <style scoped>
