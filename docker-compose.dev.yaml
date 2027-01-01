@@ -1,5 +1,9 @@
 # 本地开发用 - 仅启动依赖服务（MongoDB, Redis）
 
+# 显式项目名：Compose 默认用工作目录名派生项目名，非 ASCII 目录（如"验证扫描能力"）
+# 会被清洗为空并报 "project name must not be empty"，使 dev.ps1/dev.sh 无法启动。
+name: cscan-dev
+
 x-logging: &default-logging
   driver: json-file
   options:
@@ -20,7 +24,7 @@ services:
       - TZ=Asia/Shanghai
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "redis-cli -h 127.0.0.1 ping | grep -qx PONG"]
       interval: 10s
       timeout: 5s
       retries: 3

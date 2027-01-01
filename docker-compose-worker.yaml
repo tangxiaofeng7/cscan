@@ -3,8 +3,11 @@
 # 前提：中心 API 已部署并可访问，并已通过 Web 控制台「Worker 安装命令」取得 Install Key。
 #
 # 启动：
-#   CSCAN_SERVER=http://your-center-ip:8888 CSCAN_KEY=<install-key> \
+#   CSCAN_SERVER=https://your-center-host:7777 CSCAN_KEY=<install-key> \
+#     CSCAN_MONGO_URI=... CSCAN_REDIS_ADDR=... CSCAN_REDIS_PASSWORD=... \
 #     docker compose -f docker-compose-worker.yaml up -d
+# Worker 默认拒绝经明文 http 传输安装密钥：CSCAN_SERVER 使用中心 HTTPS 入口（nginx 443，默认映射 7777）；
+# 仅在隔离网络内直连 8888 明文端口时追加 CSCAN_ALLOW_PLAINTEXT=1。
 
 x-logging: &default-logging
   driver: json-file
@@ -17,23 +20,37 @@ services:
     image: registry.cn-hangzhou.aliyuncs.com/txf7/cscan-worker:latest
     container_name: cscan_worker_probe
     logging: *default-logging
+    # 包含 Worker 启动的扫描工具和浏览器。上限越低，同时运行的扫描工具越少。
+    deploy:
+      resources:
+        limits:
+          memory: ${CSCAN_WORKER_MEM_LIMIT:-4G}
+    init: true
+    # 需大于 Worker 停机收尾的总时限（约 85 秒），否则在途结果和日志来不及保存。
+    stop_grace_period: 90s
     cap_add:
       - NET_RAW
     environment:
       - TZ=Asia/Shanghai
-      # 中心 API 地址（必填）：来自 Web 控制台「Worker 安装命令」
-      - CSCAN_SERVER=${CSCAN_SERVER}
+      # 中心 API 地址（必填）：来自 Web 控制台「Worker 安装命令」，推荐 https://
+      - CSCAN_SERVER=${CSCAN_SERVER:?CSCAN_SERVER must be set}
+      # 明文 http 地址时必填 =1（Worker 默认拒绝明文传输安装密钥）
+      - CSCAN_ALLOW_PLAINTEXT=${CSCAN_ALLOW_PLAINTEXT:-}
       # Worker Install Key（必填）：与中心 API 的 CSCAN_WORKER_KEY 一致
-      - CSCAN_KEY=${CSCAN_KEY}
+      - CSCAN_KEY=${CSCAN_KEY:?CSCAN_KEY must be set}
       # Worker 名称（可选，默认 主机名-pid）
       - CSCAN_NAME=${CSCAN_NAME:-cscan-probe}
-      # Worker 直连中心 Mongo 写入资产（必填，需含 authSource=admin）
-      - CSCAN_MONGO_URI=${CSCAN_MONGO_URI}
-      # Worker 直连中心 Redis（调度层）
-      - CSCAN_REDIS_ADDR=${CSCAN_REDIS_ADDR}
-      - CSCAN_REDIS_PASSWORD=${CSCAN_REDIS_PASSWORD}
+      # Worker 直连中心 Mongo 写入资产（必填）。使用中心创建的最小权限账号 cscan-worker
+      # （authSource=cscan，见 README「Worker 数据库最小权限」），不要使用管理员凭据
+      - CSCAN_MONGO_URI=${CSCAN_MONGO_URI:?CSCAN_MONGO_URI must be set}
+      # Worker 直连中心 Redis（可选，留空时尝试 localhost，连接失败则回退 HTTP 调度）
+      - CSCAN_REDIS_ADDR=${CSCAN_REDIS_ADDR:-}
+      - CSCAN_REDIS_PASSWORD=${CSCAN_REDIS_PASSWORD:-}
+      - CSCAN_PROXY_KEY=${CSCAN_PROXY_KEY:-}
       # 单节点并发数（可选，留空按内存自适应）
       - CSCAN_CONCURRENCY=${CSCAN_CONCURRENCY:-}
+      # 控制台日志级别（默认 info，完整分级日志仍直写 MongoDB）；设 debug 可在容器日志看任务流水。
+      - CSCAN_WORKER_LOG_LEVEL=${CSCAN_WORKER_LOG_LEVEL:-info}
     restart: unless-stopped
     volumes:
       - cscan_worker_logs:/app/log

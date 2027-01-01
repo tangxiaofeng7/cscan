@@ -1,5 +1,5 @@
 # CSCAN 一体化部署
-# 启动前必须创建 .env 并为所有凭据设置强随机值：cp .env.example .env。
+# 首次部署可运行 node docker/init-env.mjs，或复制 .env.example 到 .env 并填入独立随机值。
 # Mongo / Redis 端口不对外发布，仅 cscan_network 内部可达；API 端口仍须由外部访问控制保护。
 
 x-logging: &default-logging
@@ -13,17 +13,33 @@ services:
   redis:
     image: registry.cn-hangzhou.aliyuncs.com/txf7/redis:7-alpine
     container_name: cscan_redis
-    command: redis-server --appendonly yes --requirepass ${CSCAN_REDIS_PASSWORD:?CSCAN_REDIS_PASSWORD must be set}
+    # 使用 Redis 配置文件的十六进制转义，保留空格、引号、换行等原始字节。
+    # 从标准输入读取配置，仍由镜像入口处理 /data 权限并降权运行。
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        set -o pipefail
+        : "$${REDISCLI_AUTH:?CSCAN_REDIS_PASSWORD must be set}"
+        escaped=$$(printf '%s' "$$REDISCLI_AUTH" | od -An -v -tx1 | tr -d '[:space:]' | sed 's/../\\x&/g')
+        unset REDISCLI_AUTH
+        test -n "$$escaped"
+        exec docker-entrypoint.sh redis-server - <<EOF
+        appendonly yes
+        requirepass "$$escaped"
+        EOF
     logging: *default-logging
     volumes:
       - cscan_redis_data:/data
     environment:
       - TZ=Asia/Shanghai
+      # redis-cli 自动读取，避免将密码放入健康检查命令。
+      - REDISCLI_AUTH=${CSCAN_REDIS_PASSWORD:?CSCAN_REDIS_PASSWORD must be set}
     restart: unless-stopped
     networks:
       - cscan_network
     healthcheck:
-      test: ["CMD", "redis-cli", "-a", "${CSCAN_REDIS_PASSWORD:?CSCAN_REDIS_PASSWORD must be set}", "ping"]
+      test: ["CMD-SHELL", "redis-cli -h 127.0.0.1 ping | grep -qx PONG"]
       interval: 10s
       timeout: 5s
       retries: 3
@@ -33,14 +49,26 @@ services:
     image: registry.cn-hangzhou.aliyuncs.com/txf7/mongo:6
     container_name: cscan_mongodb
     logging: *default-logging
+    # Bound database memory on shared hosts. Size this for the workload before deployment.
+    deploy:
+      resources:
+        limits:
+          memory: ${CSCAN_MONGO_MEM_LIMIT:-2G}
+    ulimits:
+      nofile:
+        soft: 64000
+        hard: 64000
     volumes:
       - cscan_mongodb_data:/data/db
       - ./docker/mongo-init.js:/docker-entrypoint-initdb.d/mongo-init.js:ro
+      # Worker 最小权限账号；已有数据卷升级时手动执行一次，见 README
+      - ./docker/mongo-init-worker.js:/docker-entrypoint-initdb.d/mongo-init-worker.js:ro
     environment:
       - TZ=Asia/Shanghai
       - MONGO_INITDB_DATABASE=cscan
       - MONGO_INITDB_ROOT_USERNAME=${CSCAN_MONGO_ROOT_USERNAME:?CSCAN_MONGO_ROOT_USERNAME must be set}
       - MONGO_INITDB_ROOT_PASSWORD=${CSCAN_MONGO_ROOT_PASSWORD:?CSCAN_MONGO_ROOT_PASSWORD must be set}
+      - CSCAN_MONGO_WORKER_PASSWORD=${CSCAN_MONGO_WORKER_PASSWORD:?CSCAN_MONGO_WORKER_PASSWORD must be set}
     restart: unless-stopped
     networks:
       - cscan_network
@@ -62,6 +90,9 @@ services:
       - CSCAN_REDIS_HOST=redis:6379
       - CSCAN_REDIS_PASSWORD=${CSCAN_REDIS_PASSWORD:?CSCAN_REDIS_PASSWORD must be set}
       - CSCAN_JWT_SECRET=${CSCAN_JWT_SECRET:?CSCAN_JWT_SECRET must be set}
+      - CSCAN_AI_CONFIG_KEY=${CSCAN_AI_CONFIG_KEY:-}
+      - CSCAN_MCP_PUBLIC_URL=${CSCAN_MCP_PUBLIC_URL:-}
+      - CSCAN_PROXY_KEY=${CSCAN_PROXY_KEY:-}
       - CSCAN_WORKER_KEY=${CSCAN_WORKER_KEY:?CSCAN_WORKER_KEY must be set}
     volumes:
       - cscan_api_data:/app/data
@@ -78,7 +109,8 @@ services:
     networks:
       - cscan_network
     healthcheck:
-      test: ["CMD", "sh", "-c", "wget --quiet --tries=1 --spider http://localhost:8888/health || exit 1"]
+      # Alpine BusyBox 直接 GET IPv4 回环地址，禁用代理，避免 localhost 优先解析到 ::1。
+      test: ["CMD", "wget", "-q", "-Y", "off", "-t", "1", "-T", "5", "-O", "/dev/null", "http://127.0.0.1:8888/health"]
       interval: 30s
       timeout: 10s
       retries: 3
@@ -107,16 +139,30 @@ services:
     image: registry.cn-hangzhou.aliyuncs.com/txf7/cscan-worker:latest
     container_name: cscan_worker
     logging: *default-logging
+    # 包含 Worker 启动的扫描工具和浏览器。上限越低，同时运行的扫描工具越少。
+    deploy:
+      resources:
+        limits:
+          memory: ${CSCAN_WORKER_MEM_LIMIT:-4G}
+    init: true
+    # 需大于 Worker 停机收尾的总时限（约 85 秒），否则在途结果和日志来不及保存。
+    stop_grace_period: 90s
     cap_add:
       - NET_RAW
     environment:
       - TZ=Asia/Shanghai
       - CSCAN_SERVER=http://cscan-api:8888
+      # Worker 默认拒绝经明文 http 传输安装密钥；此处流量仅走 Compose 内部网络，显式放行
+      - CSCAN_ALLOW_PLAINTEXT=1
       - CSCAN_KEY=${CSCAN_WORKER_KEY:?CSCAN_WORKER_KEY must be set}
+      - CSCAN_PROXY_KEY=${CSCAN_PROXY_KEY:-}
       - CSCAN_NAME=cscan-default-worker
-      - CSCAN_MONGO_URI=mongodb://${CSCAN_MONGO_ROOT_USERNAME:?CSCAN_MONGO_ROOT_USERNAME must be set}:${CSCAN_MONGO_ROOT_PASSWORD:?CSCAN_MONGO_ROOT_PASSWORD must be set}@mongodb:27017/cscan?authSource=admin
+      # 最小权限账号：只写结果与任务状态、只读配置，不再使用 MongoDB 管理员凭据
+      - CSCAN_MONGO_URI=mongodb://cscan-worker:${CSCAN_MONGO_WORKER_PASSWORD:?CSCAN_MONGO_WORKER_PASSWORD must be set}@mongodb:27017/cscan?authSource=cscan
       - CSCAN_REDIS_ADDR=redis:6379
       - CSCAN_REDIS_PASSWORD=${CSCAN_REDIS_PASSWORD:?CSCAN_REDIS_PASSWORD must be set}
+      # 控制台日志级别（默认 info，完整分级日志仍直写 MongoDB）；设 debug 可在容器日志看任务流水。
+      - CSCAN_WORKER_LOG_LEVEL=${CSCAN_WORKER_LOG_LEVEL:-info}
     depends_on:
       cscan-api:
         condition: service_healthy

@@ -1,6 +1,7 @@
 # ============ 编译阶段 ============
-# 使用 Debian 基础镜像，便于 ksubdomain 的 CGO+libpcap 与运行时 glibc 兼容
-FROM golang:1.26-bookworm AS builder
+# 使用 Debian 基础镜像，便于 ksubdomain 的 CGO+libpcap 与运行时 glibc 兼容（两个阶段须为同一 Debian 版本）
+# httpx 要求 Go 1.27.4 以上，官方镜像又不会自动下载更新的工具链
+FROM golang:1.27-trixie AS builder
 
 ARG VERSION
 
@@ -22,10 +23,11 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 # 复制源代码
 COPY . .
 
-# 下载 ip2region 数据库（编译时准备，网络失败不影响构建，运行时按需降级）
+# 下载 ip2region 数据库（固定到提交，可重现；编译时准备，网络失败不影响构建，运行时按需降级）
+ARG IP2REGION_COMMIT=f1e134e2ca0eecb65a4cc447887b16122864b866
 RUN mkdir -p /app/data && \
-    (curl -sL --connect-timeout 10 --max-time 60 "https://github.com/lionsoul2014/ip2region/raw/master/data/ip2region_v4.xdb" -o /app/data/ip2region_v4.xdb || true) && \
-    (curl -sL --connect-timeout 10 --max-time 60 "https://github.com/lionsoul2014/ip2region/raw/master/data/ip2region_v6.xdb" -o /app/data/ip2region_v6.xdb || true) && \
+    (curl -sL --connect-timeout 10 --max-time 60 "https://github.com/lionsoul2014/ip2region/raw/${IP2REGION_COMMIT}/data/ip2region_v4.xdb" -o /app/data/ip2region_v4.xdb || true) && \
+    (curl -sL --connect-timeout 10 --max-time 60 "https://github.com/lionsoul2014/ip2region/raw/${IP2REGION_COMMIT}/data/ip2region_v6.xdb" -o /app/data/ip2region_v6.xdb || true) && \
     ls -la /app/data/
 
 # 编译 worker（纯 Go 静态二进制）
@@ -34,30 +36,39 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     CGO_ENABLED=0 go build -ldflags="-s -w -X main.Version=${VERSION}" \
         -o /cscan-worker ./worker/main.go
 
-# 安装 ksubdomain（需要 CGO+libpcap，与运行时同 libc）
+# 安装 ksubdomain（需要 CGO+libpcap，与运行时同 libc；固定版本）
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
-    CGO_ENABLED=1 go install -v github.com/boy-hack/ksubdomain/v2/cmd/ksubdomain@latest
+    CGO_ENABLED=1 go install -v github.com/boy-hack/ksubdomain/v2/cmd/ksubdomain@v2.4.0
 
 # 安装 CLI 扫描工具（固定版本，可重现构建）
+# ffuf 固定用 Go 1.26 编译：它未显式配置 TLS 套件，Go 1.27 移除旧套件开关后，
+# 仅支持 RSA 密钥交换或 3DES 的站点会连接失败，且表现为没有结果、没有报错。
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
     CGO_ENABLED=1 go install -v github.com/projectdiscovery/nuclei/v3/cmd/nuclei@v3.11.1 && \
-    CGO_ENABLED=1 go install -v github.com/projectdiscovery/httpx/cmd/httpx@v1.10.0 && \
-    CGO_ENABLED=1 go install -v github.com/projectdiscovery/naabu/v2/cmd/naabu@v2.6.1 && \
-    CGO_ENABLED=1 go install -v github.com/projectdiscovery/subfinder/v2/cmd/subfinder@v2.15.0 && \
-    CGO_ENABLED=0 go install -v github.com/ffuf/ffuf/v2@v2.2.1 && \
+    CGO_ENABLED=1 go install -v github.com/projectdiscovery/httpx/cmd/httpx@v1.13.1 && \
+    CGO_ENABLED=1 go install -v github.com/projectdiscovery/naabu/v2/cmd/naabu@v2.8.0 && \
+    CGO_ENABLED=1 go install -v github.com/projectdiscovery/subfinder/v2/cmd/subfinder@v2.17.0 && \
+    CGO_ENABLED=0 GOTOOLCHAIN=go1.26.12 go install -v github.com/ffuf/ffuf/v2@v2.3.0 && \
     CGO_ENABLED=1 go install -v github.com/praetorian-inc/fingerprintx/cmd/fingerprintx@v1.1.19 && \
-    CGO_ENABLED=1 go install -v github.com/projectdiscovery/dnsx/cmd/dnsx@v1.3.0
+    CGO_ENABLED=1 go install -v github.com/projectdiscovery/dnsx/cmd/dnsx@v1.3.1
 
-# 下载 feroxbuster 预编译二进制（Rust 工具，非 go install）
-RUN curl -sL "https://github.com/epi052/feroxbuster/releases/latest/download/x86_64-linux-feroxbuster.tar.gz" -o /tmp/feroxbuster.tar.gz && \
+# 下载 feroxbuster 预编译二进制（Rust 工具，非 go install）：固定版本并校验 SHA256
+# （与 GitHub Release v2.14.0 的 x86_64-linux-feroxbuster.tar.gz 摘要一致）
+ARG FEROXBUSTER_VERSION=v2.14.0
+ARG FEROXBUSTER_SHA256=3ab2cefdb03af090bcf11c4b82bd85a7e8a2b4439237ac06993568eade28ee96
+RUN curl -sSL "https://github.com/epi052/feroxbuster/releases/download/${FEROXBUSTER_VERSION}/x86_64-linux-feroxbuster.tar.gz" -o /tmp/feroxbuster.tar.gz && \
+    echo "${FEROXBUSTER_SHA256}  /tmp/feroxbuster.tar.gz" | sha256sum -c - && \
     tar -xzf /tmp/feroxbuster.tar.gz -C /tmp && \
     chmod +x /tmp/feroxbuster && \
     rm -f /tmp/feroxbuster.tar.gz
 
 # ============ 运行阶段 ============
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
+
+# Keep relative state under the volumes declared by both Compose deployments.
+WORKDIR /app
 
 # 运行时依赖：nmap 在 Debian 是单包齐全（自带 nse_main.lua 与 NSE 脚本），无需 NMAPDIR 环境变量
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -68,7 +79,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         chromium \
         fonts-noto-cjk \
         util-linux \
-        libpcap0.8 \
+        libpcap0.8t64 \
     && rm -rf /var/lib/apt/lists/*
 
 # 构建期 fail-fast：确认 nmap NSE 引擎入口与脚本目录都在
@@ -78,8 +89,35 @@ RUN test -f /usr/share/nmap/nse_main.lua \
 
 # 设置时区
 ENV TZ=Asia/Shanghai
-# chromedp 截图引擎通过 CHROME_BIN 定位系统 Chromium
-ENV CHROME_BIN=/usr/bin/chromium
+
+# Chromium 渲染不可信页面。容器以 root 运行时，由 CHROME_BIN 指向的包装脚本降到没有任何 capability 的
+# 非特权用户 chromium 再启动，并把调用方（root）创建的 --user-data-dir 交给该用户。
+# Docker 默认的 seccomp 禁止渲染沙箱所需的命名空间，chromedp 在 root 下也会自动附加 --no-sandbox，
+# 因此镜像内没有渲染沙箱，隔离依靠降权。
+RUN <<'EOF'
+set -eu
+useradd --system --home-dir /var/lib/chromium --shell /usr/sbin/nologin chromium
+mkdir -p /var/lib/chromium
+chown chromium:chromium /var/lib/chromium
+cat > /usr/local/bin/chromium-unprivileged <<'WRAPPER'
+#!/bin/sh
+# Root drops to the unprivileged chromium user before launching.
+if [ "$(id -u)" != "0" ]; then
+  exec /usr/bin/chromium "$@"
+fi
+for arg in "$@"; do
+  case "$arg" in --user-data-dir=*) dir="${arg#--user-data-dir=}";; esac
+done
+if [ -n "$dir" ]; then
+  mkdir -p "$dir" && chown -R chromium:chromium "$dir"
+fi
+exec setpriv --reuid=chromium --regid=chromium --init-groups --inh-caps=-all \
+  env HOME=/var/lib/chromium /usr/bin/chromium "$@"
+WRAPPER
+chmod 0755 /usr/local/bin/chromium-unprivileged
+EOF
+# chromedp 截图引擎通过 CHROME_BIN 定位 Chromium
+ENV CHROME_BIN=/usr/local/bin/chromium-unprivileged
 
 # 复制 ip2region 数据库
 COPY --from=builder /app/data ./data/

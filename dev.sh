@@ -4,20 +4,28 @@
 
 set -u
 
-PROJECT_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
-cd "$PROJECT_ROOT"
+PROJECT_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)" || exit 1
+cd "$PROJECT_ROOT" || exit 1
 
-export CSCAN_DEV="${CSCAN_DEV:-1}"
-if [ -z "${CSCAN_WORKER_KEY:-}" ]; then
-    CSCAN_WORKER_KEY="$(od -An -N24 -tx1 /dev/urandom | tr -d '[:space:]')"
+# Keep generated settings out of Compose and npm (including install scripts).
+dev_worker_key="${CSCAN_WORKER_KEY:-}"
+if [ -z "$dev_worker_key" ]; then
+    dev_worker_key="$(od -An -N24 -tx1 /dev/urandom | tr -d '[:space:]')"
 fi
-if [ -z "$CSCAN_WORKER_KEY" ]; then
+if [ -z "$dev_worker_key" ]; then
     printf '[dev] Failed to generate CSCAN_WORKER_KEY; set it explicitly and retry.\n' >&2
     exit 1
 fi
-export CSCAN_WORKER_KEY
-export CSCAN_MONGO_URI="${CSCAN_MONGO_URI:-mongodb://127.0.0.1:27017}"
 CLEAN_DEV_VOLUMES="${CLEAN_DEV_VOLUMES:-0}"
+
+run_local_backend() {
+    export CSCAN_DEV="${CSCAN_DEV:-1}"
+    # The local worker connects to the API over loopback HTTP.
+    export CSCAN_ALLOW_PLAINTEXT="${CSCAN_ALLOW_PLAINTEXT:-1}"
+    export CSCAN_WORKER_KEY="$dev_worker_key"
+    export CSCAN_MONGO_URI="${CSCAN_MONGO_URI:-mongodb://127.0.0.1:27017}"
+    exec go run "$@"
+}
 
 require_command() {
     if ! command -v "$1" >/dev/null 2>&1; then
@@ -41,11 +49,20 @@ fi
 
 WEB_DIR="$PROJECT_ROOT/web"
 
+clear_backend_settings() {
+    # Called only in npm subshells, including package installation.
+    unset CSCAN_DEV CSCAN_ALLOW_PLAINTEXT CSCAN_WORKER_KEY CSCAN_KEY \
+        CSCAN_MONGO_URI CSCAN_TEST_MONGO_URI CSCAN_MONGO_ROOT_PASSWORD \
+        CSCAN_MONGO_WORKER_PASSWORD CSCAN_REDIS_PASSWORD CSCAN_JWT_SECRET \
+        CSCAN_AI_CONFIG_KEY CSCAN_PROXY_KEY
+}
+
 ensure_web_dependencies() {
     if [ ! -x "$WEB_DIR/node_modules/.bin/vite" ]; then
         printf '[dev] Web dependencies are missing or incomplete; installing locked dev dependencies...\n'
         (
             cd "$WEB_DIR" || exit 1
+            clear_backend_settings
             if [ -f package-lock.json ]; then
                 npm ci --include=dev
             else
@@ -175,17 +192,20 @@ fi
 dependencies_started=1
 
 (
-    exec go run api/cscan.go -f api/etc/cscan.yaml
+    run_local_backend api/cscan.go -f api/etc/cscan.yaml
 ) >"$API_LOG" 2>&1 &
 api_pid=$!
 
 (
-    exec go run worker/main.go -s http://localhost:8888
+    # The signing and storage keys belong only to the API.
+    unset CSCAN_JWT_SECRET CSCAN_AI_CONFIG_KEY || exit 1
+    run_local_backend worker/main.go -s http://localhost:8888
 ) >"$WORKER_LOG" 2>&1 &
 worker_pid=$!
 
 (
     cd "$PROJECT_ROOT/web" || exit 1
+    clear_backend_settings
     if [ ! -d node_modules ]; then
         npm install
     fi

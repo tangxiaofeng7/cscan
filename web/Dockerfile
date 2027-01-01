@@ -6,7 +6,8 @@ FROM node:24-alpine AS builder
 WORKDIR /app
 
 COPY package*.json ./
-RUN npm install
+ENV NPM_CONFIG_REPLACE_REGISTRY_HOST=always
+RUN npm ci
 
 COPY . .
 
