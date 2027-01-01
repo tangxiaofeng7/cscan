@@ -1,87 +1,71 @@
 [中文](README.md) | English
 
 <div align="center">
-  <img src="images/logo.png" width="80" alt="CSCAN" />
+  <img src="web/public/logo.svg" width="128" alt="CSCAN" />
 </div>
 
 <div align="center">
 
-**CSCAN - Enterprise Distributed Network Asset Scanning Platform**
+**CSCAN - Exposure and Attack Surface Scanning Platform**
 
-[![Go](https://img.shields.io/badge/Go-1.26-00ADD8?style=flat-square&logo=go)](https://golang.org)
+[![Go](https://img.shields.io/badge/Go-1.27-00ADD8?style=flat-square&logo=go)](https://golang.org)
 [![Vue](https://img.shields.io/badge/Vue-3.4-4FC08D?style=flat-square&logo=vue.js)](https://vuejs.org)
-[![Fingerprints](https://img.shields.io/badge/Fingerprints-41537%2B-orange)](#highlights)
+[![Fingerprints](https://img.shields.io/badge/Fingerprints-38029-orange)](#highlights)
 [![POCs](https://img.shields.io/badge/POCs-13412%2B-red)](#highlights)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/Version-5.8-green)](VERSION)
+[![Version](https://img.shields.io/badge/Version-6.0-green)](VERSION)
 
 </div>
 
-<table width="100%">
-  <tr>
-    <td align="center"><b>Dashboard</b></td>
-    <td align="center"><b>Asset Space Search</b></td>
-    <td align="center"><b>Fingerprint Management</b></td>
-    <td align="center"><b>Vulnerability Database</b></td>
-    <td align="center"><b>Node Monitoring</b></td>
-    <td align="center"><b>Notification Subscription</b></td>
-  </tr>
-  <tr>
-    <td align="center"><img src="images/dashboard.png"></td>
-    <td align="center"><img src="images/filter.png"></td>
-    <td align="center"><img src="images/finger.png"></td>
-    <td align="center"><img src="images/poc.png"></td>
-    <td align="center"><img src="images/worker.png"></td>
-    <td align="center"><img src="images/notice.png"></td>
-  </tr>
-</table>
-
 ## Highlights
 
-- **41,537+ fingerprints**: 7,523 Wappalyzer application fingerprints and 34,014 built-in custom fingerprint rules, with support for additional rules.
-- **13,412+ POCs**: Images include [Nuclei Templates](https://github.com/projectdiscovery/nuclei-templates). The count follows the upstream [TEMPLATES-STATS.json](https://github.com/projectdiscovery/nuclei-templates/blob/main/TEMPLATES-STATS.json); the actual total varies with image build time and custom templates.
-- **Distributed scanning**: Multiple workers, priority queues, task chunking, scheduled tasks, and offline recovery.
-- **Unified asset view**: Manage sites, domains, IPs, ports, fingerprints, vulnerabilities, and scan history in one place.
+- **38,029 fingerprints** — A fresh V6.0 installation imported 7,795 Wappalyzer application fingerprints and 30,234 built-in custom rules.
+- CSCAN images include [Nuclei Templates](https://github.com/projectdiscovery/nuclei-templates). The total depends on when the image was built and which custom templates you use.
+- **Distributed scanning** — Split tasks across multiple workers, prioritize queued tasks, schedule scans, and resume work after a connection drops.
+- **Unified asset view** — Manage websites, domains, IP addresses, ports, fingerprints, vulnerabilities, and scan history in one place.
+- **External integrations** — ARTEX and other systems connect through a shared endpoint, each with its own permissions. The MCP Center lists available tools, service settings, and request logs.
 
-## Quick Start
+## Quick start
+
+The [default Compose file](docker-compose.yaml) uses published `latest` images. It does not build images from your working tree. To test local changes, see [Local development and verification](#local-development-and-verification).
+
+### First deployment
 
 ```bash
-# Clone the project
 git clone https://github.com/tangxiaofeng7/cscan.git
 cd cscan
-
-# Start (zero config, uses built-in default keys)
 cp .env.example .env
+# Fill in the six required settings in .env as described in .env.example
 docker compose up -d
-
-# Update to the latest images
-docker compose pull && docker compose up -d
 ```
 
-- Access `https://ip:7777`
-- For production deployment, override the built-in default keys: `cp .env.example .env`, fill in strong random values, then run `docker compose up -d`
-- **leased-task-v1 upgrade requirement**: If workers connect directly to Redis, stop all old workers and drain in-flight tasks before enabling the protocol, then upgrade the API and workers together. Do not run a rolling mix of old direct-Redis workers; legacy executions without `instanceId`/lease tokens fail closed during recovery, and no unsafe empty-token bridge is provided.
+Open `https://<host>:7777` and follow the prompts to register the first account. **The first account becomes the super administrator.** Complete registration before granting access to others. The default deployment also exposes port `3000` for the web interface and port `8888` for the API. Restrict access to both ports.
 
-## Custom Advanced POC
+## Screenshots
 
-Download URL: [lasest-cscan-poc.zip](http://www.txf7.cn/upload/lasest-cscan-poc.zip)
+These screenshots use sample data. Click an image to view it at full size.
 
----
+| Page | Screenshot |
+| --- | --- |
+| Dashboard | [<img src=".github/screenshots/en/dashboard.png" width="800" alt="System resources, task trends, and vulnerabilities by severity" />](.github/screenshots/en/dashboard.png) |
+| Attack Surface<br>Management | [<img src=".github/screenshots/en/inventory.png" width="800" alt="Asset ownership, service counts, and linked task status" />](.github/screenshots/en/inventory.png) |
+| Task records | [<img src=".github/screenshots/en/tasks.png" width="800" alt="Task progress, assessment results, and execution times" />](.github/screenshots/en/tasks.png) |
+| Scan Nodes | [<img src=".github/screenshots/en/workers.png" width="800" alt="Worker status, resource usage, and task counts" />](.github/screenshots/en/workers.png) |
+| MCP Center | [<img src=".github/screenshots/en/mcp.png" width="800" alt="Integration endpoint, tool groups, and access requirements" />](.github/screenshots/en/mcp.png) |
 
-## Local Development
+## Local development and verification
 
-### One-Click Start (Recommended)
+| Environment | Start command |
+| --- | --- |
+| Windows PowerShell | `./dev.ps1` |
+| macOS / Linux | `bash ./dev.sh` |
 
-```bash
-# Windows PowerShell
-./dev.ps1
-
-# macOS / Linux
-./dev.sh
-```
-
----
+The scripts start MongoDB and Redis using the [development Compose file](docker-compose.dev.yaml) and run the API, worker, and Vite on your machine. Open `http://localhost:7777` in your browser. Logs are in `log/`.
 
 ## License
 
 [MIT](LICENSE)
+
+## Star History
+
+[![CSCAN GitHub star history](https://api.star-history.com/svg?repos=tangxiaofeng7/cscan&type=date&legend=top-left)](https://www.star-history.com/?repos=tangxiaofeng7%2Fcscan&type=date&legend=top-left)

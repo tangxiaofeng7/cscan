@@ -1,87 +1,71 @@
 中文 | [English](README_EN.md)
 
 <div align="center">
-  <img src="images/logo.png" width="80" alt="CSCAN" />
+  <img src="web/public/logo.svg" width="128" alt="CSCAN" />
 </div>
 
 <div align="center">
 
-**CSCAN - 企业级分布式网络资产扫描平台**
+**CSCAN - 暴露面/攻击面扫描平台**
 
-[![Go](https://img.shields.io/badge/Go-1.26-00ADD8?style=flat-square&logo=go)](https://golang.org)
+[![Go](https://img.shields.io/badge/Go-1.27-00ADD8?style=flat-square&logo=go)](https://golang.org)
 [![Vue](https://img.shields.io/badge/Vue-3.4-4FC08D?style=flat-square&logo=vue.js)](https://vuejs.org)
-[![Fingerprints](https://img.shields.io/badge/%E6%8C%87%E7%BA%B9-41537%2B-orange)](#平台亮点)
+[![Fingerprints](https://img.shields.io/badge/%E6%8C%87%E7%BA%B9-38029-orange)](#平台亮点)
 [![POCs](https://img.shields.io/badge/POC-13412%2B-red)](#平台亮点)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/Version-5.8-green)](VERSION)
+[![Version](https://img.shields.io/badge/Version-6.0-green)](VERSION)
 
 </div>
 
-<table width="100%">
-  <tr>
-    <td align="center"><b>控制台</b></td>
-    <td align="center"><b>资产空间搜索</b></td>
-    <td align="center"><b>指纹管理</b></td>
-    <td align="center"><b>漏洞库</b></td>
-    <td align="center"><b>节点监控</b></td>
-    <td align="center"><b>通知订阅</b></td>
-  </tr>
-  <tr>
-    <td align="center"><img src="images/dashboard.png"></td>
-    <td align="center"><img src="images/filter.png"></td>
-    <td align="center"><img src="images/finger.png"></td>
-    <td align="center"><img src="images/poc.png"></td>
-    <td align="center"><img src="images/worker.png"></td>
-    <td align="center"><img src="images/notice.png"></td>
-  </tr>
-</table>
-
 ## 平台亮点
 
-- **41,537+ 条指纹**：包含 7,523 个 Wappalyzer 应用指纹和 34,014 条内置自定义指纹规则，并支持继续扩展。
-- **13,412+ 个 POC**：镜像集成 [Nuclei Templates](https://github.com/projectdiscovery/nuclei-templates)，数量依据上游 [TEMPLATES-STATS.json](https://github.com/projectdiscovery/nuclei-templates/blob/main/TEMPLATES-STATS.json)；实际数量随镜像构建时间和自定义模板变化。
-- **分布式扫描**：支持多 Worker、优先级队列、任务分片、定时任务和断线恢复。
-- **完整资产视图**：统一管理站点、域名、IP、端口、指纹、漏洞和扫描历史。
+- **38,029 条指纹**　V6.0 全新安装时导入了 7,795 个 Wappalyzer 应用指纹和 30,234 条内置自定义规则。
+- 镜像集成 [Nuclei Templates](https://github.com/projectdiscovery/nuclei-templates)，实际数量随镜像构建时间和自定义模板变化。
+- **分布式扫描**　支持多 Worker、优先级队列、任务分片、定时任务和断线恢复。
+- **完整资产视图**　统一管理站点、域名、IP、端口、指纹、漏洞和扫描历史。
+- **外部系统集成**　提供统一接入地址、工具说明、服务设置及调用记录，供外部系统和 ARTEX 按各自授权接入。
 
 ## 快速开始
 
+[默认 Compose](docker-compose.yaml) 使用已发布的 `latest` 镜像，不会构建当前工作区。要验证本地改动，请看[本地开发与验证](#本地开发与验证)。
+
+### 首次部署
+
 ```bash
-# 克隆项目
 git clone https://github.com/tangxiaofeng7/cscan.git
 cd cscan
-
-# 启动（零配置，使用内置默认密钥）
 cp .env.example .env
+# 按 .env.example 的说明填写 .env 中的 6 个必填项
 docker compose up -d
-
-# 更新镜像
-docker compose pull && docker compose up -d
 ```
 
-- 访问 `https://ip:7777`
-- 生产部署请覆盖内置默认密钥：`cp .env.example .env`，填入强随机值后再执行 `docker compose up -d`
-- **leased-task-v1 升级要求**：使用直连 Redis 的 Worker 时，启用该协议前必须先停止所有旧 Worker 并等待在途任务排空，再统一升级 API 和 Worker。不要滚动混用旧版直连 Worker；缺少 `instanceId`/lease token 的旧执行记录会故障安全地拒绝恢复，系统不会提供不安全的空 token 兼容桥。
+打开 `https://<主机地址>:7777`，按引导注册首个账号。**首个账号会成为超级管理员**，请在开放访问前完成注册。默认部署还映射了 Web 的 3000 端口和 API 的 8888 端口，请限制访问范围。
 
-## 自定义高级 POC
+## 截图
 
-下载地址：[lasest-cscan-poc.zip](http://www.txf7.cn/upload/lasest-cscan-poc.zip)
+以下截图使用示例数据，点击图片可查看原图。
 
----
+| 页面 | 截图 |
+| --- | --- |
+| 工作台 | [<img src=".github/screenshots/zh/dashboard.png" width="800" alt="系统资源、任务执行趋势和漏洞等级分布" />](.github/screenshots/zh/dashboard.png) |
+| 攻击面管理 | [<img src=".github/screenshots/zh/inventory.png" width="800" alt="资产归属、服务数量和关联任务状态" />](.github/screenshots/zh/inventory.png) |
+| 任务记录 | [<img src=".github/screenshots/zh/tasks.png" width="800" alt="任务进度、评估结论和执行时间" />](.github/screenshots/zh/tasks.png) |
+| 扫描节点 | [<img src=".github/screenshots/zh/workers.png" width="800" alt="各 Worker 的运行状态、资源占用和任务数" />](.github/screenshots/zh/workers.png) |
+| MCP 中心 | [<img src=".github/screenshots/zh/mcp.png" width="800" alt="外部系统接入地址、工具分组和使用权限" />](.github/screenshots/zh/mcp.png) |
 
-## 本地开发
+## 本地开发与验证
 
-### 一键启动（推荐）
+| 环境 | 启动命令 |
+| --- | --- |
+| Windows PowerShell | `./dev.ps1` |
+| macOS / Linux | `bash ./dev.sh` |
 
-```bash
-# Windows PowerShell
-./dev.ps1
-
-# macOS / Linux
-./dev.sh
-```
-
----
+脚本通过 [开发环境 Compose](docker-compose.dev.yaml) 启动 MongoDB 和 Redis，在本机运行 API、Worker 和 Vite。访问 `http://localhost:7777`，日志位于 `log/`。
 
 ## License
 
 [MIT](LICENSE)
+
+## Star History
+
+[![CSCAN Star 增长趋势](https://api.star-history.com/svg?repos=tangxiaofeng7/cscan&type=date&legend=top-left)](https://www.star-history.com/?repos=tangxiaofeng7%2Fcscan&type=date&legend=top-left)
