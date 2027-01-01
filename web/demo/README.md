@@ -19,29 +19,27 @@
 
 [vercel.json](../vercel.json) 为 history 路由提供 `index.html` 回退，CSP 设置 `connect-src 'none'`，因此演示环境在浏览器层面无法访问任何后端；`/api/` 与 `/static/` 仍保留 502 规则作为兜底。
 
-本地调试：在 `web` 目录运行 `node demo/console.mjs --dev`（端口 7778）。
+## 本地调试
 
-## 旧版独立演示（仅本地）
-
-以下介绍 `build.mjs` 构建的独立演示页，它与线上部署无关。
-
-## 本地验证
-
-从仓库根目录运行以下命令。已有依赖时可以跳过安装。
+在 `web` 目录运行以下命令。已有依赖时可以跳过安装。
 
 ```sh
-cd web
 npm ci --include=dev --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org --replace-registry-host=always
-node demo/build.mjs
-python -m http.server 51642 --bind 127.0.0.1 --directory demo/dist
+node demo/console.mjs --dev
 ```
 
-打开 [本地工作台](http://127.0.0.1:51642/)。可点击风险指标卡，创建示例任务并查看报告，或模拟暂停节点后返回工作台核对在线数。
+打开 <http://localhost:7778/>，任意账号密码登录。去掉 `--dev` 则与 Vercel 相同，构建生产产物到 `web/dist`。
 
-构建会执行 [check.mjs](check.mjs)，核对产物清单、版本号、静态资源引用、常见网络调用和页面内容安全策略。页面使用 `connect-src 'none'`，不发起任何网络请求。
+## 目录
 
-## 跟随界面更新
+| 文件 | 作用 |
+| --- | --- |
+| [console.mjs](console.mjs) | 加载正式 `vite.config.js`，追加注入插件；`--dev` 启动开发服务器 |
+| [server/index.js](server/index.js) | axios adapter、`window.fetch` 补丁、统一分发与鉴权守卫 |
+| [server/routes/](server/) | 按领域划分的接口：认证、任务与定时计划、资产与漏洞与报告、配置页与工作台 |
+| [server/state.js](server/state.js) | 内存数据库、任务按时间推进、日志合成、统计推导、会话持久化 |
+| [server/seed.js](server/seed.js) | 演示数据源，改数据只改这里 |
+| [server/util.js](server/util.js) | 24 位十六进制 id、分页、时间格式、响应包裹 |
+| [server/shims/tech.js](server/shims/tech.js) | 技术栈图标地址返回空串，避免 `<img>` 请求后端 |
 
-工作台直接导入正式前端的品牌字标、资源面板、仪表、指标卡、数字动画、趋势图和风险环图。版本号、标志和工作台中英文文案也取自仓库。其他页面使用 `demo/src` 的演示组件，正式页面改版时需要同步更新这些组件。
-
-新增共享组件时，在 [build.mjs](build.mjs) 中登记展示组件，使用 [model.js](src/model.js) 或 [examples.js](src/examples.js) 提供本地数据。保持正式应用的入口、登录状态、API 客户端和后台服务与演示隔离。
+新增页面或接口时，在对应的 `routes/*.js` 补处理器；未匹配的路径会在控制台输出 `[cscan-demo] no handler for`，并返回 `{ code: 0 }` 兜底。
