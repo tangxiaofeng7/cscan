@@ -10,6 +10,8 @@ import (
 	"unicode/utf16"
 
 	"golang.org/x/crypto/md4"
+
+	"cscan/internal/egress"
 )
 
 // SMBPlugin SMB爆破插件
@@ -19,7 +21,7 @@ func (p *SMBPlugin) Name() string     { return "smb" }
 func (p *SMBPlugin) DefaultPort() int { return 445 }
 
 func (p *SMBPlugin) Probe(ctx context.Context, host string, port int) bool {
-	conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, strconv.Itoa(port)), 3*time.Second)
+	conn, err := egress.DialTimeout(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)), 3*time.Second)
 	if err != nil {
 		return false
 	}
@@ -36,7 +38,7 @@ func (p *SMBPlugin) Brute(ctx context.Context, host string, port int, usernames,
 			default:
 			}
 
-			ok := testSMB(host, port, username, password, timeout)
+			ok := testSMB(ctx, host, port, username, password, timeout)
 			if ok {
 				return &BruteResult{
 					Host:     host,
@@ -54,9 +56,9 @@ func (p *SMBPlugin) Brute(ctx context.Context, host string, port int, usernames,
 }
 
 // testSMB 测试SMB连接 (SMB2 Session Setup with NTLM)
-func testSMB(host string, port int, username, password string, timeout int) bool {
+func testSMB(ctx context.Context, host string, port int, username, password string, timeout int) bool {
 	addr := net.JoinHostPort(host, strconv.Itoa(port))
-	conn, err := net.DialTimeout("tcp", addr, time.Duration(timeout)*time.Second)
+	conn, err := egress.DialTimeout(ctx, "tcp", addr, time.Duration(timeout)*time.Second)
 	if err != nil {
 		return false
 	}

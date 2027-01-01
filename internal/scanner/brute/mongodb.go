@@ -8,10 +8,13 @@ import (
 	"strings"
 	"time"
 
+	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
 
 	"github.com/zeromicro/go-zero/core/logx"
+
+	"cscan/internal/egress"
 )
 
 // MongoDBPlugin MongoDB爆破插件
@@ -21,7 +24,7 @@ func (p *MongoDBPlugin) Name() string     { return "mongodb" }
 func (p *MongoDBPlugin) DefaultPort() int { return 27017 }
 
 func (p *MongoDBPlugin) Probe(ctx context.Context, host string, port int) bool {
-	conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, strconv.Itoa(port)), 3*time.Second)
+	conn, err := egress.DialTimeout(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)), 3*time.Second)
 	if err != nil {
 		return false
 	}
@@ -67,7 +70,7 @@ func (p *MongoDBPlugin) Brute(ctx context.Context, host string, port int, userna
 			}
 
 			ok := testMongoDBWithAuth(ctx, host, port, username, password, timeout)
-			logx.Infof("[MongoDB Brute] Testing '%s' with password(len=%d) for %s:%d - Result: %v", username, len(password), host, port, ok)
+			logx.Debugf("[MongoDB Brute] Testing '%s' with password(len=%d) for %s:%d - Result: %v", username, len(password), host, port, ok)
 			if ok {
 				return &BruteResult{
 					Host:     host,
@@ -91,9 +94,7 @@ func testMongoDBNoAuth(ctx context.Context, host string, port int, timeout int) 
 	defer cancel()
 
 	// 使用 MongoDB 官方驱动检测无认证访问
-	uri := fmt.Sprintf("mongodb://%s:%d", host, port)
-
-	client, err := mongo.Connect(ctx, options.Client().ApplyURI(uri).SetConnectTimeout(time.Duration(timeout)*time.Second))
+	client, err := mongo.Connect(ctx, mongoClientOptions(ctx, host, port, timeout, nil))
 	if err != nil {
 		logx.Infof("[MongoDB Brute] Connection failed: %v", err)
 		return false, fmt.Sprintf("Connection failed: %v", err)
@@ -104,20 +105,32 @@ func testMongoDBNoAuth(ctx context.Context, host string, port int, timeout int) 
 		}
 	}()
 
-	// Ping 数据库检测连接
-	err = client.Ping(ctx, nil)
+	// Ping/hello 在启用认证的 MongoDB 上也始终被允许，不能据此判定无认证访问。
+	// 必须执行一个需要授权的真实操作：listDatabases 在无认证实例上成功，
+	// 在启用认证的实例上返回未授权错误（命令被拒绝即说明存在认证）。
+	_, err = client.ListDatabaseNames(ctx, bson.D{})
 	if err != nil {
 		errStr := err.Error()
-		logx.Infof("[MongoDB Brute] Ping failed: %v", err)
-
-		// 检查是否是认证错误
-		if strings.Contains(errStr, "auth") || strings.Contains(errStr, "Authentication") || strings.Contains(errStr, "Unauthorized") {
+		logx.Infof("[MongoDB Brute] listDatabases failed: %v", err)
+		if isMongoAuthError(errStr) {
 			return false, "Authentication required"
 		}
 		return false, errStr
 	}
 
-	return true, "Connection successful"
+	return true, "Anonymous access confirmed (listDatabases allowed)"
+}
+
+// isMongoAuthError 判断错误是否为 MongoDB 的认证/授权拒绝。
+func isMongoAuthError(errStr string) bool {
+	for _, marker := range []string{
+		"auth", "Authentication", "Unauthorized", "not authorized", "requires authentication",
+	} {
+		if strings.Contains(errStr, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 // testMongoDBWithAuth 测试MongoDB带认证访问
@@ -125,10 +138,10 @@ func testMongoDBWithAuth(ctx context.Context, host string, port int, username, p
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Second)
 	defer cancel()
 
-	// 使用 MongoDB 官方驱动检测认证访问
-	uri := fmt.Sprintf("mongodb://%s:%s@%s:%d/?authSource=admin", username, password, host, port)
-
-	client, err := mongo.Connect(ctx, options.Client().ApplyURI(uri).SetConnectTimeout(time.Duration(timeout)*time.Second))
+	// 使用 MongoDB 官方驱动检测认证访问。凭据按结构传递：口令中的 @ : / 等字符不再破坏连接串
+	client, err := mongo.Connect(ctx, mongoClientOptions(ctx, host, port, timeout, &options.Credential{
+		Username: username, Password: password, AuthSource: "admin",
+	}))
 	if err != nil {
 		return false
 	}
@@ -145,4 +158,21 @@ func testMongoDBWithAuth(ctx context.Context, host string, port int, username, p
 	}
 
 	return true
+}
+
+// mongoClientOptions 构造经任务出口路由拨号的客户端选项；
+// SDAM/RTT 监控协程以无值的 ctx 建连（server_monitor/rtt_monitor 用 Background），路由必须在此捕获。
+func mongoClientOptions(ctx context.Context, host string, port int, timeout int, auth *options.Credential) *options.ClientOptions {
+	opts := options.Client().
+		SetHosts([]string{net.JoinHostPort(host, strconv.Itoa(port))}).
+		SetConnectTimeout(time.Duration(timeout) * time.Second).
+		SetServerSelectionTimeout(time.Duration(timeout) * time.Second).
+		SetDialer(egressDialer{
+			timeout: time.Duration(timeout) * time.Second,
+			route:   egress.FromContext(ctx),
+		})
+	if auth != nil {
+		opts.SetAuth(*auth)
+	}
+	return opts
 }

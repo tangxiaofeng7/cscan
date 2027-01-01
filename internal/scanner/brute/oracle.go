@@ -8,6 +8,8 @@ import (
 	"time"
 
 	go_ora "github.com/sijms/go-ora/v2"
+
+	"cscan/internal/egress"
 )
 
 // 常见 Oracle 服务名列表
@@ -77,10 +79,16 @@ func oracleConnect(ctx context.Context, host string, port int, username, passwor
 	}
 	connectionString := go_ora.BuildUrl(host, port, serviceName, username, password, urlOptions)
 
-	conn, err := sql.Open("oracle", connectionString)
-	if err != nil {
-		return false
+	connector := go_ora.NewConnector(connectionString)
+	if oracleConnector, ok := connector.(*go_ora.OracleConnector); ok {
+		// 路由在连接器构造处捕获，避免依赖驱动回调传入的 ctx 携带路由值。
+		oracleConnector.Dialer(egressDialer{
+			timeout: time.Duration(timeout) * time.Second,
+			route:   egress.FromContext(ctx),
+		})
 	}
+
+	conn := sql.OpenDB(connector)
 	defer conn.Close()
 
 	conn.SetConnMaxLifetime(time.Duration(timeout) * time.Second)
@@ -90,7 +98,7 @@ func oracleConnect(ctx context.Context, host string, port int, username, passwor
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Second)
 	defer cancel()
 
-	err = conn.PingContext(ctx)
+	err := conn.PingContext(ctx)
 	if err != nil {
 		return false
 	}

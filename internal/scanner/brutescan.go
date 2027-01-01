@@ -220,26 +220,20 @@ func (s *BruteScanScanner) Scan(ctx context.Context, config *ScanConfig) (*ScanR
 					}
 				}
 
-				// 执行爆破（单凭证尝试超时，避免单次连接 hang 住整个 goroutine）
-				attemptTimeout := time.Duration(bruteConfig.Timeout) * time.Second
-				if attemptTimeout <= 0 {
-					attemptTimeout = 5 * time.Second
-				}
-				bruteCtx, cancel := context.WithTimeout(ctx, attemptTimeout)
-				defer cancel()
-
-				result := s.bruteService(bruteCtx, plugin, asset.Host, asset.Port, usernames, passwords, &bruteConfig, service, taskLogger)
+				// 执行爆破。单个目标的总时间预算按凭证对数在 bruteService 内计算，
+				// 单次连接超时由各插件约束，避免“单次超时”被误用作整个目标的预算
+				result := s.bruteService(ctx, plugin, asset.Host, asset.Port, usernames, passwords, &bruteConfig, service, taskLogger)
 
 				atomic.AddInt32(&processedAssets, 1)
 				s.reportProgress(config, int(atomic.LoadInt32(&processedAssets)), totalAssets, service, asset.Host)
 
-				if result.Success {
+				if result != nil && result.Success {
 					// StopOnFirst: 标记该目标已找到弱口令（只用 host，同一 IP 的所有服务都停止）
 					if bruteConfig.StopOnFirst {
 						hostFoundMu.Lock()
 						hostFound[targetKey{host: asset.Host}] = true
 						hostFoundMu.Unlock()
-						logHelper(taskLogger, "INFO", "[BruteScan] [%s] Found weak password on %s:%d - %s/%s (stopping all services for this host)", service, asset.Host, asset.Port, result.Username, result.Password)
+						logHelper(taskLogger, "INFO", "[BruteScan] [%s] %s:%d 发现弱口令，用户名 %q，口令见漏洞详情（停止该主机其余服务）", service, asset.Host, asset.Port, result.Username)
 					}
 
 					// 构建漏洞URL: service://username:password@host:port
@@ -280,6 +274,33 @@ func (s *BruteScanScanner) Scan(ctx context.Context, config *ScanConfig) (*ScanR
 		MainTaskId:      config.MainTaskId,
 		Vulnerabilities: vulns,
 	}, nil
+}
+
+// maxBruteBudget 单个目标（host:port × 服务）爆破总预算上限，避免大字典拖死整个任务
+const maxBruteBudget = 10 * time.Minute
+
+// bruteAttemptBudget 返回单个目标的总预算：凭证对数 ×（单次超时 + 间隔），封顶 maxBruteBudget
+func bruteAttemptBudget(attempts, timeoutSec, delayMs int) time.Duration {
+	perAttempt := time.Duration(timeoutSec)*time.Second + time.Duration(delayMs)*time.Millisecond
+	if perAttempt <= 0 {
+		perAttempt = 5 * time.Second
+	}
+	if attempts < 1 {
+		attempts = 1
+	}
+	if budget := time.Duration(attempts) * perAttempt; budget > perAttempt {
+		return min(budget, maxBruteBudget)
+	}
+	return perAttempt
+}
+
+// withBruteBudget 给单个目标的爆破加上总预算；封顶时告警，提醒覆盖率受限。调用方须调用返回的 cancel
+func withBruteBudget(ctx context.Context, attempts int, config *BruteScanConfig, service string, taskLogger func(string, string, ...interface{})) (context.Context, context.CancelFunc) {
+	perAttempt := time.Duration(config.Timeout)*time.Second + time.Duration(config.DelayMs)*time.Millisecond
+	if budget := bruteAttemptBudget(attempts, config.Timeout, config.DelayMs); time.Duration(attempts)*perAttempt > budget {
+		logHelper(taskLogger, "WARN", "[BruteScan] Service %s: %d credential pairs exceed the per-target budget, capping at %v (remaining pairs will not be tried)", service, attempts, budget)
+	}
+	return context.WithTimeout(ctx, bruteAttemptBudget(attempts, config.Timeout, config.DelayMs))
 }
 
 // bruteService 对单个服务执行爆破
@@ -334,7 +355,9 @@ func (s *BruteScanScanner) bruteService(ctx context.Context, plugin brute.BruteP
 
 	// 如果有配对列表，使用配对模式爆破（保持原始组合）
 	if len(pairList) > 0 {
-		return s.bruteWithPairs(ctx, plugin, host, port, pairList, config, service, taskLogger)
+		budgetCtx, cancel := withBruteBudget(ctx, len(pairList), config, service, taskLogger)
+		defer cancel()
+		return s.bruteWithPairs(budgetCtx, plugin, host, port, pairList, config, service, taskLogger)
 	}
 
 	// 没有服务特定字典，使用通用字典
@@ -366,13 +389,13 @@ func (s *BruteScanScanner) bruteService(ctx context.Context, plugin brute.BruteP
 	if len(usernamesToUse) == 0 && len(passwordsToUse) == 0 {
 		return &brute.BruteResult{Host: host, Port: port, Service: service, Success: false, Message: "No credentials to try"}
 	}
+	budgetCtx, cancelBudget := withBruteBudget(ctx, len(usernamesToUse)*len(passwordsToUse), config, service, taskLogger)
+	defer cancelBudget()
+	ctx = budgetCtx
 
 	logHelper(taskLogger, "INFO", "[BruteScan] Service %s will use %d usernames, %d passwords", service, len(usernamesToUse), len(passwordsToUse))
 	if len(usernamesToUse) > 0 && len(usernamesToUse) <= 10 {
 		logHelper(taskLogger, "INFO", "[BruteScan] Usernames: %v", usernamesToUse)
-	}
-	if len(passwordsToUse) > 0 && len(passwordsToUse) <= 20 {
-		logHelper(taskLogger, "INFO", "[BruteScan] Passwords: %v", passwordsToUse)
 	}
 
 	// 并发控制
@@ -389,7 +412,6 @@ func (s *BruteScanScanner) bruteService(ctx context.Context, plugin brute.BruteP
 		defer cancel() // 确保函数退出时取消
 	}
 
-nextUsername:
 	for _, username := range usernamesToUse {
 		for _, password := range passwordsToUse {
 			// StopOnFirst: 启动前检查是否已找到
@@ -400,17 +422,23 @@ nextUsername:
 					if cancel != nil {
 						cancel() // 取消所有 goroutine
 					}
-					goto nextUsername // 已找到，跳到下一个用户名
+					goto done // 已找到弱口令，停止派发，等待在途结束
 				}
 				resultMu.Unlock()
 			}
 
 			select {
-			case <-ctx.Done():
-				return &brute.BruteResult{Host: host, Port: port, Service: service, Success: false, Message: "canceled"}
 			case <-bruteCtx.Done():
-				// StopOnFirst: 已被取消（找到弱口令）
-				return finalResult
+				// 找到弱口令、预算用尽或任务停止都会到这里：已命中的结果必须返回，不能当作取消丢弃；
+				// 没有命中时返回非 nil 结果，否则调用方解引用会使 Worker 崩溃。此处未经 wg.Wait，
+				// 读 finalResult 需与写入它的 worker goroutine 同锁。
+				resultMu.Lock()
+				found := finalResult
+				resultMu.Unlock()
+				if found != nil {
+					return found
+				}
+				return &brute.BruteResult{Host: host, Port: port, Service: service, Success: false, Message: "canceled"}
 			case sem <- struct{}{}:
 				// 获取到信号量，继续执行
 			}
@@ -437,14 +465,14 @@ nextUsername:
 				resultMu.Unlock()
 
 				// 执行爆破
-				logHelper(taskLogger, "DEBUG", "[BruteScan] [%s] Trying %s:%s@%s:%d", service, user, pass, host, port)
+				logHelper(taskLogger, "DEBUG", "[BruteScan] [%s] Trying %s@%s:%d", service, user, host, port)
 				result := plugin.Brute(bruteCtx, host, port, []string{user}, []string{pass}, config.Timeout)
 
 				if result.Success {
 					resultMu.Lock()
 					if finalResult == nil { // 确保只设置一次
 						finalResult = result
-						logHelper(taskLogger, "INFO", "[BruteScan] [%s] Found weak password: %s:%s@%s:%d", service, user, result.Password, host, port)
+						logHelper(taskLogger, "INFO", "[BruteScan] [%s] %s:%d 发现弱口令，用户名 %q（口令见漏洞详情）", service, host, port, user)
 					}
 					resultMu.Unlock()
 					if cancel != nil {
@@ -461,6 +489,7 @@ nextUsername:
 		}
 	}
 
+done:
 	wg.Wait()
 
 	if finalResult == nil {
@@ -523,12 +552,14 @@ func (s *BruteScanScanner) bruteWithPairs(ctx context.Context, plugin brute.Brut
 		}
 
 		select {
-		case <-ctx.Done():
-			return &brute.BruteResult{Host: host, Port: port, Service: service, Success: false, Message: "canceled"}
 		case <-bruteCtx.Done():
-			// 已被取消（找到弱口令）
-			if finalResult != nil {
-				return finalResult
+			// 找到弱口令、预算用尽或任务停止：已命中的结果必须返回，不能当作取消丢弃。
+			// 未经 wg.Wait，读 finalResult 需与写入它的 worker goroutine 同锁。
+			resultMu.Lock()
+			found := finalResult
+			resultMu.Unlock()
+			if found != nil {
+				return found
 			}
 			return &brute.BruteResult{Host: host, Port: port, Service: service, Success: false, Message: "canceled"}
 		case sem <- struct{}{}:
@@ -556,14 +587,14 @@ func (s *BruteScanScanner) bruteWithPairs(ctx context.Context, plugin brute.Brut
 			resultMu.Unlock()
 
 			// 执行爆破
-			logHelper(taskLogger, "DEBUG", "[BruteScan] [%s] Trying %s:%s@%s:%d (%d/%d)", service, user, pass, host, port, idx+1, len(pairs))
+			logHelper(taskLogger, "DEBUG", "[BruteScan] [%s] Trying %s@%s:%d (%d/%d)", service, user, host, port, idx+1, len(pairs))
 			result := plugin.Brute(bruteCtx, host, port, []string{user}, []string{pass}, config.Timeout)
 
 			if result.Success {
 				resultMu.Lock()
 				if finalResult == nil {
 					finalResult = result
-					logHelper(taskLogger, "WARN", "[BruteScan] [%s] Found weak password: %s:%s@%s:%d", service, user, pass, host, port)
+					logHelper(taskLogger, "WARN", "[BruteScan] [%s] %s:%d 发现弱口令，用户名 %q（口令见漏洞详情）", service, host, port, user)
 				}
 				resultMu.Unlock()
 				if cancel != nil {
@@ -591,7 +622,7 @@ done:
 
 	// 输出汇总日志
 	if finalResult != nil && finalResult.Success {
-		logHelper(taskLogger, "INFO", "[BruteScan] [%s] %s:%d - weak password found: %s/%s", service, host, port, finalResult.Username, finalResult.Password)
+		logHelper(taskLogger, "INFO", "[BruteScan] [%s] %s:%d 发现弱口令，用户名 %q，口令见漏洞详情", service, host, port, finalResult.Username)
 	} else {
 		logHelper(taskLogger, "INFO", "[BruteScan] [%s] %s:%d - no weak password found (tried %d pairs)", normalizedService, host, port, len(pairs))
 	}

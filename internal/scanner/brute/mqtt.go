@@ -5,6 +5,8 @@ import (
 	"net"
 	"strconv"
 	"time"
+
+	"cscan/internal/egress"
 )
 
 // MQTTPlugin MQTT爆破插件
@@ -14,7 +16,7 @@ func (p *MQTTPlugin) Name() string     { return "mqtt" }
 func (p *MQTTPlugin) DefaultPort() int { return 1883 }
 
 func (p *MQTTPlugin) Probe(ctx context.Context, host string, port int) bool {
-	conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, strconv.Itoa(port)), 3*time.Second)
+	conn, err := egress.DialTimeout(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)), 3*time.Second)
 	if err != nil {
 		return false
 	}
@@ -31,7 +33,7 @@ func (p *MQTTPlugin) Brute(ctx context.Context, host string, port int, usernames
 			default:
 			}
 
-			ok := testMQTT(host, port, username, password, timeout)
+			ok := testMQTT(ctx, host, port, username, password, timeout)
 			if ok {
 				return &BruteResult{
 					Host:     host,
@@ -49,9 +51,9 @@ func (p *MQTTPlugin) Brute(ctx context.Context, host string, port int, usernames
 }
 
 // testMQTT 测试MQTT连接
-func testMQTT(host string, port int, username, password string, timeout int) bool {
+func testMQTT(ctx context.Context, host string, port int, username, password string, timeout int) bool {
 	addr := net.JoinHostPort(host, strconv.Itoa(port))
-	conn, err := net.DialTimeout("tcp", addr, time.Duration(timeout)*time.Second)
+	conn, err := egress.DialTimeout(ctx, "tcp", addr, time.Duration(timeout)*time.Second)
 	if err != nil {
 		return false
 	}

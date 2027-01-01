@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"cscan/api/internal/middleware"
 	"cscan/api/internal/svc"
 	"cscan/api/internal/types"
 	"cscan/internal/model"
@@ -44,15 +45,20 @@ func (l *WeakpassDictListLogic) WeakpassDictList(req *types.WeakpassDictListReq)
 		return nil, err
 	}
 
-	// 转换为响应类型
+	// 转换为响应类型。字典正文即明文凭据：非管理员只能看到元数据，编辑与导出均限管理员
+	withContent := l.svcCtx.IsAdminRole(l.ctx, middleware.GetRole(l.ctx))
 	list := make([]types.WeakpassDict, 0, len(dicts))
 	for _, d := range dicts {
+		content := ""
+		if withContent {
+			content = d.Content
+		}
 		list = append(list, types.WeakpassDict{
 			Id:          d.Id.Hex(),
 			Name:        d.Name,
 			Description: d.Description,
 			Service:     d.Service,
-			Content:     d.Content,
+			Content:     content,
 			WordCount:   d.WordCount,
 			Enabled:     d.Enabled,
 			IsBuiltin:   d.IsBuiltin,
@@ -408,6 +414,9 @@ func (l *WeakpassDictExportLogic) WeakpassDictExport(req *types.WeakpassDictExpo
 	if err != nil {
 		return nil, err
 	}
+	// 整库凭据导出：记录审计（路由本身仅管理员可达）
+	l.Logger.Infof("[Audit] weakpass dictionary export user=%s scope=%s dicts=%d",
+		middleware.GetUserId(l.ctx), exportScope(req.Ids), len(dicts))
 
 	format := strings.ToLower(req.Format)
 	if format == "" {
@@ -432,6 +441,13 @@ func (l *WeakpassDictExportLogic) WeakpassDictExport(req *types.WeakpassDictExpo
 		Msg:     "success",
 		Content: content,
 	}, nil
+}
+
+func exportScope(ids []string) string {
+	if len(ids) == 0 {
+		return "all"
+	}
+	return fmt.Sprintf("ids:%d", len(ids))
 }
 
 // WeakpassDictParseLogic 解析弱口令字典逻辑

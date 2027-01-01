@@ -11,6 +11,8 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/zeromicro/go-zero/core/logx"
+
+	"cscan/internal/egress"
 )
 
 // RedisPlugin Redis爆破插件
@@ -20,7 +22,7 @@ func (p *RedisPlugin) Name() string     { return "redis" }
 func (p *RedisPlugin) DefaultPort() int { return 6379 }
 
 func (p *RedisPlugin) Probe(ctx context.Context, host string, port int) bool {
-	conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, strconv.Itoa(port)), 3*time.Second)
+	conn, err := egress.DialTimeout(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)), 3*time.Second)
 	if err != nil {
 		return false
 	}
@@ -61,7 +63,7 @@ func (p *RedisPlugin) Brute(ctx context.Context, host string, port int, username
 		}
 
 		ok := testRedisWithPassword(ctx, host, port, password, timeout)
-		logx.Infof("[Redis Brute] Testing password(len=%d) for %s:%d - Result: %v", len(password), host, port, ok)
+		logx.Debugf("[Redis Brute] Testing password(len=%d) for %s:%d - Result: %v", len(password), host, port, ok)
 		if ok {
 			return &BruteResult{
 				Host:     host,
@@ -94,6 +96,7 @@ func testRedisNoAuth(ctx context.Context, host string, port int, timeout int) (b
 		DialTimeout:  time.Duration(timeout) * time.Second,
 		ReadTimeout:  time.Duration(timeout) * time.Second,
 		WriteTimeout: time.Duration(timeout) * time.Second,
+		Dialer:       redisDialer(ctx, timeout).DialContext,
 	}
 
 	client := redis.NewClient(&opt)
@@ -134,6 +137,7 @@ func testRedisWithPassword(ctx context.Context, host string, port int, password 
 		DialTimeout:  time.Duration(timeout) * time.Second,
 		ReadTimeout:  time.Duration(timeout) * time.Second,
 		WriteTimeout: time.Duration(timeout) * time.Second,
+		Dialer:       redisDialer(ctx, timeout).DialContext,
 	}
 
 	client := redis.NewClient(&opt)
@@ -144,4 +148,12 @@ func testRedisWithPassword(ctx context.Context, host string, port int, password 
 		return false
 	}
 	return true
+}
+
+// redisDialer 捕获客户端构造时的出口；go-redis 建连不透传 ctx 值。
+func redisDialer(ctx context.Context, timeout int) egressDialer {
+	return egressDialer{
+		timeout: time.Duration(timeout) * time.Second,
+		route:   egress.FromContext(ctx),
+	}
 }

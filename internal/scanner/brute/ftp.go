@@ -9,6 +9,8 @@ import (
 
 	"github.com/jlaffaye/ftp"
 	"github.com/zeromicro/go-zero/core/logx"
+
+	"cscan/internal/egress"
 )
 
 // FTPPlugin FTP爆破插件
@@ -18,7 +20,7 @@ func (p *FTPPlugin) Name() string     { return "ftp" }
 func (p *FTPPlugin) DefaultPort() int { return 21 }
 
 func (p *FTPPlugin) Probe(ctx context.Context, host string, port int) bool {
-	conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, strconv.Itoa(port)), 3*time.Second)
+	conn, err := egress.DialTimeout(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)), 3*time.Second)
 	if err != nil {
 		return false
 	}
@@ -35,7 +37,7 @@ func (p *FTPPlugin) Brute(ctx context.Context, host string, port int, usernames,
 			default:
 			}
 
-			ok := testFTP(host, port, username, password, timeout)
+			ok := testFTP(ctx, host, port, username, password, timeout)
 			if ok {
 				return &BruteResult{
 					Host:     host,
@@ -53,10 +55,17 @@ func (p *FTPPlugin) Brute(ctx context.Context, host string, port int, usernames,
 }
 
 // testFTP 使用 ftp 库测试 FTP 登录
-func testFTP(host string, port int, username, password string, timeout int) bool {
+func testFTP(ctx context.Context, host string, port int, username, password string, timeout int) bool {
 	addr := fmt.Sprintf("%s:%d", host, port)
+	// ftp 库的 DialWithDialFunc 回调不接收 ctx，路由与超时都必须在构造处捕获。
+	dial := egressDialer{
+		timeout: time.Duration(timeout) * time.Second,
+		route:   egress.FromContext(ctx),
+	}.DialContext
 
-	conn, err := ftp.Dial(addr, ftp.DialWithTimeout(time.Duration(timeout)*time.Second))
+	conn, err := ftp.Dial(addr, ftp.DialWithDialFunc(func(network, address string) (net.Conn, error) {
+		return dial(ctx, network, address)
+	}))
 	if err != nil {
 		logx.Infof("[FTP Brute] Connection failed to %s: %v", addr, err)
 		return false
@@ -65,7 +74,7 @@ func testFTP(host string, port int, username, password string, timeout int) bool
 
 	err = conn.Login(username, password)
 	if err != nil {
-		logx.Infof("[FTP Brute] Login failed for %s with password(len=%d)@%s: %v", username, len(password), addr, err)
+		logx.Debugf("[FTP Brute] Login failed for %s with password(len=%d)@%s: %v", username, len(password), addr, err)
 		return false
 	}
 

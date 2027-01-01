@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+
+	"cscan/internal/egress"
 )
 
 // SSHPlugin SSH爆破插件
@@ -16,7 +18,7 @@ func (p *SSHPlugin) Name() string     { return "ssh" }
 func (p *SSHPlugin) DefaultPort() int { return 22 }
 
 func (p *SSHPlugin) Probe(ctx context.Context, host string, port int) bool {
-	conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, strconv.Itoa(port)), 3*time.Second)
+	conn, err := egress.DialTimeout(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)), 3*time.Second)
 	if err != nil {
 		return false
 	}
@@ -33,7 +35,7 @@ func (p *SSHPlugin) Brute(ctx context.Context, host string, port int, usernames,
 			default:
 			}
 
-			ok := testSSH(host, port, username, password, timeout)
+			ok := testSSH(ctx, host, port, username, password, timeout)
 			if ok {
 				return &BruteResult{
 					Host:     host,
@@ -53,7 +55,7 @@ func (p *SSHPlugin) Brute(ctx context.Context, host string, port int, usernames,
 // testSSH 测试SSH连接
 // 注意：OpenSSH 10.2 等新版SSH服务器可能需要更长的握手时间
 // 因此 TCP 连接超时和 SSH 握手超时需要分别设置，且 TCP 超时应该更短
-func testSSH(host string, port int, username, password string, timeout int) bool {
+func testSSH(ctx context.Context, host string, port int, username, password string, timeout int) bool {
 	addr := net.JoinHostPort(host, strconv.Itoa(port))
 
 	// TCP 连接超时 - 使用传入的 timeout 参数，但至少 3 秒
@@ -69,7 +71,7 @@ func testSSH(host string, port int, username, password string, timeout int) bool
 	}
 
 	// 建立 TCP 连接
-	netConn, err := net.DialTimeout("tcp", addr, time.Duration(tcpTimeout)*time.Second)
+	netConn, err := egress.DialTimeout(ctx, "tcp", addr, time.Duration(tcpTimeout)*time.Second)
 	if err != nil {
 		return false
 	}
@@ -81,17 +83,19 @@ func testSSH(host string, port int, username, password string, timeout int) bool
 		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
 		Timeout:         time.Duration(handshakeTimeout) * time.Second,
 	}
+	return sshHandshake(netConn, addr, cfg, time.Duration(handshakeTimeout)*time.Second)
+}
+
+// sshHandshake 在已有连接上完成 SSH 握手。ClientConfig.Timeout 只约束库自行建立的 TCP 连接，
+// 对已有连接做握手须显式设置截止时间，否则静默的服务端会让单次握手挂起到系统级超时
+func sshHandshake(netConn net.Conn, addr string, cfg *ssh.ClientConfig, timeout time.Duration) bool {
+	_ = netConn.SetDeadline(time.Now().Add(timeout))
 
 	// 执行 SSH 握手
 	client, _, _, err := ssh.NewClientConn(netConn, addr, cfg)
 	if err != nil {
 		// 认证失败或握手失败，关闭底层连接
 		netConn.Close()
-		// 检查是否是超时错误
-		if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
-			// 连接超时，不算作有效凭证
-			return false
-		}
 		return false
 	}
 
