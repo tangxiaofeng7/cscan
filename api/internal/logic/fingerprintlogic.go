@@ -6,10 +6,12 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -17,24 +19,27 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"cscan/api/internal/svc"
 	"cscan/api/internal/types"
 	"cscan/internal/model"
 	"cscan/internal/scheduler"
+	"cscan/pkg/xerr"
 
 	"github.com/google/uuid"
 	wappalyzer "github.com/projectdiscovery/wappalyzergo"
 	"github.com/zeromicro/go-zero/core/logx"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/bson/primitive"
+	"go.mongodb.org/mongo-driver/mongo"
 	"golang.org/x/text/encoding/simplifiedchinese"
 	"golang.org/x/text/transform"
 	"gopkg.in/yaml.v3"
 )
 
-// ==================== 指纹批量验证任务状态管理（内存，对标AI研判） ====================
+// ==================== 指纹批量验证任务状态管理（内存） ====================
 
 var fingerprintBatchTasks sync.Map // taskId -> *fingerprintBatchTaskState
 
@@ -106,7 +111,10 @@ func (l *FingerprintListLogic) FingerprintList(req *types.FingerprintListReq) (*
 		filter["enabled"] = *req.Enabled
 	}
 
-	total, _ := l.svcCtx.FingerprintModel.Count(l.ctx, filter)
+	total, err := l.svcCtx.FingerprintModel.Count(l.ctx, filter)
+	if err != nil {
+		return &types.FingerprintListResp{Code: 500, Msg: "查询失败"}, nil
+	}
 	req.Page, req.PageSize = model.NormalizePage(req.Page, req.PageSize)
 	docs, err := l.svcCtx.FingerprintModel.Find(l.ctx, filter, req.Page, req.PageSize)
 	if err != nil {
@@ -151,6 +159,14 @@ func (l *FingerprintListLogic) FingerprintList(req *types.FingerprintListReq) (*
 	}, nil
 }
 
+// 唯一索引错误包含库名、索引及提交内容，不能直接用于客户端提示。
+func catalogWriteFailure(err error) *types.BaseResp {
+	if mongo.IsDuplicateKeyError(err) {
+		return &types.BaseResp{Code: 409, Msg: "记录已存在，请检查后重试"}
+	}
+	return &types.BaseResp{Code: 500, Msg: "保存失败"}
+}
+
 // FingerprintSaveLogic 保存指纹
 type FingerprintSaveLogic struct {
 	ctx    context.Context
@@ -162,6 +178,15 @@ func NewFingerprintSaveLogic(ctx context.Context, svcCtx *svc.ServiceContext) *F
 }
 
 func (l *FingerprintSaveLogic) FingerprintSave(req *types.FingerprintSaveReq) (*types.BaseResp, error) {
+	if strings.TrimSpace(req.Name) == "" {
+		return nil, xerr.NewParamError("名称不能为空")
+	}
+	// Some records use structured fields instead of a text rule.
+	if strings.TrimSpace(req.Rule) == "" && len(req.Headers)+len(req.Cookies)+len(req.HTML)+
+		len(req.Scripts)+len(req.Meta)+len(req.CSS)+len(req.URL) == 0 &&
+		!(req.Type == "active" && len(req.ActivePaths) != 0) {
+		return nil, xerr.NewParamError("规则不能为空")
+	}
 	// 设置默认来源
 	source := req.Source
 	if source == "" {
@@ -187,12 +212,12 @@ func (l *FingerprintSaveLogic) FingerprintSave(req *types.FingerprintSaveReq) (*
 				"description": req.Description,
 				"enabled":     req.Enabled,
 			}); err != nil {
-				return &types.BaseResp{Code: 500, Msg: "更新主动指纹失败: " + err.Error()}, nil
+				return catalogWriteFailure(err), nil
 			}
 		} else {
 			// 新增
 			if err := l.svcCtx.ActiveFingerprintModel.Insert(l.ctx, activeDoc); err != nil {
-				return &types.BaseResp{Code: 500, Msg: "保存主动指纹失败: " + err.Error()}, nil
+				return catalogWriteFailure(err), nil
 			}
 		}
 	}
@@ -239,12 +264,15 @@ func (l *FingerprintSaveLogic) FingerprintSave(req *types.FingerprintSaveReq) (*
 			"enabled":     req.Enabled,
 		}
 		if err := l.svcCtx.FingerprintModel.Update(l.ctx, req.Id, update); err != nil {
-			return &types.BaseResp{Code: 500, Msg: "更新失败: " + err.Error()}, nil
+			if err == mongo.ErrNoDocuments {
+				return &types.BaseResp{Code: 404, Msg: "指纹不存在"}, nil
+			}
+			return catalogWriteFailure(err), nil
 		}
 	} else {
 		// 新增
 		if err := l.svcCtx.FingerprintModel.Insert(l.ctx, doc); err != nil {
-			return &types.BaseResp{Code: 500, Msg: "保存失败: " + err.Error()}, nil
+			return catalogWriteFailure(err), nil
 		}
 	}
 
@@ -265,7 +293,7 @@ func (l *FingerprintDeleteLogic) FingerprintDelete(req *types.FingerprintDeleteR
 	// 检查是否为内置指纹
 	fp, err := l.svcCtx.FingerprintModel.FindById(l.ctx, req.Id)
 	if err != nil {
-		logx.Errorf("FingerprintDelete: find fingerprint failed, id=%s, error=%v", req.Id, err)
+		logx.Errorf("FingerprintDelete: find fingerprint failed: %T", err)
 		return &types.BaseResp{Code: 500, Msg: "查询指纹失败"}, nil
 	}
 	if fp == nil {
@@ -320,6 +348,9 @@ func NewFingerprintUpdateEnabledLogic(ctx context.Context, svcCtx *svc.ServiceCo
 
 func (l *FingerprintUpdateEnabledLogic) UpdateEnabled(id string, enabled bool) (*types.BaseResp, error) {
 	if err := l.svcCtx.FingerprintModel.Update(l.ctx, id, bson.M{"enabled": enabled}); err != nil {
+		if err == mongo.ErrNoDocuments {
+			return &types.BaseResp{Code: 404, Msg: "指纹不存在"}, nil
+		}
 		return &types.BaseResp{Code: 500, Msg: "更新失败"}, nil
 	}
 	return &types.BaseResp{Code: 0, Msg: "更新成功"}, nil
@@ -361,7 +392,7 @@ func (l *FingerprintBatchUpdateEnabledLogic) BatchUpdateEnabled(ids []string, en
 
 	count, err := l.svcCtx.FingerprintModel.BatchUpdateEnabled(l.ctx, filter, enabled)
 	if err != nil {
-		return &types.BaseResp{Code: 500, Msg: "批量更新失败: " + err.Error()}, nil
+		return &types.BaseResp{Code: 500, Msg: "批量更新失败"}, nil
 	}
 
 	action := "启用"
@@ -440,13 +471,9 @@ func (l *FingerprintImportLogic) FingerprintImport(req *types.FingerprintImportR
 	}
 
 	if parseErr != nil {
-		preview := content
-		if len(preview) > 300 {
-			preview = preview[:300] + "..."
-		}
 		return &types.FingerprintImportResp{
 			Code: 400,
-			Msg:  fmt.Sprintf("解析失败: %v\n\n文件预览:\n%s", parseErr, preview),
+			Msg:  "解析失败，请核对文件格式",
 		}, nil
 	}
 
@@ -458,18 +485,22 @@ func (l *FingerprintImportLogic) FingerprintImport(req *types.FingerprintImportR
 		}, nil
 	}
 
-	// 批量插入
-	insertedCount, matchedCount, err := l.svcCtx.FingerprintModel.BulkUpsert(l.ctx, docs)
-	if err != nil {
-		return &types.FingerprintImportResp{Code: 500, Msg: "批量导入失败: " + err.Error()}, nil
-	}
-
-	// insertedCount 是新插入的数量，matchedCount 是已存在被更新的数量（视为重复跳过）
+	insertedCount, matchedCount, err := l.svcCtx.FingerprintModel.InsertMissing(l.ctx, docs)
 	totalSkipped := skipped + matchedCount
+	if err != nil || insertedCount+matchedCount != len(docs) {
+		resp := &types.FingerprintImportResp{
+			Code: 500, Msg: "导入失败，请核对已保存的记录", Imported: insertedCount, Skipped: totalSkipped,
+		}
+		if insertedCount > 0 {
+			resp.Code = 206
+			resp.Msg = "部分导入失败，请核对已保存的记录"
+		}
+		return resp, nil
+	}
 
 	return &types.FingerprintImportResp{
 		Code:     0,
-		Msg:      fmt.Sprintf("导入完成: 新增 %d 个, 跳过 %d 个（重复）", insertedCount, totalSkipped),
+		Msg:      fmt.Sprintf("新增 %d 个，跳过 %d 个", insertedCount, totalSkipped),
 		Imported: insertedCount,
 		Skipped:  totalSkipped,
 	}, nil
@@ -610,32 +641,18 @@ func (l *FingerprintImportLogic) parseARLFingerYAML(content string) ([]*model.Fi
 	var docs []*model.Fingerprint
 	var skipped int
 	// 使用 name+rule 作为去重key，只有完全相同才跳过
-	seen := make(map[string]bool)
+	seen := make(map[ARLFingerprint]bool)
 
 	for _, fp := range fingerprints {
-		if fp.Name == "" {
+		if strings.TrimSpace(fp.Name) == "" || strings.TrimSpace(fp.Rule) == "" || seen[fp] {
 			skipped++
 			continue
 		}
-		if fp.Rule == "" {
-			skipped++
-			continue
-		}
-
-		name := strings.TrimSpace(fp.Name)
-		rule := strings.TrimSpace(fp.Rule)
-
-		// 去重key: name + rule
-		key := name + "|" + rule
-		if seen[key] {
-			skipped++
-			continue
-		}
-		seen[key] = true
+		seen[fp] = true
 
 		doc := &model.Fingerprint{
-			Name:      name,
-			Rule:      rule,
+			Name:      fp.Name,
+			Rule:      fp.Rule,
 			Source:    "custom",
 			IsBuiltin: false,
 			Enabled:   true,
@@ -759,16 +776,56 @@ func NewFingerprintImportFromFileLogic(ctx context.Context, svcCtx *svc.ServiceC
 	return &FingerprintImportFromFileLogic{ctx: ctx, svcCtx: svcCtx}
 }
 
+// fingerprintImportDir returns the only directory the console may import fingerprint files from.
+func fingerprintImportDir() string {
+	if v := strings.TrimSpace(os.Getenv("CSCAN_IMPORT_DIR")); v != "" {
+		return v
+	}
+	return filepath.Join("data", "import")
+}
+
+// resolveFingerprintImportPath returns the cleaned requested path and reports whether it
+// stays inside root. Request paths may be absolute or relative to root.
+func resolveFingerprintImportPath(root, requested string) (string, bool) {
+	requested = filepath.FromSlash(strings.TrimSpace(requested))
+	if !filepath.IsAbs(requested) {
+		requested = filepath.Join(root, requested)
+	}
+	clean := filepath.Clean(requested)
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+		clean = resolved
+	}
+	rel, err := filepath.Rel(root, clean)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", false
+	}
+	return clean, true
+}
+
 // FingerprintImportFromFile 从指定目录导入指纹文件
 func (l *FingerprintImportFromFileLogic) FingerprintImportFromFile(req *types.FingerprintImportFromFileReq) (*types.FingerprintImportResp, error) {
 	if req.Path == "" {
 		return &types.FingerprintImportResp{Code: 400, Msg: "路径不能为空"}, nil
 	}
 
-	// 检查路径是否存在
-	info, err := os.Stat(req.Path)
+	// Only files staged in the import directory may be read; the console must not
+	// turn into an arbitrary server-side file reader.
+	root, err := filepath.Abs(fingerprintImportDir())
 	if err != nil {
-		return &types.FingerprintImportResp{Code: 400, Msg: "路径不存在: " + err.Error()}, nil
+		return &types.FingerprintImportResp{Code: 500, Msg: "导入目录不可用"}, nil
+	}
+	if resolved, rerr := filepath.EvalSymlinks(root); rerr == nil {
+		root = resolved
+	}
+	path, ok := resolveFingerprintImportPath(root, req.Path)
+	if !ok {
+		return &types.FingerprintImportResp{Code: 400, Msg: "路径不在允许导入的目录内"}, nil
+	}
+
+	// 检查路径是否存在
+	info, err := os.Stat(path)
+	if err != nil {
+		return &types.FingerprintImportResp{Code: 400, Msg: "路径不存在或不可读"}, nil
 	}
 
 	var totalImported, totalSkipped int
@@ -776,9 +833,9 @@ func (l *FingerprintImportFromFileLogic) FingerprintImportFromFile(req *types.Fi
 
 	if info.IsDir() {
 		// 扫描目录下的指纹文件
-		entries, err := os.ReadDir(req.Path)
+		entries, err := os.ReadDir(path)
 		if err != nil {
-			return &types.FingerprintImportResp{Code: 500, Msg: "读取目录失败: " + err.Error()}, nil
+			return &types.FingerprintImportResp{Code: 500, Msg: "读取目录失败"}, nil
 		}
 		for _, entry := range entries {
 			if entry.IsDir() {
@@ -788,11 +845,11 @@ func (l *FingerprintImportFromFileLogic) FingerprintImportFromFile(req *types.Fi
 			ext := strings.ToLower(filepath.Ext(name))
 			// 支持 .json, .yml, .yaml 文件
 			if ext == ".json" || ext == ".yml" || ext == ".yaml" {
-				files = append(files, filepath.Join(req.Path, name))
+				files = append(files, filepath.Join(path, name))
 			}
 		}
 	} else {
-		files = []string{req.Path}
+		files = []string{path}
 	}
 
 	if len(files) == 0 {
@@ -867,7 +924,7 @@ func (l *FingerprintClearCustomLogic) FingerprintClearCustom(req *types.Fingerpr
 	}
 
 	if err != nil {
-		return &types.FingerprintClearCustomResp{Code: 500, Msg: "清空失败: " + err.Error()}, nil
+		return &types.FingerprintClearCustomResp{Code: 500, Msg: "清空失败"}, nil
 	}
 
 	msg := fmt.Sprintf("已清空 %d 条自定义指纹", deleted)
@@ -1069,18 +1126,18 @@ func (l *FingerprintValidateLogic) FingerprintValidate(req *types.FingerprintVal
 	// 从数据库获取指纹（验证存在性）
 	fp, err := l.svcCtx.FingerprintModel.FindById(l.ctx, req.Id)
 	if err != nil {
-		l.Logger.Errorf("FingerprintValidate: find fingerprint failed, id=%s, error=%v", req.Id, err)
+		l.Logger.Errorf("FingerprintValidate: find fingerprint failed: %T", err)
 		return &types.FingerprintValidateResp{Code: 500, Msg: "查询指纹失败"}, nil
 	}
 	if fp == nil {
 		return &types.FingerprintValidateResp{Code: 404, Msg: "指纹不存在"}, nil
 	}
 
-	l.Logger.Infof("FingerprintValidate: fingerprintId=%s, name=%s, url=%s", req.Id, fp.Name, req.Url)
+	l.Logger.Info("FingerprintValidate: started")
 
 	// 检查在线 Worker
 	if err := checkOnlineWorkers(l.ctx, l.svcCtx); err != nil {
-		return &types.FingerprintValidateResp{Code: 500, Msg: err.Error()}, nil
+		return &types.FingerprintValidateResp{Code: 500, Msg: "当前无可用的扫描节点，请检查节点服务状态"}, nil
 	}
 
 	// 直接入队指纹验证任务
@@ -1102,7 +1159,7 @@ func (l *FingerprintValidateLogic) FingerprintValidate(req *types.FingerprintVal
 	}
 
 	if err := l.svcCtx.Scheduler.PushTask(l.ctx, task); err != nil {
-		l.Logger.Errorf("FingerprintValidate: push task failed, taskId=%s, error=%v", taskId, err)
+		l.Logger.Errorf("FingerprintValidate: push task failed: %T", err)
 		return &types.FingerprintValidateResp{Code: 500, Msg: "任务下发失败"}, nil
 	}
 
@@ -1111,11 +1168,11 @@ func (l *FingerprintValidateLogic) FingerprintValidate(req *types.FingerprintVal
 	// 同步等待结果：轮询任务状态（最多30秒）
 	result, err := pollFingerprintValidateResult(l.ctx, l.svcCtx, taskId, 30*time.Second)
 	if err != nil {
-		l.Logger.Errorf("FingerprintValidate: wait result failed, taskId=%s, error=%v", taskId, err)
-		return &types.FingerprintValidateResp{Code: 500, Msg: "等待验证结果超时: " + err.Error()}, nil
+		l.Logger.Errorf("FingerprintValidate: wait result failed: %T", err)
+		return &types.FingerprintValidateResp{Code: 500, Msg: "等待验证结果超时"}, nil
 	}
 	if result.Error != "" {
-		return &types.FingerprintValidateResp{Code: 500, Msg: result.Error}, nil
+		return &types.FingerprintValidateResp{Code: 500, Msg: "节点验证失败"}, nil
 	}
 
 	return &types.FingerprintValidateResp{
@@ -1162,7 +1219,7 @@ func pollFingerprintValidateResult(ctx context.Context, svcCtx *svc.ServiceConte
 				Error  string                  `json:"error"`
 			}
 			if err := json.Unmarshal([]byte(statusData.Result), &resultWrapper); err != nil {
-				return &WorkerFingerprintResult{Error: "解析结果失败: " + err.Error()}, nil
+				return &WorkerFingerprintResult{Error: "解析结果失败"}, nil
 			}
 			if resultWrapper.Error != "" {
 				resultWrapper.Result.Error = resultWrapper.Error
@@ -1267,16 +1324,38 @@ func extractBaseUrl(rawUrl string) string {
 	return rawUrl[:schemeEnd+3+slashIdx]
 }
 
-// fetchFingerprintData 请求URL获取指纹匹配数据
-func fetchFingerprintData(targetUrl string) (*FingerprintData, error) {
-	// 与扫描器保持一致：始终使用基础URL（scheme://host:port）进行请求
-	// 扫描器在根URL上检测指纹，如果传入带路径的URL（如登录页），会导致指纹头丢失
-	targetUrl = extractBaseUrl(targetUrl)
+const (
+	fingerprintFetchBodyLimit = 2 << 20
+	fingerprintFaviconLimit   = 1 << 20
+)
 
-	client := &http.Client{
+var (
+	errFingerprintTargetBlocked     = errors.New("target address not allowed")
+	errFingerprintTargetUnreachable = errors.New("target unreachable")
+	// fingerprintFetchSem bounds concurrent target fetches started by batch validation.
+	fingerprintFetchSem = make(chan struct{}, 8)
+)
+
+// fingerprintFetchClient refuses loopback, link-local (cloud metadata) and multicast
+// targets: the API server must not turn into a request proxy for the console.
+func fingerprintFetchClient() *http.Client {
+	dialer := &net.Dialer{ControlContext: func(_ context.Context, _, address string, _ syscall.RawConn) error {
+		target, err := netip.ParseAddrPort(address)
+		if err != nil {
+			return errFingerprintTargetBlocked
+		}
+		addr := target.Addr().Unmap()
+		if addr.IsLoopback() || addr.IsUnspecified() || addr.IsLinkLocalUnicast() || addr.IsMulticast() {
+			return errFingerprintTargetBlocked
+		}
+		return nil
+	}}
+	return &http.Client{
 		Timeout: 10 * time.Second,
 		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+			DialContext:         dialer.DialContext,
+			TLSClientConfig:     &tls.Config{InsecureSkipVerify: true},
+			MaxIdleConnsPerHost: 2,
 		},
 		// 与扫描器保持一致：最多跟随3次重定向后停止，使用重定向响应进行匹配
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
@@ -1286,16 +1365,37 @@ func fetchFingerprintData(targetUrl string) (*FingerprintData, error) {
 			return nil
 		},
 	}
+}
+
+// fetchFingerprintData 请求URL获取指纹匹配数据
+func fetchFingerprintData(targetUrl string) (*FingerprintData, error) {
+	// 与扫描器保持一致：始终使用基础URL（scheme://host:port）进行请求
+	// 扫描器在根URL上检测指纹，如果传入带路径的URL（如登录页），会导致指纹头丢失
+	targetUrl = extractBaseUrl(targetUrl)
+	parsed, err := url.Parse(targetUrl)
+	if err != nil || parsed.Hostname() == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return nil, errFingerprintTargetBlocked
+	}
+
+	fingerprintFetchSem <- struct{}{}
+	defer func() { <-fingerprintFetchSem }()
+
+	client := fingerprintFetchClient()
+	defer client.CloseIdleConnections()
 
 	resp, err := client.Get(targetUrl)
 	if err != nil {
-		return nil, err
+		// Transport errors echo the dialed address and port; keep them out of the response.
+		if errors.Is(err, errFingerprintTargetBlocked) {
+			return nil, errFingerprintTargetBlocked
+		}
+		return nil, errFingerprintTargetUnreachable
 	}
 	defer resp.Body.Close()
 
-	bodyBytes, err := io.ReadAll(resp.Body)
+	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, fingerprintFetchBodyLimit))
 	if err != nil {
-		return nil, err
+		return nil, errFingerprintTargetUnreachable
 	}
 
 	body := string(bodyBytes)
@@ -1380,7 +1480,7 @@ func fetchFaviconHash(baseUrl, body string, client *http.Client) string {
 	// 4. 请求favicon
 	resp, err := client.Get(faviconUrl)
 	if err != nil {
-		return "(获取失败: " + err.Error() + ")"
+		return "(获取失败)"
 	}
 	defer resp.Body.Close()
 
@@ -1388,7 +1488,7 @@ func fetchFaviconHash(baseUrl, body string, client *http.Client) string {
 		return fmt.Sprintf("(HTTP %d)", resp.StatusCode)
 	}
 
-	faviconBytes, err := io.ReadAll(resp.Body)
+	faviconBytes, err := io.ReadAll(io.LimitReader(resp.Body, fingerprintFaviconLimit))
 	if err != nil {
 		return "(读取失败)"
 	}
@@ -1493,11 +1593,9 @@ func matchRuleWithDetails(rule string, data *FingerprintData) (bool, []string) {
 		return false, nil
 	}
 
-	logx.Infof("matchRuleWithDetails: rule=%s", rule)
-
 	// 处理OR逻辑 (||)
 	parts := splitByOperator(rule, "||")
-	logx.Infof("matchRuleWithDetails: OR split result count=%d, parts=%v", len(parts), parts)
+	logx.Infof("matchRuleWithDetails: OR split result count=%d", len(parts))
 	if len(parts) > 1 {
 		for _, part := range parts {
 			part = strings.TrimSpace(part)
@@ -1524,7 +1622,7 @@ func matchRuleAndWithDetails(rule string, data *FingerprintData) (bool, []string
 	var matchedConditions []string
 
 	parts := splitByOperator(rule, "&&")
-	logx.Infof("matchRuleAndWithDetails: rule=%s, AND split count=%d, parts=%v", rule, len(parts), parts)
+	logx.Infof("matchRuleAndWithDetails: AND split count=%d", len(parts))
 	if len(parts) > 1 {
 		for _, part := range parts {
 			part = strings.TrimSpace(part)
@@ -1612,33 +1710,24 @@ func matchSingleConditionWithDetails(condition string, data *FingerprintData) (b
 	var matchedValue string
 	condTypeLower := strings.ToLower(condType)
 
-	// 调试日志：记录匹配条件详情
-	logx.Infof("matchSingleCondition: condition=%s, condType=%s, value=%s, negate=%v", condition, condType, value, negate)
-	logx.Infof("matchSingleCondition: data.Body len=%d, data.Title=%s, data.HeaderString len=%d, data.Server=%s, data.FaviconHash=%s",
-		len(data.Body), data.Title, len(data.HeaderString), data.Server, data.FaviconHash)
-
 	switch condTypeLower {
 	case "body":
 		result = matchBodyWithEncoding(data, value)
-		logx.Infof("matchSingleCondition body: result=%v, value=%s", result, value)
 		if result {
 			matchedValue = findMatchContext(data.Body, value, 20)
 		}
 	case "title":
 		result = containsIgnoreCase(data.Title, value)
-		logx.Infof("matchSingleCondition title: result=%v, value=%s, data.Title=%s", result, value, data.Title)
 		if result {
 			matchedValue = data.Title
 		}
 	case "header":
 		result = containsIgnoreCase(data.HeaderString, value)
-		logx.Infof("matchSingleCondition header: result=%v, value=%s", result, value)
 		if result {
 			matchedValue = findMatchContext(data.HeaderString, value, 100)
 		}
 	case "server":
 		result = containsIgnoreCase(data.Server, value)
-		logx.Infof("matchSingleCondition server: result=%v, value=%s, data.Server=%s", result, value, data.Server)
 		if result {
 			matchedValue = data.Server
 		}
@@ -1659,12 +1748,11 @@ func matchSingleConditionWithDetails(condition string, data *FingerprintData) (b
 		}
 	case "icon_hash", "favicon_hash":
 		result = data.FaviconHash == value
-		logx.Infof("matchSingleCondition icon_hash: result=%v, expected=%s, actual=%s", result, value, data.FaviconHash)
 		if result {
 			matchedValue = data.FaviconHash
 		}
 	default:
-		logx.Infof("matchSingleCondition: unknown condition type %s", condTypeLower)
+		logx.Info("matchSingleCondition: unknown condition type")
 		return false, ""
 	}
 
@@ -1894,7 +1982,6 @@ func matchWappalyzerRulesWithDetails(fp *model.Fingerprint, data *FingerprintDat
 		hasRule = true
 		headerMatch := false
 		for key, pattern := range fp.Headers {
-			logx.Infof("matchWappalyzer: checking header[%s] pattern=%q against resp headers", key, pattern)
 			// 遍历响应头，大小写不敏感匹配key
 			for hKey, hVal := range data.Headers {
 				if strings.EqualFold(hKey, key) {
@@ -1902,18 +1989,16 @@ func matchWappalyzerRulesWithDetails(fp *model.Fingerprint, data *FingerprintDat
 					if pattern == "" {
 						// 只要header存在就匹配
 						headerMatch = true
+						logx.Debug("[Fingerprint] header matched, details omitted")
 						matchedConditions = append(matchedConditions, fmt.Sprintf("header[%s] 存在 → 匹配到: %s", key, truncateString(headerValue, 80)))
-						logx.Infof("matchWappalyzer: header[%s] MATCHED (existence)", key)
 						break
 					}
 					// pattern是正则表达式
 					if matchRegexOrContains(headerValue, pattern) {
 						headerMatch = true
+						logx.Debug("[Fingerprint] header matched, details omitted")
 						matchedConditions = append(matchedConditions, fmt.Sprintf("header[%s] =~ \"%s\" → 匹配到: %s", key, truncateString(pattern, 50), truncateString(headerValue, 80)))
-						logx.Infof("matchWappalyzer: header[%s] MATCHED value=%q", key, truncateString(headerValue, 80))
 						break
-					} else {
-						logx.Infof("matchWappalyzer: header[%s] value=%q did NOT match pattern=%q", key, truncateString(headerValue, 80), pattern)
 					}
 				}
 			}
@@ -1932,7 +2017,6 @@ func matchWappalyzerRulesWithDetails(fp *model.Fingerprint, data *FingerprintDat
 		hasRule = true
 		htmlMatch := false
 		for _, pattern := range fp.HTML {
-			logx.Infof("matchWappalyzer: checking html pattern=%q against body (len=%d)", truncateString(pattern, 60), len(data.Body))
 			if matchRegexOrContains(data.Body, pattern) {
 				htmlMatch = true
 				matchedConditions = append(matchedConditions, fmt.Sprintf("html =~ \"%s\" → 匹配到", truncateString(pattern, 50)))
@@ -1959,7 +2043,6 @@ func matchWappalyzerRulesWithDetails(fp *model.Fingerprint, data *FingerprintDat
 				if len(src) > 1 && matchRegexOrContains(src[1], pattern) {
 					scriptMatch = true
 					matchedConditions = append(matchedConditions, fmt.Sprintf("scripts =~ \"%s\" → 匹配到: %s", truncateString(pattern, 50), truncateString(src[1], 80)))
-					logx.Infof("matchWappalyzer: script pattern=%q MATCHED src=%q", pattern, truncateString(src[1], 80))
 					break
 				}
 			}
@@ -1985,7 +2068,6 @@ func matchWappalyzerRulesWithDetails(fp *model.Fingerprint, data *FingerprintDat
 				if len(src) > 1 && matchRegexOrContains(src[1], pattern) {
 					scriptSrcMatch = true
 					matchedConditions = append(matchedConditions, fmt.Sprintf("scriptSrc =~ \"%s\" → 匹配到: %s", truncateString(pattern, 50), truncateString(src[1], 80)))
-					logx.Infof("matchWappalyzer: scriptSrc pattern=%q MATCHED src=%q", pattern, truncateString(src[1], 80))
 					break
 				}
 			}
@@ -2008,13 +2090,11 @@ func matchWappalyzerRulesWithDetails(fp *model.Fingerprint, data *FingerprintDat
 		if cookieStr == "" && data.Headers != nil {
 			cookieStr = strings.Join(data.Headers["Set-Cookie"], " ")
 		}
-		logx.Infof("matchWappalyzer: checking cookies, keys=%v, cookieStr=%q", fp.Cookies, truncateString(cookieStr, 100))
 		for key, pattern := range fp.Cookies {
 			if containsIgnoreCase(cookieStr, key) {
 				if pattern == "" || matchRegexOrContains(cookieStr, pattern) {
 					cookieMatch = true
 					matchedConditions = append(matchedConditions, fmt.Sprintf("cookie[%s] =~ \"%s\" → 匹配到", key, pattern))
-					logx.Infof("matchWappalyzer: cookie[%s] MATCHED", key)
 					break
 				}
 			}
@@ -2029,7 +2109,7 @@ func matchWappalyzerRulesWithDetails(fp *model.Fingerprint, data *FingerprintDat
 	if len(fp.Meta) > 0 && allMatch {
 		hasRule = true
 		metaMatch := false
-		logx.Infof("matchWappalyzer: checking meta, keys=%v", fp.Meta)
+		logx.Debug("[Fingerprint] checking metadata, keys omitted")
 		for key, pattern := range fp.Meta {
 			metaPatterns := []string{
 				fmt.Sprintf(`(?i)<meta[^>]*name=["']?%s["']?[^>]*content=["']([^"']*)["']`, regexp.QuoteMeta(key)),
@@ -2040,8 +2120,8 @@ func matchWappalyzerRulesWithDetails(fp *model.Fingerprint, data *FingerprintDat
 				if matches := re.FindStringSubmatch(data.Body); len(matches) > 1 {
 					if pattern == "" || matchRegexOrContains(matches[1], pattern) {
 						metaMatch = true
+						logx.Debug("[Fingerprint] metadata matched, details omitted")
 						matchedConditions = append(matchedConditions, fmt.Sprintf("meta[%s] =~ \"%s\" → 匹配到: %s", key, pattern, truncateString(matches[1], 80)))
-						logx.Infof("matchWappalyzer: meta[%s] MATCHED content=%q", key, truncateString(matches[1], 80))
 						break
 					}
 				}
@@ -2060,12 +2140,10 @@ func matchWappalyzerRulesWithDetails(fp *model.Fingerprint, data *FingerprintDat
 	if len(fp.CSS) > 0 && allMatch {
 		hasRule = true
 		cssMatch := false
-		logx.Infof("matchWappalyzer: checking css, patterns=%v", fp.CSS)
 		for _, pattern := range fp.CSS {
 			if matchRegexOrContains(data.Body, pattern) {
 				cssMatch = true
 				matchedConditions = append(matchedConditions, fmt.Sprintf("css =~ \"%s\" → 匹配到", truncateString(pattern, 50)))
-				logx.Infof("matchWappalyzer: css pattern=%q MATCHED", pattern)
 				break
 			}
 		}
@@ -2079,12 +2157,10 @@ func matchWappalyzerRulesWithDetails(fp *model.Fingerprint, data *FingerprintDat
 	if len(fp.URL) > 0 && allMatch {
 		hasRule = true
 		urlMatch := false
-		logx.Infof("matchWappalyzer: checking url, patterns=%v, data.URL=%s", fp.URL, data.URL)
 		for _, pattern := range fp.URL {
 			if matchRegexOrContains(data.URL, pattern) {
 				urlMatch = true
 				matchedConditions = append(matchedConditions, fmt.Sprintf("url =~ \"%s\" → 匹配到: %s", truncateString(pattern, 50), data.URL))
-				logx.Infof("matchWappalyzer: url pattern=%q MATCHED", pattern)
 				break
 			}
 		}
@@ -2144,7 +2220,7 @@ func (l *FingerprintBatchValidateLogic) FingerprintBatchValidate(req *types.Fing
 		scope = "all"
 	}
 
-	l.Logger.Infof("FingerprintBatchValidate(async): url=%s, scope=%s", req.Url, scope)
+	l.Logger.Info("FingerprintBatchValidate(async): started")
 
 	// 涉及主动指纹时需要检查Worker在线
 	needWorker := scope == "active" || scope == "all"
@@ -2202,7 +2278,7 @@ func (l *FingerprintBatchValidateLogic) startFingerprintBatchAsync(apiTaskId, ur
 	if scope == "all" || scope == "builtin" || scope == "custom" {
 		allFps, err := l.svcCtx.FingerprintModel.FindPassiveEnabled(bgCtx)
 		if err != nil {
-			l.Logger.Errorf("startFingerprintBatchAsync: get passive fps failed: %v", err)
+			l.Logger.Errorf("startFingerprintBatchAsync: get passive fps failed: %T", err)
 		} else {
 			for _, fp := range allFps {
 				if scope == "builtin" && !fp.IsBuiltin {
@@ -2221,7 +2297,7 @@ func (l *FingerprintBatchValidateLogic) startFingerprintBatchAsync(apiTaskId, ur
 	if scope == "all" || scope == "active" {
 		afps, err := l.svcCtx.ActiveFingerprintModel.FindEnabled(bgCtx)
 		if err != nil {
-			l.Logger.Errorf("startFingerprintBatchAsync: get active fps failed: %v", err)
+			l.Logger.Errorf("startFingerprintBatchAsync: get active fps failed: %T", err)
 		} else {
 			activeFps = afps
 			totalCount += int64(len(activeFps))
@@ -2273,13 +2349,13 @@ func (l *FingerprintBatchValidateLogic) startFingerprintBatchAsync(apiTaskId, ur
 
 // runPassiveFingerprintBatch 被动指纹批量验证：1次HTTP请求 + 本地匹配
 func (l *FingerprintBatchValidateLogic) runPassiveFingerprintBatch(ctx context.Context, state *fingerprintBatchTaskState, url string, fps []model.Fingerprint) {
-	l.Logger.Infof("runPassiveFingerprintBatch: url=%s, fps=%d", url, len(fps))
+	l.Logger.Infof("runPassiveFingerprintBatch: fps=%d", len(fps))
 
 	// 只发1次HTTP请求获取目标数据
 	data, err := fetchFingerprintData(url)
 	if err != nil {
 		// 目标获取失败必须显式失败，不能伪装成"完成、0匹配"
-		l.Logger.Errorf("runPassiveFingerprintBatch: fetch data failed: %v", err)
+		l.Logger.Errorf("runPassiveFingerprintBatch: fetch data failed: %T", err)
 		errMsg := fmt.Sprintf("请求目标失败: %v", err)
 		state.mu.Lock()
 		state.Completed += int64(len(fps))
@@ -2352,7 +2428,7 @@ func (l *FingerprintBatchValidateLogic) runPassiveFingerprintBatch(ctx context.C
 
 // runActiveFingerprintBatch 主动指纹批量验证：并发下发Worker，每个主动指纹单独探测路径
 func (l *FingerprintBatchValidateLogic) runActiveFingerprintBatch(ctx context.Context, state *fingerprintBatchTaskState, url string, afps []model.ActiveFingerprint) {
-	l.Logger.Infof("runActiveFingerprintBatch: url=%s, afps=%d", url, len(afps))
+	l.Logger.Infof("runActiveFingerprintBatch: afps=%d", len(afps))
 
 	sem := make(chan struct{}, 3) // 并发3
 	var wg sync.WaitGroup
@@ -2376,7 +2452,7 @@ func (l *FingerprintBatchValidateLogic) runActiveFingerprintBatch(ctx context.Co
 			// 确保Completed总是递增，即使panic也不遗漏
 			defer func() {
 				if r := recover(); r != nil {
-					l.Logger.Errorf("runActiveFingerprintBatch: panic for afp %s: %v", afpName, r)
+					l.Logger.Errorf("runActiveFingerprintBatch: panic: %T", r)
 				}
 				state.mu.Lock()
 				state.Completed++
@@ -2402,14 +2478,14 @@ func (l *FingerprintBatchValidateLogic) runActiveFingerprintBatch(ctx context.Co
 			}
 
 			if err := l.svcCtx.Scheduler.PushTask(ctx, fpTask); err != nil {
-				l.Logger.Errorf("runActiveFingerprintBatch: push task failed for %s: %v", afpName, err)
+				l.Logger.Errorf("runActiveFingerprintBatch: push task failed: %T", err)
 				return
 			}
 			persistTaskInfo(ctx, l.svcCtx, fpTaskId, fpTaskConfig)
 
 			result, perr := pollFingerprintValidateResult(ctx, l.svcCtx, fpTaskId, 90*time.Second)
 			if perr != nil {
-				l.Logger.Errorf("runActiveFingerprintBatch: poll timeout for %s: %v", afpName, perr)
+				l.Logger.Errorf("runActiveFingerprintBatch: poll timeout: %T", perr)
 				return
 			}
 			if result.Matched && result.Error == "" {
@@ -2533,14 +2609,16 @@ func NewFingerprintBatchStopLogic(ctx context.Context, svcCtx *svc.ServiceContex
 }
 
 func (l *FingerprintBatchStopLogic) FingerprintBatchStop(req *types.FingerprintBatchStopReq) error {
-	if v, ok := fingerprintBatchTasks.Load(req.TaskId); ok {
-		state := v.(*fingerprintBatchTaskState)
-		state.mu.Lock()
-		defer state.mu.Unlock()
-		if state.Status == "running" {
-			state.Status = "stopping"
-			close(state.StopCh)
-		}
+	v, ok := fingerprintBatchTasks.Load(req.TaskId)
+	if !ok {
+		return xerr.NewNotFoundError("任务不存在或已过期")
+	}
+	state := v.(*fingerprintBatchTaskState)
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.Status == "running" {
+		state.Status = "stopping"
+		close(state.StopCh)
 	}
 	return nil
 }
@@ -2570,19 +2648,18 @@ func (l *FingerprintMatchAssetsLogic) FingerprintMatchAssets(req *types.Fingerpr
 
 	startTime := time.Now()
 
-	l.Logger.Infof("FingerprintMatchAssets: START, fingerprintId=%s", req.FingerprintId)
+	l.Logger.Info("FingerprintMatchAssets: started")
 
 	// 获取指纹
 	fp, err := l.svcCtx.FingerprintModel.FindById(l.ctx, req.FingerprintId)
 	if err != nil {
-		l.Logger.Errorf("FingerprintMatchAssets: find fingerprint failed, id=%s, err=%v", req.FingerprintId, err)
+		l.Logger.Errorf("FingerprintMatchAssets: find fingerprint failed: %T", err)
 		return &types.FingerprintMatchAssetsResp{Code: 500, Msg: "查询指纹失败"}, nil
 	}
 	if fp == nil {
-		l.Logger.Errorf("FingerprintMatchAssets: fingerprint not found, id=%s", req.FingerprintId)
+		l.Logger.Error("FingerprintMatchAssets: fingerprint not found")
 		return &types.FingerprintMatchAssetsResp{Code: 404, Msg: "指纹不存在"}, nil
 	}
-	l.Logger.Infof("FingerprintMatchAssets: fingerprint found, name=%s, rule=%s", fp.Name, fp.Rule)
 
 	// 查询有 body 或 header 或 title 的资产（字段带 omitempty，需同时检查 $exists）
 	filter := bson.M{
@@ -2597,17 +2674,16 @@ func (l *FingerprintMatchAssetsLogic) FingerprintMatchAssets(req *types.Fingerpr
 	assetModel := l.svcCtx.GetAssetModel()
 	assets, err := assetModel.FindForFingerprint(l.ctx, filter, 0, 0)
 	if err != nil {
-		l.Logger.Errorf("FingerprintMatchAssets: query assets failed, err=%v", err)
+		l.Logger.Errorf("FingerprintMatchAssets: query assets failed: %T", err)
 		return &types.FingerprintMatchAssetsResp{Code: 500, Msg: "查询资产失败"}, nil
 	}
-	l.Logger.Infof("FingerprintMatchAssets: found %d assets, rule=%s", len(assets), fp.Rule)
 
 	// 安全告警：当待匹配资产数量过大时提示 OOM 风险
 	if len(assets) > 100000 {
 		l.Logger.Errorf("FingerprintMatchAssets: WARNING 资产数量 %d 超过 10 万，存在 OOM 风险，建议分批匹配", len(assets))
 	}
 
-	l.Logger.Infof("FingerprintMatchAssets: fingerprintId=%s, name=%s, totalAssets=%d, updateAsset=%v, rule=%s", req.FingerprintId, fp.Name, len(assets), req.UpdateAsset, fp.Rule)
+	l.Logger.Infof("FingerprintMatchAssets: totalAssets=%d", len(assets))
 
 	// 创建指纹引擎
 	engine := NewSingleFingerprintEngine(fp)
@@ -2633,16 +2709,6 @@ func (l *FingerprintMatchAssetsLogic) FingerprintMatchAssets(req *types.Fingerpr
 			URL:          asset.Authority,
 		}
 
-		// 调试日志：显示前几个资产的匹配数据
-		if len(matchedList) < 3 {
-			bodyPreview := asset.HttpBody
-			if len(bodyPreview) > 100 {
-				bodyPreview = bodyPreview[:100] + "..."
-			}
-			l.Logger.Infof("FingerprintMatchAssets: checking asset authority=%s, title=%s, body_len=%d, iconHash=%s, body_preview=%s",
-				asset.Authority, asset.Title, len(asset.HttpBody), asset.IconHash, bodyPreview)
-		}
-
 		// 解析 Header 字符串为 map
 		if asset.HttpHeader != "" {
 			data.Headers = parseHeaderString(asset.HttpHeader)
@@ -2651,7 +2717,6 @@ func (l *FingerprintMatchAssetsLogic) FingerprintMatchAssets(req *types.Fingerpr
 		// 执行匹配
 		matched, _ := engine.MatchWithDetails(data)
 		if matched {
-			l.Logger.Infof("FingerprintMatchAssets: MATCHED asset=%s, title=%s", asset.Authority, asset.Title)
 			matchedList = append(matchedList, types.FingerprintMatchedAsset{
 				Id:        asset.Id.Hex(),
 				Authority: asset.Authority,
@@ -2815,12 +2880,12 @@ func (l *HttpServiceMappingSaveLogic) HttpServiceMappingSave(req *types.HttpServ
 	if req.Id != "" {
 		err := l.svcCtx.HttpServiceMappingModel.Update(l.ctx, req.Id, doc)
 		if err != nil {
-			return &types.BaseResp{Code: 500, Msg: "更新失败: " + err.Error()}, nil
+			return catalogWriteFailure(err), nil
 		}
 	} else {
 		err := l.svcCtx.HttpServiceMappingModel.Insert(l.ctx, doc)
 		if err != nil {
-			return &types.BaseResp{Code: 500, Msg: "创建失败: " + err.Error()}, nil
+			return catalogWriteFailure(err), nil
 		}
 	}
 
@@ -2867,7 +2932,7 @@ func NewHttpServiceConfigGetLogic(ctx context.Context, svcCtx *svc.ServiceContex
 func (l *HttpServiceConfigGetLogic) HttpServiceConfigGet() (*types.HttpServiceConfigGetResp, error) {
 	config, err := l.svcCtx.HttpServiceModel.GetConfig(l.ctx)
 	if err != nil {
-		return &types.HttpServiceConfigGetResp{Code: 500, Msg: "获取配置失败: " + err.Error()}, nil
+		return &types.HttpServiceConfigGetResp{Code: 500, Msg: "获取配置失败"}, nil
 	}
 
 	return &types.HttpServiceConfigGetResp{
@@ -2893,6 +2958,16 @@ func NewHttpServiceConfigSaveLogic(ctx context.Context, svcCtx *svc.ServiceConte
 }
 
 func (l *HttpServiceConfigSaveLogic) HttpServiceConfigSave(req *types.HttpServiceConfigSaveReq) (*types.BaseResp, error) {
+	if len(req.HttpPorts)+len(req.HttpsPorts) == 0 {
+		return nil, xerr.NewParamError("请至少配置一个 Web 端口")
+	}
+	for _, ports := range [][]int{req.HttpPorts, req.HttpsPorts, req.NonHttpPorts} {
+		for _, port := range ports {
+			if port < 1 || port > 65535 {
+				return nil, xerr.NewParamError("端口应为 1 至 65535 的整数")
+			}
+		}
+	}
 	config := &model.HttpServiceConfig{
 		HttpPorts:    req.HttpPorts,
 		HttpsPorts:   req.HttpsPorts,
@@ -2902,7 +2977,7 @@ func (l *HttpServiceConfigSaveLogic) HttpServiceConfigSave(req *types.HttpServic
 
 	err := l.svcCtx.HttpServiceModel.SaveConfig(l.ctx, config)
 	if err != nil {
-		return &types.BaseResp{Code: 500, Msg: "保存配置失败: " + err.Error()}, nil
+		return &types.BaseResp{Code: 500, Msg: "保存配置失败"}, nil
 	}
 
 	return &types.BaseResp{Code: 0, Msg: "保存成功"}, nil
@@ -2979,7 +3054,7 @@ func (l *HttpServiceMappingSaveV2Logic) HttpServiceMappingSaveV2(req *types.Http
 
 	err := l.svcCtx.HttpServiceModel.SaveMapping(l.ctx, doc)
 	if err != nil {
-		return &types.BaseResp{Code: 500, Msg: "保存失败: " + err.Error()}, nil
+		return catalogWriteFailure(err), nil
 	}
 
 	return &types.BaseResp{Code: 0, Msg: "保存成功"}, nil
@@ -3022,7 +3097,7 @@ func (l *HttpServiceExportLogic) HttpServiceExport(req *types.HttpServiceExportR
 	// 1. 导出端口配置
 	config, err := l.svcCtx.HttpServiceModel.GetConfig(l.ctx)
 	if err != nil {
-		return &types.HttpServiceExportResp{Code: 500, Msg: "获取端口配置失败: " + err.Error()}, nil
+		return &types.HttpServiceExportResp{Code: 500, Msg: "获取端口配置失败"}, nil
 	}
 
 	sb.WriteString("# HTTP服务映射配置\n")
@@ -3057,7 +3132,7 @@ func (l *HttpServiceExportLogic) HttpServiceExport(req *types.HttpServiceExportR
 	// 2. 导出服务映射
 	mappings, err := l.svcCtx.HttpServiceModel.GetMappings(l.ctx)
 	if err != nil {
-		return &types.HttpServiceExportResp{Code: 500, Msg: "获取服务映射失败: " + err.Error()}, nil
+		return &types.HttpServiceExportResp{Code: 500, Msg: "获取服务映射失败"}, nil
 	}
 
 	sb.WriteString("[service_mapping]\n")
@@ -3166,7 +3241,7 @@ func (l *HttpServiceImportLogic) ParseAndImport(content string) (*types.HttpServ
 			NonHttpPorts: nonHttpPorts,
 		}
 		if err := l.svcCtx.HttpServiceModel.SaveConfig(l.ctx, config); err != nil {
-			l.Logger.Errorf("保存端口配置失败: %v", err)
+			l.Logger.Errorf("保存端口配置失败: %T", err)
 		}
 	}
 
@@ -3191,7 +3266,7 @@ func (l *HttpServiceImportLogic) ParseAndImport(content string) (*types.HttpServ
 			Enabled:     m.Enabled,
 		}
 		if err := l.svcCtx.HttpServiceModel.SaveMapping(l.ctx, doc); err != nil {
-			l.Logger.Errorf("保存服务映射失败: %v", err)
+			l.Logger.Errorf("保存服务映射失败: %T", err)
 			skipped++
 		} else {
 			imported++
@@ -3271,14 +3346,14 @@ func (l *FingerprintBatchValidateLogic) syncValidateResultsToAssets(ctx context.
 	// 解析URL获取host/port/scheme
 	u, err := url.Parse(rawUrl)
 	if err != nil {
-		l.Logger.Errorf("syncValidateResultsToAssets: parse url failed: %v", err)
+		l.Logger.Errorf("syncValidateResultsToAssets: parse url failed: %T", err)
 		return
 	}
 	host := u.Hostname()
 	portStr := u.Port()
 	scheme := strings.ToLower(u.Scheme)
 	if host == "" {
-		l.Logger.Errorf("syncValidateResultsToAssets: empty host from url: %s", rawUrl)
+		l.Logger.Error("syncValidateResultsToAssets: empty host")
 		return
 	}
 	port := 0
@@ -3335,9 +3410,9 @@ func (l *FingerprintBatchValidateLogic) syncValidateResultsToAssets(ctx context.
 			update["$set"].(bson.M)["is_http"] = true
 		}
 		if err := assetModel.UpdateWithRaw(ctx, existingAsset.Id.Hex(), update); err != nil {
-			l.Logger.Errorf("syncValidateResultsToAssets: update asset failed: %v", err)
+			l.Logger.Errorf("syncValidateResultsToAssets: update asset failed: %T", err)
 		} else {
-			l.Logger.Infof("syncValidateResultsToAssets: updated asset %s with apps %v", authority, appNames)
+			l.Logger.Info("syncValidateResultsToAssets: updated asset")
 		}
 	} else {
 		// 资产不存在：创建新资产
@@ -3356,15 +3431,15 @@ func (l *FingerprintBatchValidateLogic) syncValidateResultsToAssets(ctx context.
 			UpdateTime: now,
 		}
 		if err := assetModel.Insert(ctx, newAsset); err != nil {
-			l.Logger.Errorf("syncValidateResultsToAssets: insert asset failed: %v", err)
+			l.Logger.Errorf("syncValidateResultsToAssets: insert asset failed: %T", err)
 		} else {
-			l.Logger.Infof("syncValidateResultsToAssets: created new asset %s with apps %v", authority, appNames)
+			l.Logger.Info("syncValidateResultsToAssets: created new asset")
 		}
 	}
 
 	// 确保AssetTargetMeta存在并更新暴露面计数
 	domain := ""
 	if err := targetMetaModel.EnsureForAsset(ctx, host, domain, nil); err != nil {
-		l.Logger.Errorf("syncValidateResultsToAssets: EnsureForAsset failed: %v", err)
+		l.Logger.Errorf("syncValidateResultsToAssets: EnsureForAsset failed: %T", err)
 	}
 }

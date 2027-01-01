@@ -12,8 +12,7 @@
               <VideoPause v-else />
             </el-icon>
             <span class="persistent-task-title">
-              {{ persistentTask.status === 'running' ? '批量验证进行中' : persistentTask.status === 'completed' ? '批量验证已完成' :
-                persistentTask.status === 'failed' ? '批量验证失败' : '批量验证已停止' }}
+              {{ batchStatusTitle }}
             </span>
             <span class="persistent-task-url" :title="persistentTask.url">{{ persistentTask.url }}</span>
             <el-tag size="small" :type="getScopeTagType(persistentTask.scope)">{{ getScopeLabel(persistentTask.scope)
@@ -26,17 +25,17 @@
             <span class="persistent-task-stat">{{ persistentTask.completed }}/{{ persistentTask.total || '?' }}</span>
           </div>
           <div v-else-if="persistentTask.status === 'completed'" class="persistent-task-result">
-            <el-tag type="success" size="small">匹配 {{ persistentTask.matched || 0 }} 个</el-tag>
-            <el-tag type="info" size="small" style="margin-left: 4px;">共检测 {{ persistentTask.total || 0 }} 个</el-tag>
+            <el-tag type="success" size="small">{{ $t('fingerprint.matchedCount', { count: persistentTask.matched || 0 }) }}</el-tag>
+            <el-tag type="info" size="small" style="margin-left: 4px;">{{ $t('fingerprint.totalScanned', { count: persistentTask.total || 0 }) }}</el-tag>
           </div>
           <div class="persistent-task-actions">
             <el-button v-if="persistentTask.status === 'running'" type="danger" size="small" text
               @click="handleStopBatchValidate">
-              停止
+              {{ $t('fingerprint.stopValidate') }}
             </el-button>
             <el-button v-if="persistentTask.status === 'completed' || persistentTask.status === 'stopped'"
               type="primary" size="small" @click="showBatchResultDialog">
-              查看结果
+              {{ $t('fingerprint.results') }}
             </el-button>
             <el-button type="info" size="small" text @click="dismissPersistentTask">
               <el-icon>
@@ -52,15 +51,16 @@
       <el-tabs v-model="activeTab" @tab-change="handleTabChange" class="flex-grow-tabs">
         <!-- 内置指纹 -->
         <el-tab-pane :label="$t('fingerprint.builtinFingerprint')" name="builtin">
-          <el-card>
+          <ReadFailure v-if="builtinFailed" @retry="loadBuiltinFingerprints" />
+          <el-card v-else>
             <template #header>
               <div class="card-header">
                 <span>{{ $t('fingerprint.wappalyzerBuiltinLib') }}</span>
                 <span class="card-header-hint">
                   {{ $t('fingerprint.totalFingerprints', { count: stats.builtin || 0 }) }}
                 </span>
-                <div style="margin-left: auto; display: flex; gap: 8px;">
-                  <el-button type="success" size="small" @click="showBuiltinImportDialog">
+                <div class="header-actions">
+                  <el-button size="small" @click="showBuiltinImportDialog">
                     <el-icon>
                       <Upload />
                     </el-icon>{{ $t('fingerprint.importFingerprint') }}
@@ -111,12 +111,18 @@
               }}</el-tag>
             </div>
             <!-- 指纹列表 -->
-            <el-table :data="builtinFingerprints" stripe v-loading="builtinLoading" max-height="500">
-              <el-table-column prop="name" :label="$t('fingerprint.appName')" width="200" show-overflow-tooltip />
+            <el-table :data="builtinFingerprints" stripe v-loading="builtinLoading" v-fit-table max-height="var(--list-height, 55dvh)">
+              <el-table-column prop="name" :label="$t('fingerprint.appName')" width="200">
+                <template #default="{ row }">
+                  <el-tooltip :content="row.name" :trigger="['focus', 'hover']" :trigger-keys="[]" popper-class="full-text-tip">
+                    <span class="fingerprint-name" tabindex="0">{{ row.name }}</span>
+                  </el-tooltip>
+                </template>
+              </el-table-column>
               <el-table-column prop="category" :label="$t('fingerprint.category')" width="250" show-overflow-tooltip />
               <el-table-column prop="website" :label="$t('fingerprint.website')" min-width="200" show-overflow-tooltip>
                 <template #default="{ row }">
-                  <a v-if="row.website" :href="row.website" target="_blank" class="link-primary">{{ row.website }}</a>
+                  <a v-if="row.website" :href="row.website" target="_blank" rel="noopener noreferrer" class="link-primary">{{ row.website }}</a>
                   <span v-else>-</span>
                 </template>
               </el-table-column>
@@ -142,7 +148,9 @@
               </el-table-column>
               <el-table-column prop="enabled" :label="$t('fingerprint.status')" width="80">
                 <template #default="{ row }">
-                  <el-switch v-model="row.enabled" @change="handleToggleEnabled(row)" size="small" />
+                  <el-switch v-model="row.enabled" @change="handleToggleEnabled(row)" size="small"
+                    :loading="updating.has(row)" :aria-label="(row.name || row.serviceName || row.id) + ' ' + t('common.status')" />
+                  <ActionMark :show="actions.has(row)" />
                 </template>
               </el-table-column>
               <el-table-column :label="$t('fingerprint.operation')" width="120" fixed="right">
@@ -155,23 +163,24 @@
               </el-table-column>
             </el-table>
             <el-pagination v-model:current-page="builtinPagination.page" v-model:page-size="builtinPagination.pageSize"
-              :total="builtinPagination.total" :page-sizes="[50, 100, 200]" layout="total, sizes, prev, pager, next"
+              :total="builtinPagination.total" :page-sizes="[20, 50, 100]" layout="total, sizes, prev, pager, next"
               class="pagination" @size-change="loadBuiltinFingerprints" @current-change="loadBuiltinFingerprints" />
           </el-card>
         </el-tab-pane>
 
         <!-- 自定义指纹 -->
         <el-tab-pane :label="$t('fingerprint.customFingerprint')" name="custom">
-          <el-card>
+          <ReadFailure v-if="customFailed" @retry="loadCustomFingerprints" />
+          <el-card v-else>
             <template #header>
               <div class="card-header">
                 <span>{{ $t('fingerprint.customFingerprintRules') }}</span>
                 <span class="card-header-hint">
                   {{ $t('fingerprint.totalRules', { count: customPagination.total || 0 }) }}
                 </span>
-                <div style="margin-left: auto; display: flex; gap: 8px;">
+                <div class="header-actions">
                   <el-dropdown @command="handleBatchEnabledCommand">
-                    <el-button type="info" size="small" :loading="batchEnabledLoading">
+                    <el-button size="small" :loading="batchEnabledLoading">
                       <el-icon>
                         <Operation />
                       </el-icon>{{ $t('fingerprint.batchOperation') }}<el-icon
@@ -184,17 +193,17 @@
                       </el-dropdown-menu>
                     </template>
                   </el-dropdown>
-                  <el-button type="danger" size="small" @click="handleClearCustomFingerprints">
+                  <el-button type="danger" size="small" plain @click="handleClearCustomFingerprints">
                     <el-icon>
                       <Delete />
                     </el-icon>{{ $t('fingerprint.clear') }}
                   </el-button>
-                  <el-button type="warning" size="small" @click="handleExportFingerprints" :loading="exportLoading">
+                  <el-button size="small" @click="handleExportFingerprints" :loading="exportLoading" :disabled="!customReady">
                     <el-icon>
                       <Download />
                     </el-icon>{{ $t('fingerprint.exportFingerprint') }}
                   </el-button>
-                  <el-button type="success" size="small" @click="showImportDialog">
+                  <el-button size="small" @click="showImportDialog">
                     <el-icon>
                       <Upload />
                     </el-icon>{{ $t('fingerprint.importFingerprint') }}
@@ -226,11 +235,12 @@
                 <el-button @click="resetCustomFilter">{{ $t('fingerprint.reset') }}</el-button>
               </el-form-item>
             </el-form>
-            <el-table :data="customFingerprints" stripe v-loading="customLoading" max-height="500">
+            <el-table :data="customFingerprints" stripe v-loading="customLoading" v-fit-table max-height="var(--list-height, 55dvh)">
               <el-table-column prop="id" :label="$t('fingerprint.id')" width="220">
                 <template #default="{ row }">
                   <el-tooltip :content="$t('fingerprint.clickToCopy')" placement="top">
-                    <span class="fingerprint-id" @click="copyToClipboard(row.id)">{{ row.id }}</span>
+                    <button type="button" class="fingerprint-id" :aria-label="t('common.copy') + ' ' + row.id"
+                      @click="clipboard.copy(row.id, row.id)">{{ clipboard.has(row.id) ? t('feedback.copied') : row.id }}</button>
                   </el-tooltip>
                 </template>
               </el-table-column>
@@ -269,7 +279,9 @@
               </el-table-column>
               <el-table-column prop="enabled" :label="$t('fingerprint.status')" width="80">
                 <template #default="{ row }">
-                  <el-switch v-model="row.enabled" @change="handleToggleEnabled(row)" size="small" />
+                  <el-switch v-model="row.enabled" @change="handleToggleEnabled(row)" size="small"
+                    :loading="updating.has(row)" :aria-label="(row.name || row.serviceName || row.id) + ' ' + t('common.status')" />
+                  <ActionMark :show="actions.has(row)" />
                 </template>
               </el-table-column>
               <el-table-column :label="$t('fingerprint.operation')" width="250">
@@ -293,26 +305,27 @@
 
         <!-- 主动扫描指纹 -->
         <el-tab-pane :label="$t('fingerprint.activeFingerprint')" name="activeFingerprint">
-          <el-card>
+          <ReadFailure v-if="activeFingerprintFailed" @retry="loadActiveFingerprints" />
+          <el-card v-else>
             <template #header>
               <div class="card-header">
                 <span>{{ $t('fingerprint.activeFingerprintRules') }}</span>
                 <span class="card-header-hint">
                   {{ $t('fingerprint.totalRules', { count: activeFingerprintStats.total || 0 }) }}
                 </span>
-                <div style="margin-left: auto; display: flex; gap: 8px;">
-                  <el-button type="danger" size="small" @click="handleClearActiveFingerprints">
+                <div class="header-actions">
+                  <el-button type="danger" size="small" plain @click="handleClearActiveFingerprints">
                     <el-icon>
                       <Delete />
                     </el-icon>{{ $t('fingerprint.clear') }}
                   </el-button>
-                  <el-button type="warning" size="small" @click="handleExportActiveFingerprints"
+                  <el-button size="small" @click="handleExportActiveFingerprints"
                     :loading="activeExportLoading">
                     <el-icon>
                       <Download />
                     </el-icon>{{ $t('fingerprint.exportYaml') }}
                   </el-button>
-                  <el-button type="success" size="small" @click="showActiveImportDialog">
+                  <el-button size="small" @click="showActiveImportDialog">
                     <el-icon>
                       <Upload />
                     </el-icon>{{ $t('fingerprint.importYaml') }}
@@ -356,7 +369,7 @@
               <el-tag size="small">{{ $t('fingerprint.total') }}: {{ activeFingerprintStats.total || 0 }}</el-tag>
             </div>
             <!-- 主动指纹列表 -->
-            <el-table :data="activeFingerprints" stripe v-loading="activeFingerprintLoading" max-height="500">
+            <el-table :data="activeFingerprints" stripe v-loading="activeFingerprintLoading" v-fit-table max-height="var(--list-height, 55dvh)">
               <el-table-column prop="name" :label="$t('fingerprint.appName')" width="200" />
               <el-table-column :label="$t('fingerprint.probePaths')" min-width="300">
                 <template #default="{ row }">
@@ -381,7 +394,9 @@
               </el-table-column>
               <el-table-column prop="enabled" :label="$t('fingerprint.status')" width="80">
                 <template #default="{ row }">
-                  <el-switch v-model="row.enabled" @change="handleToggleActiveFingerprintEnabled(row)" size="small" />
+                  <el-switch v-model="row.enabled" @change="handleToggleActiveFingerprintEnabled(row)" size="small"
+                    :loading="updating.has(row)" :aria-label="(row.name || row.serviceName || row.id) + ' ' + t('common.status')" />
+                  <ActionMark :show="actions.has(row)" />
                 </template>
               </el-table-column>
               <el-table-column :label="$t('fingerprint.operation')" width="200">
@@ -409,7 +424,8 @@
           <el-tabs v-model="httpServiceSubTab" type="card" @tab-change="handleHttpServiceSubTabChange">
             <!-- 服务映射 -->
             <el-tab-pane :label="$t('fingerprint.serviceMapping')" name="serviceMapping">
-              <el-card>
+              <ReadFailure v-if="httpServiceFailed" @retry="loadHttpServiceMappings" />
+              <el-card v-else>
                 <template #header>
                   <div class="card-header">
                     <span>{{ $t('fingerprint.serviceMappingConfig') }}</span>
@@ -466,9 +482,9 @@
                   <el-tag size="small">{{ $t('fingerprint.total') }}: {{ httpServiceStats.total || 0 }}</el-tag>
                 </div>
                 <!-- 映射列表 -->
-                <el-table :data="httpServiceMappings" stripe v-loading="httpServiceLoading" max-height="500">
+                <el-table :data="httpServiceMappings" stripe v-loading="httpServiceLoading" v-fit-table max-height="var(--list-height, 55dvh)">
                   <el-table-column prop="serviceName" :label="$t('fingerprint.serviceName')" width="180" />
-                  <el-table-column prop="isHttp" :label="$t('fingerprint.serviceType')" width="120">
+                  <el-table-column prop="isHttp" :label="$t('fingerprint.serviceType')" :width="locale === 'en-US' ? 180 : 120">
                     <template #default="{ row }">
                       <el-tag :type="row.isHttp ? 'success' : 'info'" size="small">
                         {{ row.isHttp ? $t('fingerprint.httpService') : $t('fingerprint.nonHttpService') }}
@@ -478,7 +494,9 @@
                   <el-table-column prop="description" :label="$t('fingerprint.description')" min-width="200" />
                   <el-table-column prop="enabled" :label="$t('fingerprint.status')" width="80">
                     <template #default="{ row }">
-                      <el-switch v-model="row.enabled" @change="handleToggleHttpServiceEnabled(row)" size="small" />
+                      <el-switch v-model="row.enabled" @change="handleToggleHttpServiceEnabled(row)" size="small"
+                        :loading="updating.has(row)" :aria-label="(row.name || row.serviceName || row.id) + ' ' + t('common.status')" />
+                      <ActionMark :show="actions.has(row)" />
                     </template>
                   </el-table-column>
                   <el-table-column :label="$t('fingerprint.operation')" width="120">
@@ -499,26 +517,28 @@
 
             <!-- Web端口设置 -->
             <el-tab-pane :label="$t('fingerprint.portMapping')" name="webPorts">
-              <el-card>
+              <ReadFailure v-if="webPortsFailed" @retry="loadWebPortsConfig" />
+              <el-card v-else :inert="!webPortsReady">
                 <template #header>
                   <div class="card-header">
                     <span>{{ $t('fingerprint.portConfig') }}</span>
                     <div class="header-actions">
-                      <el-button size="small" @click="handleExportHttpService">
+                      <el-button size="small" :disabled="webPortsSaving" @click="handleExportHttpService">
                         <el-icon>
                           <Download />
                         </el-icon>{{ $t('fingerprint.export') }}
                       </el-button>
-                      <el-button size="small" @click="showHttpServiceImportDialog">
+                      <el-button size="small" :disabled="webPortsSaving" @click="showHttpServiceImportDialog">
                         <el-icon>
                           <Upload />
                         </el-icon>{{ $t('fingerprint.import') }}
                       </el-button>
-                      <el-button type="primary" size="small" @click="handleSaveWebPortsConfig"
+                      <InlineFeedback v-bind="portStatus" />
+                      <el-button type="primary" size="small" @click="handleSaveWebPortsConfig" :disabled="!webPortsReady"
                         :loading="webPortsSaving">
                         <el-icon>
                           <Check />
-                        </el-icon>{{ $t('fingerprint.saveConfig') }}
+                        </el-icon>{{ t(portError ? 'feedback.saveAgain' : 'fingerprint.saveConfig') }}
                       </el-button>
                     </div>
                   </div>
@@ -529,7 +549,7 @@
                   <span class="text-warning">{{ $t('fingerprint.portConfigNote') }}</span>
                 </p>
 
-                <el-form :model="webPortsConfig" label-width="120px" v-loading="webPortsLoading" class="web-ports-form">
+                <el-form :model="webPortsConfig" label-width="120px" v-loading="webPortsLoading" :disabled="webPortsSaving" class="web-ports-form">
                   <el-divider content-position="left">{{ $t('fingerprint.webPorts') }}</el-divider>
 
                   <el-form-item :label="$t('fingerprint.httpPorts')">
@@ -575,7 +595,7 @@
         </el-tab-pane>
       </el-tabs>
       <div class="tabs-action-buttons">
-        <el-button type="warning" size="small" @click="showBatchValidateDialog">
+        <el-button type="primary" plain size="small" @click="showBatchValidateDialog">
           <el-icon>
             <Search />
           </el-icon>{{ $t('fingerprint.batchValidate') }}
@@ -583,15 +603,14 @@
       </div>
     </div>
 
-    <!-- 指纹详情对话框 -->
-    <el-dialog v-model="detailDialogVisible" :title="currentFingerprint.name || $t('fingerprint.fingerprintDetail')"
-      width="900px" top="5vh">
+    <AppDrawer v-model="detailDialogVisible" :title="currentFingerprint.name || $t('fingerprint.fingerprintDetail')"
+      size="900px" read-only>
       <el-descriptions :column="2" border size="small" style="margin-bottom: 15px">
         <el-descriptions-item :label="$t('fingerprint.appName')">{{ currentFingerprint.name }}</el-descriptions-item>
         <el-descriptions-item :label="$t('fingerprint.category')">{{ currentFingerprint.category
         }}</el-descriptions-item>
         <el-descriptions-item :label="$t('fingerprint.website')" :span="2">
-          <a v-if="currentFingerprint.website" :href="currentFingerprint.website" target="_blank"
+          <a v-if="currentFingerprint.website" :href="currentFingerprint.website" target="_blank" rel="noopener noreferrer"
             class="link-primary">{{
               currentFingerprint.website }}</a>
           <span v-else>-</span>
@@ -704,20 +723,19 @@
       <template #footer>
         <el-button @click="detailDialogVisible = false">{{ $t('common.close') }}</el-button>
       </template>
-    </el-dialog>
+    </AppDrawer>
 
-    <!-- 自定义指纹编辑对话框 -->
-    <el-dialog v-model="formDialogVisible"
+    <AppDrawer v-model="formDialogVisible"
       :title="fingerprintForm.id ? $t('fingerprint.editFingerprint') : $t('fingerprint.addFingerprintTitle')"
-      width="800px">
-      <el-form ref="fingerprintFormRef" :model="fingerprintForm" :rules="fingerprintRules" label-width="100px">
+      size="800px">
+      <el-form ref="fingerprintFormRef" :model="fingerprintForm" :rules="fingerprintRules" :label-position="locale === 'en-US' ? 'top' : 'right'" label-width="100px">
         <el-row :gutter="20">
-          <el-col :span="12">
+          <el-col :xs="24" :sm="12">
             <el-form-item :label="$t('fingerprint.appName')" prop="name">
               <el-input v-model="fingerprintForm.name" placeholder="WordPress" />
             </el-form-item>
           </el-col>
-          <el-col :span="12">
+          <el-col :xs="24" :sm="12">
             <el-form-item :label="$t('fingerprint.category')" prop="category">
               <el-select v-model="fingerprintForm.category" :placeholder="$t('common.pleaseSelect')" filterable
                 allow-create style="width: 100%">
@@ -727,22 +745,22 @@
           </el-col>
         </el-row>
         <el-row :gutter="20">
-          <el-col :span="12">
+          <el-col :xs="24" :sm="12">
             <el-form-item :label="$t('fingerprint.fingerprintType')">
               <el-radio-group v-model="fingerprintForm.type">
-                <el-radio label="passive">被动指纹</el-radio>
-                <el-radio label="active">主动指纹</el-radio>
+                <el-radio label="passive">{{ $t('fingerprint.passive') }}</el-radio>
+                <el-radio label="active">{{ $t('fingerprint.active') }}</el-radio>
               </el-radio-group>
             </el-form-item>
           </el-col>
-          <el-col :span="12">
-            <el-form-item label="启用">
+          <el-col :xs="24" :sm="12">
+            <el-form-item :label="$t('common.enable')">
               <el-switch v-model="fingerprintForm.enabled" />
             </el-form-item>
           </el-col>
         </el-row>
         <el-row :gutter="20">
-          <el-col :span="12">
+          <el-col :xs="24" :sm="12">
             <el-form-item :label="$t('fingerprint.website')">
               <el-input v-model="fingerprintForm.website" placeholder="https://example.com" />
             </el-form-item>
@@ -793,10 +811,10 @@
         <el-button @click="formDialogVisible = false">{{ $t('common.cancel') }}</el-button>
         <el-button type="primary" @click="handleSaveFingerprint">{{ $t('common.save') }}</el-button>
       </template>
-    </el-dialog>
+    </AppDrawer>
 
-    <!-- 导入指纹对话框（自定义指纹） -->
-    <el-dialog v-model="importDialogVisible" :title="$t('fingerprint.importCustomFingerprint')" width="700px">
+    <AppDrawer v-model="importDialogVisible" :title="$t('fingerprint.importCustomFingerprint')" size="700px"
+      :locked="importLoading">
       <el-alert type="info" :closable="false" style="margin-bottom: 15px">
         <template #title>{{ $t('fingerprint.supportMultiFormat') }}</template>
         <template #default>
@@ -815,7 +833,7 @@
       </el-alert>
 
       <el-upload ref="uploadRef" drag :auto-upload="false" :limit="500" accept=".json,.yml,.yaml"
-        :on-change="handleFileChange" multiple :show-file-list="false">
+        :on-change="handleFileChange" :disabled="importLoading" multiple :show-file-list="false">
         <el-icon class="el-icon--upload">
           <Upload />
         </el-icon>
@@ -828,7 +846,7 @@
       <div v-if="importFiles.length > 0" class="file-preview">
         <div class="preview-header">
           <span>{{ $t('fingerprint.selectedFile') }}: {{ importFiles.length }}</span>
-          <el-button type="danger" link size="small" @click="clearImportFile">{{ $t('common.delete') }}</el-button>
+          <el-button type="danger" link size="small" :disabled="importLoading" @click="clearImportFile">{{ $t('common.delete') }}</el-button>
         </div>
         <el-table :data="importFiles" max-height="200" size="small">
           <el-table-column prop="name" :label="$t('common.name')" show-overflow-tooltip />
@@ -837,37 +855,38 @@
           </el-table-column>
           <el-table-column :label="$t('fingerprint.operation')" width="80">
             <template #default="{ $index }">
-              <el-button type="danger" link size="small" @click="removeImportFile($index)">{{ $t('common.delete')
+              <el-button type="danger" link size="small" :disabled="importLoading" @click="removeImportFile($index)">{{ $t('common.delete')
               }}</el-button>
             </template>
           </el-table-column>
         </el-table>
       </div>
 
+      <InlineFeedback class="import-feedback" v-bind="importResults.custom" />
       <template #footer>
-        <el-button @click="importDialogVisible = false">{{ $t('common.cancel') }}</el-button>
+        <el-button :disabled="importLoading" @click="importDialogVisible = false">{{ $t('common.cancel') }}</el-button>
         <el-button type="primary" @click="handleImportFingerprints" :loading="importLoading"
           :disabled="importFiles.length === 0">
           {{ $t('fingerprint.import') }} ({{ importFiles.length }})
         </el-button>
       </template>
-    </el-dialog>
+    </AppDrawer>
 
-    <!-- 导入内置指纹对话框（Wappalyzer格式） -->
-    <el-dialog v-model="builtinImportDialogVisible" :title="$t('fingerprint.importBuiltinFingerprint')" width="600px">
+    <AppDrawer v-model="builtinImportDialogVisible" :title="$t('fingerprint.importBuiltinFingerprint')" size="600px"
+      :locked="builtinImportLoading">
       <el-alert type="info" :closable="false" style="margin-bottom: 15px">
         <template #title>{{ $t('fingerprint.wappalyzerDataFormat') }}</template>
         <template #default>
           <div style="font-size: 12px">
             {{ $t('fingerprint.wappalyzerDataTip') }}<br />
-            <a href="https://github.com/projectdiscovery/wappalyzergo/blob/main/fingerprints_data.json" target="_blank"
+            <a href="https://github.com/projectdiscovery/wappalyzergo/blob/main/fingerprints_data.json" target="_blank" rel="noopener noreferrer"
               class="link-primary">wappalyzergo GitHub</a>
           </div>
         </template>
       </el-alert>
 
       <el-upload ref="builtinUploadRef" drag :auto-upload="false" :limit="1" accept=".json"
-        :on-change="handleBuiltinFileChange" :on-exceed="handleExceed">
+        :on-change="handleBuiltinFileChange" :on-exceed="handleExceed" :disabled="builtinImportLoading">
         <el-icon class="el-icon--upload">
           <Upload />
         </el-icon>
@@ -880,22 +899,23 @@
       <div v-if="builtinImportContent" class="file-preview">
         <div class="preview-header">
           <span>{{ $t('fingerprint.selectedFile') }} ({{ builtinImportFileName }})</span>
-          <el-button type="danger" link size="small" @click="clearBuiltinImportFile">{{ $t('fingerprint.clear')
+          <el-button type="danger" link size="small" :disabled="builtinImportLoading" @click="clearBuiltinImportFile">{{ $t('fingerprint.clear')
           }}</el-button>
         </div>
         <pre class="preview-content">{{ builtinImportContent.substring(0, 500) }}{{ builtinImportContent.length > 500 ?
           '\n...' : '' }}</pre>
       </div>
 
+      <InlineFeedback class="import-feedback" v-bind="importResults.builtin" />
       <template #footer>
-        <el-button @click="builtinImportDialogVisible = false">{{ $t('common.cancel') }}</el-button>
+        <el-button :disabled="builtinImportLoading" @click="builtinImportDialogVisible = false">{{ $t('common.cancel') }}</el-button>
         <el-button type="primary" @click="handleImportBuiltinFingerprints" :loading="builtinImportLoading"
           :disabled="!builtinImportContent">{{ $t('fingerprint.import') }}</el-button>
       </template>
-    </el-dialog>
+    </AppDrawer>
 
     <!-- 指纹验证对话框 -->
-    <el-dialog v-model="validateDialogVisible" :title="$t('fingerprint.validateFingerprint')" width="600px">
+    <AppDrawer v-model="validateDialogVisible" :title="$t('fingerprint.validateFingerprint')" size="600px">
       <el-form label-width="80px">
         <el-form-item :label="$t('fingerprint.fingerprintName')">
           <el-input :value="validateFingerprint.name" disabled />
@@ -917,11 +937,11 @@
         <el-button type="primary" @click="handleValidateFingerprint" :loading="validateLoading"
           :disabled="!validateUrl">{{ $t('fingerprint.validate') }}</el-button>
       </template>
-    </el-dialog>
+    </AppDrawer>
 
     <!-- 批量验证对话框 -->
-    <el-dialog v-model="batchValidateDialogVisible" :title="$t('fingerprint.batchValidateFingerprint')" width="600px">
-      <el-form label-width="100px">
+    <AppDrawer v-model="batchValidateDialogVisible" :title="$t('fingerprint.batchValidateFingerprint')" size="600px">
+      <el-form :label-position="locale === 'en-US' ? 'top' : 'right'" label-width="100px">
         <el-form-item :label="$t('fingerprint.targetUrl')">
           <el-input v-model="batchValidateUrl" :placeholder="$t('fingerprint.targetUrlPlaceholder')" />
         </el-form-item>
@@ -935,56 +955,56 @@
         </el-form-item>
       </el-form>
       <el-alert type="info" :closable="false" show-icon style="margin-top: 10px;">
-        <template #title>提交后任务将在后台运行，可在页面顶部查看进度，完成后点击「查看结果」查看详情。</template>
+        <template #title>{{ $t('fingerprint.backgroundStatus') }}</template>
       </el-alert>
       <template #footer>
         <el-button @click="batchValidateDialogVisible = false">{{ $t('common.cancel') }}</el-button>
         <el-button type="primary" @click="handleBatchValidate" :loading="batchValidateLoading"
-          :disabled="!batchValidateUrl">开始验证</el-button>
+          :disabled="!batchValidateUrl">{{ $t('fingerprint.startValidate') }}</el-button>
       </template>
-    </el-dialog>
+    </AppDrawer>
 
     <!-- 批量验证结果对话框 -->
-    <el-dialog v-model="batchResultDialogVisible" title="批量验证结果" width="800px">
+    <AppDrawer v-model="batchResultDialogVisible" :title="$t('fingerprint.resultsTitle')" size="800px" read-only>
       <div v-if="batchValidateResult" class="batch-validate-result">
-        <div class="result-header" style="margin-bottom: 15px;">
+        <div v-if="persistentTask?.status === 'completed'" class="result-header" style="margin-bottom: 15px;">
           <el-tag type="success" size="large">
-            匹配 {{ batchValidateResult.matchedCount }} 个指纹
+            {{ $t('fingerprint.matchedCount', { count: batchValidateResult.matchedCount }) }}
           </el-tag>
           <el-tag v-if="batchValidateResult.totalScanned" type="info" size="large" style="margin-left: 8px;">
-            共检测 {{ batchValidateResult.totalScanned }} 个
+            {{ $t('fingerprint.totalScanned', { count: batchValidateResult.totalScanned }) }}
           </el-tag>
         </div>
+        <p v-else role="status">{{ batchStatusTitle }} · {{ t('fingerprint.batchCountUnconfirmed') }}</p>
         <div v-if="batchValidateResult.matched && batchValidateResult.matched.length > 0" class="matched-list">
           <el-table :data="batchValidateResult.matched" stripe max-height="400">
-            <el-table-column prop="name" label="指纹名称" width="200" />
-            <el-table-column prop="source" label="类型" width="130">
+            <el-table-column prop="name" :label="$t('common.name')" width="200" />
+            <el-table-column prop="source" :label="$t('fingerprint.type')" width="130">
               <template #default="{ row }">
                 <el-tag size="small" :type="row.isBuiltin ? 'primary' : (row.isActive ? 'danger' : 'warning')">
-                  {{ row.isBuiltin ? '内置' : (row.isActive ? '主动' : '自定义') }}
+                  {{ row.isBuiltin ? $t('poc.builtin') : (row.isActive ? $t('fingerprint.active') : $t('poc.custom')) }}
                 </el-tag>
               </template>
             </el-table-column>
-            <el-table-column prop="matchedConditions" label="匹配规则" min-width="300">
+            <el-table-column prop="matchedConditions" :label="$t('fingerprint.matchRules')" min-width="300">
               <template #default="{ row }">
                 <span style="color: #f56c6c;">{{ row.matchedConditions || '-' }}</span>
               </template>
             </el-table-column>
           </el-table>
         </div>
-        <div v-else>
-          <el-empty description="未匹配到任何指纹" :image-size="80" />
+        <div v-else-if="persistentTask?.status === 'completed'">
+          <el-empty :description="$t('fingerprint.noMatches')" :image-size="80" />
         </div>
       </div>
       <template #footer>
-        <el-button @click="batchResultDialogVisible = false">关闭</el-button>
+        <el-button @click="batchResultDialogVisible = false">{{ $t('common.close') }}</el-button>
       </template>
-    </el-dialog>
+    </AppDrawer>
 
-    <!-- HTTP服务映射编辑对话框 -->
-    <el-dialog v-model="httpServiceMappingDialogVisible"
+    <AppDrawer v-model="httpServiceMappingDialogVisible"
       :title="httpServiceMappingForm.id ? $t('fingerprint.editMapping') : $t('fingerprint.addMappingTitle')"
-      width="500px">
+      size="500px">
       <el-form ref="httpServiceMappingFormRef" :model="httpServiceMappingForm" :rules="httpServiceMappingRules"
         label-width="100px">
         <el-form-item :label="$t('fingerprint.serviceName')" prop="serviceName">
@@ -1009,10 +1029,10 @@
         <el-button @click="httpServiceMappingDialogVisible = false">{{ $t('common.cancel') }}</el-button>
         <el-button type="primary" @click="handleSaveHttpServiceMapping">{{ $t('common.save') }}</el-button>
       </template>
-    </el-dialog>
+    </AppDrawer>
 
     <!-- 匹配现有资产对话框 -->
-    <el-dialog v-model="matchAssetsDialogVisible" :title="$t('fingerprint.matchExistingAssets')" width="900px">
+    <AppDrawer v-model="matchAssetsDialogVisible" :title="$t('fingerprint.matchExistingAssets')" size="900px">
       <el-descriptions :column="2" border size="small" style="margin-bottom: 15px">
         <el-descriptions-item :label="$t('fingerprint.fingerprintName')">{{ matchAssetsFingerprint.name
         }}</el-descriptions-item>
@@ -1030,7 +1050,7 @@
           </template>
           <template #default>
             <div class="hint-secondary" style="margin-top: 5px">
-              匹配依据：资产的 Title、Header、Body、IconHash 等字段
+              {{ $t('fingerprint.matchFields') }}
             </div>
           </template>
         </el-alert>
@@ -1071,11 +1091,11 @@
           {{ $t('fingerprint.startValidate') }}
         </el-button>
       </template>
-    </el-dialog>
+    </AppDrawer>
 
     <!-- 主动指纹详情对话框 -->
-    <el-dialog v-model="activeFingerprintDetailDialogVisible"
-      :title="currentActiveFingerprint.name || $t('fingerprint.activeFingerprintDetail')" width="800px">
+    <AppDrawer v-model="activeFingerprintDetailDialogVisible"
+      :title="currentActiveFingerprint.name || $t('fingerprint.activeFingerprintDetail')" size="800px" read-only>
       <el-descriptions :column="2" border size="small" style="margin-bottom: 15px">
         <el-descriptions-item :label="$t('fingerprint.appName')">{{ currentActiveFingerprint.name
         }}</el-descriptions-item>
@@ -1136,12 +1156,12 @@
       <template #footer>
         <el-button @click="activeFingerprintDetailDialogVisible = false">{{ $t('common.close') }}</el-button>
       </template>
-    </el-dialog>
+    </AppDrawer>
 
     <!-- 主动指纹编辑对话框 -->
-    <el-dialog v-model="activeFingerprintFormDialogVisible"
+    <AppDrawer v-model="activeFingerprintFormDialogVisible"
       :title="activeFingerprintForm.id ? $t('fingerprint.editActiveFingerprint') : $t('fingerprint.addActiveFingerprint')"
-      width="800px">
+      size="800px">
       <el-form ref="activeFingerprintFormRef" :model="activeFingerprintForm" :rules="activeFingerprintRules"
         label-width="100px">
         <el-form-item :label="$t('fingerprint.appName')" prop="name">
@@ -1217,12 +1237,12 @@
         <el-button @click="activeFingerprintFormDialogVisible = false">{{ $t('common.cancel') }}</el-button>
         <el-button type="primary" @click="handleSaveActiveFingerprint">{{ $t('common.save') }}</el-button>
       </template>
-    </el-dialog>
+    </AppDrawer>
 
     <!-- 关联被动指纹编辑对话框 -->
-    <el-dialog v-model="relatedPassiveDialogVisible"
+    <AppDrawer v-model="relatedPassiveDialogVisible"
       :title="relatedPassiveForm.id ? $t('fingerprint.editPassiveFingerprint') : $t('fingerprint.addPassiveFingerprintTitle')"
-      width="600px" append-to-body>
+      size="600px" append-to-body>
       <el-form ref="relatedPassiveFormRef" :model="relatedPassiveForm" :rules="relatedPassiveRules" label-width="100px">
         <el-form-item :label="$t('fingerprint.appName')">
           <el-input :value="relatedPassiveForm.name" disabled />
@@ -1243,10 +1263,10 @@
         <el-button @click="relatedPassiveDialogVisible = false">{{ $t('common.cancel') }}</el-button>
         <el-button type="primary" @click="handleSaveRelatedPassive">{{ $t('common.save') }}</el-button>
       </template>
-    </el-dialog>
+    </AppDrawer>
 
     <!-- 主动指纹导入对话框 -->
-    <el-dialog v-model="activeImportDialogVisible" :title="$t('fingerprint.importActiveFingerprint')" width="700px">
+    <AppDrawer v-model="activeImportDialogVisible" :title="$t('fingerprint.importActiveFingerprint')" size="700px" :locked="activeImportLoading">
       <el-alert type="info" :closable="false" style="margin-bottom: 15px">
         <template #default>
           <div style="font-size: 12px">
@@ -1282,16 +1302,16 @@ SpringBoot-Actuator:
       </div>
 
       <template #footer>
-        <el-button @click="activeImportDialogVisible = false">{{ $t('common.cancel') }}</el-button>
+        <el-button :disabled="activeImportLoading" @click="activeImportDialogVisible = false">{{ $t('common.cancel') }}</el-button>
         <el-button type="primary" @click="handleImportActiveFingerprints" :loading="activeImportLoading"
           :disabled="!activeImportContent">{{ $t('fingerprint.import') }}</el-button>
       </template>
-    </el-dialog>
+    </AppDrawer>
 
     <!-- HTTP服务映射导入对话框 -->
-    <el-dialog v-model="httpServiceImportDialogVisible" :title="$t('fingerprint.importHttpServiceConfig')"
-      width="700px">
-      <el-alert type="info" :closable="false" style="margin-bottom: 15px">
+    <AppDrawer v-model="httpServiceImportDialogVisible" :title="$t('fingerprint.importHttpServiceConfig')"
+      size="700px" :locked="httpServiceImportLoading">
+      <el-alert type="warning" :closable="false" style="margin-bottom: 15px">
         <template #default>
           <div>{{ $t('fingerprint.httpServiceImportTip') }}</div>
         </template>
@@ -1300,7 +1320,7 @@ SpringBoot-Actuator:
       <el-upload ref="httpServiceUploadRef" :auto-upload="false" :show-file-list="false" accept=".txt"
         :on-change="handleHttpServiceFileChange">
         <template #trigger>
-          <el-button type="primary">{{ $t('fingerprint.selectFile') }}</el-button>
+          <span class="el-button el-button--primary"><span>{{ $t('fingerprint.selectFile') }}</span></span>
         </template>
         <span class="text-muted" style="margin-left: 10px">{{ httpServiceImportFileName ||
           $t('fingerprint.noFileSelected')
@@ -1311,15 +1331,15 @@ SpringBoot-Actuator:
         :placeholder="$t('fingerprint.httpServiceImportPlaceholder')" style="margin-top: 15px" />
 
       <template #footer>
-        <el-button @click="httpServiceImportDialogVisible = false">{{ $t('common.cancel') }}</el-button>
+        <el-button :disabled="httpServiceImportLoading" @click="httpServiceImportDialogVisible = false">{{ $t('common.cancel') }}</el-button>
         <el-button type="primary" @click="handleImportHttpService" :loading="httpServiceImportLoading"
           :disabled="!httpServiceImportContent">{{ $t('fingerprint.import') }}</el-button>
       </template>
-    </el-dialog>
+    </AppDrawer>
 
     <!-- 主动指纹验证对话框 -->
-    <el-dialog v-model="activeValidateDialogVisible" :title="$t('fingerprint.validateActiveFingerprint')" width="800px">
-      <el-form label-width="100px">
+    <AppDrawer v-model="activeValidateDialogVisible" :title="$t('fingerprint.validateActiveFingerprint')" size="800px">
+      <el-form :label-position="locale === 'en-US' ? 'top' : 'right'" label-width="100px">
         <el-form-item :label="$t('fingerprint.fingerprintName')">
           <el-input :value="activeValidateFingerprint.name" disabled />
         </el-form-item>
@@ -1376,21 +1396,37 @@ SpringBoot-Actuator:
         <el-button type="primary" @click="handleActiveValidateFingerprint" :loading="activeValidateLoading"
           :disabled="!activeValidateUrl">{{ $t('fingerprint.validate') }}</el-button>
       </template>
-    </el-dialog>
+    </AppDrawer>
   </div>
 </template>
 
 <script setup>
+import AppDrawer from '@/components/common/AppDrawer.vue'
+import { useActionFeedback } from '@/composables/useActionFeedback'
+import ActionMark from '@/components/common/ActionMark.vue'
+import { useSaveStatus } from '@/composables/useSaveStatus'
+import InlineFeedback from '@/components/common/InlineFeedback.vue'
+import { useCopyFeedback } from '@/composables/useCopyFeedback'
+import { sessionCache } from '@/utils/sessionPrivacy'
+import { customFingerprintYaml } from '@/utils/customFingerprintExport'
+import { fingerprintImportReceipt } from '@/utils/fingerprintImportReceipt'
+import { vFitTable } from '@/directives/fitTable'
+import ReadFailure from '@/components/common/ReadFailure.vue'
+import { useTableRead, useReadState, readConfig, successfulResponse } from '@/composables/useReadState'
+import { usePageRefresh } from '@/composables/usePageRefresh'
 import { ref, reactive, onMounted, onUnmounted, computed, watch } from 'vue'
 import DOMPurify from 'dompurify'
 import { useRoute, useRouter } from 'vue-router'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessageBox } from 'element-plus'
+import { clearFeedback, feedback } from '@/utils/feedback'
 import { Plus, Refresh, ArrowDown, Delete, Upload, Search, Download, Operation, Loading, Check, CircleCheck, CircleClose, VideoPause, Close } from '@element-plus/icons-vue'
 import { useI18n } from 'vue-i18n'
 import { getFingerprintList, saveFingerprint, deleteFingerprint, getFingerprintCategories, syncFingerprints, updateFingerprintEnabled, batchUpdateFingerprintEnabled, importFingerprints, clearCustomFingerprints, validateFingerprint as validateFingerprintApi, batchValidateFingerprints, getFingerprintBatchProgress, getFingerprintBatchResult, stopFingerprintBatchValidate, matchFingerprintAssets, getHttpServiceMappingList, saveHttpServiceMapping, deleteHttpServiceMapping, getHttpServiceConfig, saveHttpServiceConfig, exportHttpServiceConfig, importHttpServiceConfig, getActiveFingerprintList, saveActiveFingerprint, deleteActiveFingerprint, importActiveFingerprints, exportActiveFingerprints, clearActiveFingerprints, validateActiveFingerprint } from '@/api/fingerprint'
 import { saveAs } from 'file-saver'
 
-const { t } = useI18n()
+const clipboard = useCopyFeedback({ legacy: true })
+const actions = useActionFeedback()
+const { t, locale } = useI18n()
 const route = useRoute()
 const router = useRouter()
 
@@ -1417,7 +1453,6 @@ const batchEnabledLoading = ref(false)
 
 // 内置指纹
 const builtinFingerprints = ref([])
-const builtinLoading = ref(false)
 const builtinFilter = reactive({
   category: '',
   keyword: ''
@@ -1430,7 +1465,6 @@ const builtinPagination = reactive({
 
 // 自定义指纹
 const customFingerprints = ref([])
-const customLoading = ref(false)
 const customFilter = reactive({
   category: '',
   keyword: '',
@@ -1459,6 +1493,9 @@ const builtinImportContent = ref('')
 const builtinImportFileName = ref('')
 const builtinImportLoading = ref(false)
 const builtinUploadRef = ref()
+const importResults = reactive({ builtin: null, custom: null })
+watch([importDialogVisible, () => importFiles.value.length], () => { importResults.custom = null }, { flush: 'sync' })
+watch([builtinImportDialogVisible, builtinImportContent], () => { importResults.builtin = null }, { flush: 'sync' })
 
 // 导出
 const exportLoading = ref(false)
@@ -1482,10 +1519,20 @@ const batchTaskId = ref(null)
 const batchProgress = reactive({ total: 0, completed: 0, matched: 0 })
 const batchTaskStatus = ref('')
 let batchPollTimer = null
-const FINGERPRINT_BATCH_STORAGE_KEY = 'cscan_fingerprint_batch_task'
+const batchCache = sessionCache('fingerprint')
 
 // 常驻任务状态（页面顶部进度条）
 const persistentTask = ref(null)
+const batchStatusTitle = computed(() => {
+  switch (persistentTask.value?.status) {
+    case 'running': return t('fingerprint.batchRunning')
+    case 'completed': return t('fingerprint.batchComplete')
+    case 'failed': return t('fingerprint.batchFailed')
+    case 'stopping': return t('fingerprint.batchStopping')
+    case 'stopped': return t('fingerprint.batchStopped')
+    default: return t('fingerprint.batchUnconfirmed')
+  }
+})
 
 // 匹配现有资产对话框
 const matchAssetsDialogVisible = ref(false)
@@ -1522,7 +1569,7 @@ const fingerprintRules = {
 // HTTP服务映射
 const httpServiceSubTab = ref('serviceMapping') // 子tab: serviceMapping, webPorts
 const httpServiceMappings = ref([])
-const httpServiceLoading = ref(false)
+const httpServiceAllData = ref([])
 const httpServiceFilter = reactive({
   isHttp: null,
   keyword: ''
@@ -1553,7 +1600,6 @@ const httpServiceMappingRules = {
 }
 
 // Web端口配置
-const webPortsLoading = ref(false)
 const webPortsSaving = ref(false)
 const webPortsConfig = reactive({
   httpPortsText: '',
@@ -1562,11 +1608,18 @@ const webPortsConfig = reactive({
   description: ''
 })
 
+const { status: portStatus, confirm: portsSaved, reset: resetPortStatus, error: portError } =
+  useSaveStatus(webPortsConfig, webPortsSaving)
+
 // HTTP服务映射导入导出
 const httpServiceImportDialogVisible = ref(false)
 const httpServiceImportContent = ref('')
 const httpServiceImportFileName = ref('')
 const httpServiceImportLoading = ref(false)
+let httpImportRevision = 0
+watch([httpServiceImportDialogVisible, httpServiceImportContent, activeTab], () => {
+  httpImportRevision++
+}, { flush: 'sync' })
 const httpServiceUploadRef = ref()
 
 // 默认端口配置
@@ -1595,7 +1648,6 @@ const defaultNonHttpPorts = [
 
 // 主动扫描指纹
 const activeFingerprints = ref([])
-const activeFingerprintLoading = ref(false)
 const activeFingerprintFilter = reactive({
   keyword: '',
   enabled: null
@@ -1661,6 +1713,13 @@ const relatedPassiveRules = {
   rule: [{ required: true, message: '请输入匹配规则', trigger: 'blur' }]
 }
 
+const { loading: builtinLoading, failed: builtinFailed, load: builtinRead } = useTableRead(builtinFingerprints, builtinPagination)
+const { loading: customLoading, ready: customReady, failed: customFailed, load: customRead } = useTableRead(customFingerprints, customPagination)
+let appliedCustomQuery
+const { loading: activeFingerprintLoading, failed: activeFingerprintFailed, load: activeFingerprintRead } = useTableRead(activeFingerprints, activeFingerprintPagination)
+const { loading: httpServiceLoading, failed: httpServiceFailed, load: httpServiceRead } = useTableRead(httpServiceAllData)
+const { loading: webPortsLoading, failed: webPortsFailed, ready: webPortsReady, run: webPortsRead } = useReadState()
+
 onMounted(() => {
   // 如果URL没有tab参数，添加默认的tab参数
   if (!route.query.tab) {
@@ -1674,6 +1733,8 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  httpImportRevision++
+  importFiles.value = []
   if (batchPollTimer) {
     clearInterval(batchPollTimer)
     batchPollTimer = null
@@ -1683,15 +1744,20 @@ onUnmounted(() => {
 function handleTabChange(tab) {
   // Tab切换时更新URL
   router.replace({ query: { ...route.query, tab: tab } })
+  loadTab(tab)
+}
 
-  if (tab === 'builtin' && builtinFingerprints.value.length === 0) {
-    loadBuiltinFingerprints()
-  } else if (tab === 'custom' && customFingerprints.value.length === 0) {
-    loadCustomFingerprints()
-  } else if (tab === 'activeFingerprint' && activeFingerprints.value.length === 0) {
-    loadActiveFingerprints()
-  } else if (tab === 'httpServiceMapping' && httpServiceMappings.value.length === 0) {
-    loadHttpServiceMappings()
+usePageRefresh(() => Promise.all([loadCategories(), loadTab(activeTab.value, true)]))
+
+function loadTab(tab, force = false) {
+  if (tab === 'builtin' && (force || !builtinFingerprints.value.length)) {
+    return loadBuiltinFingerprints()
+  } else if (tab === 'custom' && (force || !customFingerprints.value.length)) {
+    return loadCustomFingerprints()
+  } else if (tab === 'activeFingerprint' && (force || !activeFingerprints.value.length)) {
+    return loadActiveFingerprints()
+  } else if (tab === 'httpServiceMapping' && (force || !httpServiceMappings.value.length)) {
+    return loadHttpServiceMappings()
   }
 }
 
@@ -1707,48 +1773,32 @@ async function loadCategories() {
   }
 }
 
-async function loadBuiltinFingerprints() {
-  builtinLoading.value = true
-  try {
-    const res = await getFingerprintList({
-      category: builtinFilter.category,
-      keyword: builtinFilter.keyword,
-      isBuiltin: true,
-      page: builtinPagination.page,
-      pageSize: builtinPagination.pageSize
-    })
-    if (res.code === 0) {
-      builtinFingerprints.value = res.list || []
-      builtinPagination.total = res.total
-    }
-  } finally {
-    builtinLoading.value = false
-  }
+function loadBuiltinFingerprints() {
+  return builtinRead(() => getFingerprintList({
+    category: builtinFilter.category,
+    keyword: builtinFilter.keyword,
+    isBuiltin: true,
+    page: builtinPagination.page,
+    pageSize: builtinPagination.pageSize
+  }))
 }
 
-async function loadCustomFingerprints() {
-  customLoading.value = true
-  try {
-    const params = {
-      isBuiltin: false,
-      category: customFilter.category,
-      keyword: customFilter.keyword,
-      page: customPagination.page,
-      pageSize: customPagination.pageSize
-    }
-    // 添加状态筛选
-    if (customFilter.enabled !== null && customFilter.enabled !== '') {
-      params.enabled = customFilter.enabled
-    }
-
-    const res = await getFingerprintList(params)
-    if (res.code === 0) {
-      customFingerprints.value = res.list || []
-      customPagination.total = res.total
-    }
-  } finally {
-    customLoading.value = false
+function loadCustomFingerprints() {
+  const params = {
+    isBuiltin: false,
+    category: customFilter.category,
+    keyword: customFilter.keyword,
+    page: customPagination.page,
+    pageSize: customPagination.pageSize
   }
+  // 添加状态筛选
+  if (customFilter.enabled !== null && customFilter.enabled !== '') {
+    params.enabled = customFilter.enabled
+  }
+
+  return customRead(() => getFingerprintList(params), () => {
+    appliedCustomQuery = params
+  })
 }
 
 function resetCustomFilter() {
@@ -1762,12 +1812,12 @@ function resetCustomFilter() {
 // 批量更新启用状态
 async function handleBatchEnabledCommand(command) {
   const enabled = command === 'enableAll'
-  const action = enabled ? '启用' : '禁用'
+  const action = t(enabled ? 'common.enable' : 'common.disable')
 
   try {
     await ElMessageBox.confirm(
-      `确定要${action}全部自定义指纹吗？`,
-      '批量操作',
+      t('fingerprint.confirmUpdateAll', { action }),
+      t('fingerprint.batchOperation'),
       { type: 'warning' }
     )
   } catch {
@@ -1782,14 +1832,14 @@ async function handleBatchEnabledCommand(command) {
       enabled: enabled
     })
     if (res.code === 0) {
-      ElMessage.success(res.msg)
+      feedback.success(res.msg || t('common.operationSuccess'))
       loadCustomFingerprints()
       loadCategories()
     } else {
-      ElMessage.error(res.msg)
+      feedback.error(res.msg || t('common.operationFailed'))
     }
   } catch (err) {
-    ElMessage.error(t('common.operationFailed') + ': ' + (err.message || t('common.error')))
+    feedback.error(t('common.operationFailed'))
   } finally {
     batchEnabledLoading.value = false
   }
@@ -1805,13 +1855,13 @@ function showImportDialog() {
 }
 
 // 处理文件选择（批量）
-function handleFileChange(file) {
+async function handleFileChange(file) {
   if (!file || !file.raw) return
 
   // 检查文件类型
   const fileName = file.name.toLowerCase()
   if (!fileName.endsWith('.json') && !fileName.endsWith('.yml') && !fileName.endsWith('.yaml')) {
-    ElMessage.warning(`文件 ${file.name} 不是支持的格式，已跳过`)
+    feedback.warning(t('feedback.unsupportedFile', { name: file.name }))
     return
   }
 
@@ -1820,24 +1870,29 @@ function handleFileChange(file) {
     return
   }
 
-  // 读取文件内容
-  const reader = new FileReader()
-  reader.onload = (e) => {
-    let content = e.target.result
-    // 去除BOM头
-    if (content.charCodeAt(0) === 0xFEFF) {
-      content = content.slice(1)
-    }
-    importFiles.value.push({
-      name: file.name,
-      size: file.size,
-      content: content
-    })
+  // readAsText 会把无效字节替换成 U+FFFD，用户确认之前就已丢失原文。
+  const selection = importFiles.value
+  const current = () => importDialogVisible.value && selection === importFiles.value && !importLoading.value
+  let bytes
+  try {
+    bytes = await file.raw.arrayBuffer()
+  } catch {
+    if (current()) feedback.error(t('common.operationFailed'))
+    return
   }
-  reader.onerror = () => {
-    ElMessage.error(`文件 ${file.name} 读取失败`)
+  if (!current() || selection.some(entry => entry.name === file.name)) return
+  let content
+  try {
+    content = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+  } catch {
+    feedback.error(t('fingerprint.fileEncodingError'))
+    return
   }
-  reader.readAsText(file.raw, 'UTF-8')
+  if (content.includes('\0')) {
+    feedback.error(t('fingerprint.fileEncodingError'))
+    return
+  }
+  selection.push({ name: file.name, size: file.size, content })
 }
 
 // 移除单个导入文件
@@ -1861,66 +1916,51 @@ function formatFileSize(bytes) {
 }
 
 // 导入指纹（批量）
-async function handleImportFingerprints() {
-  if (importFiles.value.length === 0) {
-    ElMessage.warning(t('fingerprint.selectFile'))
+function handleImportFingerprints() {
+  const files = importFiles.value.map(({ content }) => ({ content, format: 'auto' }))
+  return submitFingerprintFiles(files, importLoading, importDialogVisible, loadCustomFingerprints)
+}
+
+async function submitFingerprintFiles(files, loading, visible, reload) {
+  if (loading.value) return
+  if (!files.length) {
+    feedback.warning(t('fingerprint.selectFile'))
     return
   }
 
-  importLoading.value = true
-  let totalImported = 0
-  let totalSkipped = 0
-  let failedFiles = []
+  loading.value = true
+  const replies = []
+  const kind = files[0].isBuiltin ? 'builtin' : 'custom'
+  importResults[kind] = null
 
   try {
     // 逐个文件导入
-    for (const file of importFiles.value) {
+    for (const file of files) {
       try {
-        const res = await importFingerprints({
-          content: file.content,
-          format: 'auto'
-        })
-
-        if (res.code === 0) {
-          totalImported += res.imported || 0
-          totalSkipped += res.skipped || 0
-        } else {
-          failedFiles.push(file.name + ': ' + (res.msg || '导入失败'))
-        }
-      } catch (err) {
-        failedFiles.push(file.name + ': ' + (err.message || '请求失败'))
+        replies.push(await importFingerprints(file))
+      } catch {
+        replies.push(null)
       }
     }
 
-    importDialogVisible.value = false
-
-    // 显示导入结果
-    let resultHtml = `<div style="text-align: center; font-size: 14px;">
-      <p style="margin-bottom: 10px;">批量导入完成</p>
-      <p><strong class="text-success" style="font-size: 20px;">${totalImported}</strong> 个指纹导入成功</p>
-      <p><strong class="text-muted" style="font-size: 20px;">${totalSkipped}</strong> 个指纹已跳过</p>`
-
-    if (failedFiles.length > 0) {
-      resultHtml += `<p class="text-danger" style="margin-top: 10px;">失败文件：</p>
-        <div style="text-align: left; font-size: 12px; max-height: 100px; overflow-y: auto;">
-          ${failedFiles.map(f => `<div>${f}</div>`).join('')}
-        </div>`
+    const receipt = fingerprintImportReceipt(replies)
+    const message = [
+      t('fingerprint.' + receipt.key, receipt),
+      ...receipt.issues.map(index => t('fingerprint.fileCheck', { index }))
+    ].join('\n')
+    if (receipt.issues.length) {
+      importResults[kind] = { message, type: receipt.imported ? 'warning' : 'error' }
+    } else {
+      visible.value = false
+      if (receipt.imported) feedback.success(message)
+      else feedback.info(message)
     }
-    resultHtml += '</div>'
-
-    ElMessageBox.alert(DOMPurify.sanitize(resultHtml), '导入结果', {
-      dangerouslyUseHTMLString: true,
-      confirmButtonText: '确定',
-      type: failedFiles.length > 0 ? 'warning' : 'success'
-    })
-
-    loadCustomFingerprints()
+    reload()
     loadCategories()
-  } catch (err) {
-    console.error('Import error:', err)
-    ElMessage.error(t('fingerprint.importFailed') + ': ' + (err.message || t('common.error')))
+  } catch {
+    feedback.error(t('fingerprint.importFailed'))
   } finally {
-    importLoading.value = false
+    loading.value = false
   }
 }
 
@@ -1936,7 +1976,7 @@ function showBuiltinImportDialog() {
 
 // 处理文件超出限制
 function handleExceed() {
-  ElMessage.warning(t('fingerprint.fileLimitExceeded'))
+  feedback.warning(t('fingerprint.fileLimitExceeded'))
 }
 
 // 处理内置指纹文件选择
@@ -1954,7 +1994,7 @@ function handleBuiltinFileChange(file) {
     builtinImportFileName.value = file.name
   }
   reader.onerror = () => {
-    ElMessage.error(t('common.operationFailed'))
+    feedback.error(t('common.operationFailed'))
   }
   reader.readAsText(file.raw, 'UTF-8')
 }
@@ -1969,48 +2009,10 @@ function clearBuiltinImportFile() {
 }
 
 // 导入内置指纹（Wappalyzer格式）
-async function handleImportBuiltinFingerprints() {
-  if (!builtinImportContent.value.trim()) {
-    ElMessage.warning(t('fingerprint.selectFile'))
-    return
-  }
-
-  builtinImportLoading.value = true
-  try {
-    const res = await importFingerprints({
-      content: builtinImportContent.value,
-      format: 'wappalyzer',
-      isBuiltin: true
-    })
-
-    if (res.code === 0) {
-      builtinImportDialogVisible.value = false
-      ElMessageBox.alert(
-        DOMPurify.sanitize(`<div style="text-align: center; font-size: 14px;">
-          <p style="margin-bottom: 10px;">导入完成</p>
-          <p><strong class="text-success" style="font-size: 20px;">${res.imported || 0}</strong> 个指纹导入成功</p>
-          <p><strong class="text-muted" style="font-size: 20px;">${res.skipped || 0}</strong> 个指纹已跳过</p>
-        </div>`),
-        '导入结果',
-        {
-          dangerouslyUseHTMLString: true,
-          confirmButtonText: '确定',
-          type: 'success'
-        }
-      )
-      loadBuiltinFingerprints()
-      loadCategories()
-    } else {
-      ElMessageBox.alert(res.msg || '导入失败', '导入错误', {
-        type: 'error',
-        confirmButtonText: '确定'
-      })
-    }
-  } catch (err) {
-    ElMessage.error(t('fingerprint.importFailed') + ': ' + (err.message || t('common.error')))
-  } finally {
-    builtinImportLoading.value = false
-  }
+function handleImportBuiltinFingerprints() {
+  const content = builtinImportContent.value
+  const files = content.trim() ? [{ content, format: 'wappalyzer', isBuiltin: true }] : []
+  return submitFingerprintFiles(files, builtinImportLoading, builtinImportDialogVisible, loadBuiltinFingerprints)
 }
 
 // 截断规则显示
@@ -2031,29 +2033,48 @@ async function handleSyncCommand(command) {
   syncLoading.value = true
   try {
     const res = await syncFingerprints({ force: command === 'force' })
-    if (res.code === 0) {
-      ElMessage.success(res.msg)
+    if (successfulResponse(res)) {
+      feedback.info(t('fingerprint.syncRequestReceived'))
       setTimeout(() => {
         loadCategories()
         loadBuiltinFingerprints()
       }, 3000)
     } else {
-      ElMessage.error(res.msg)
+      feedback.error(t('common.operationFailed'))
     }
   } finally {
     syncLoading.value = false
   }
 }
 
-async function handleToggleEnabled(row) {
+const updating = reactive(new Set())
+
+function handleToggleEnabled(row) {
+  return updateRowStatus(row, () => updateFingerprintEnabled({ id: row.id, enabled: row.enabled }))
+}
+
+async function updateRowStatus(row, save) {
+  if (updating.has(row)) return
+  const operation = 'fingerprint-status-' + row.id
+  actions.reset(row)
+  updating.add(row)
   try {
-    const res = await updateFingerprintEnabled({ id: row.id, enabled: row.enabled })
-    if (res.code !== 0) {
+    const res = await save()
+    if (successfulResponse(res)) {
+      clearFeedback(operation)
+      actions.done(row, t('common.statusUpdateSuccess'))
+    } else {
       row.enabled = !row.enabled
-      ElMessage.error(res.msg)
+      feedback.error(t('feedback.statusFailed'), operation)
     }
-  } catch {
+  } catch (error) {
     row.enabled = !row.enabled
+    // Transport errors are already announced by the request interceptor.
+    if (!error?.config && !error?.sessionExpiredHandled && error?.code !== 401) {
+      feedback.error(t('feedback.statusFailed'), operation)
+    }
+  } finally {
+    updating.delete(row)
   }
 }
 
@@ -2108,20 +2129,29 @@ async function handleSaveFingerprint() {
   }
   const res = await saveFingerprint(fingerprintForm)
   if (res.code === 0) {
-    ElMessage.success(t('fingerprint.saveSuccess'))
+    feedback.success(t('fingerprint.saveSuccess'), 'fingerprint-save')
     formDialogVisible.value = false
     loadCustomFingerprints()
   } else {
-    ElMessage.error(res.msg)
+    feedback.error(res.msg || t('common.operationFailed'), 'fingerprint-save')
   }
 }
 
 async function handleDeleteFingerprint(row) {
-  await ElMessageBox.confirm('确定删除该指纹吗？', '提示', { type: 'warning' })
-  const res = await deleteFingerprint({ id: row.id })
-  if (res.code === 0) {
-    ElMessage.success(t('fingerprint.deleteSuccess'))
+  await ElMessageBox.confirm(t('fingerprint.confirmDelete'), t('common.tip'), { type: 'warning' })
+  let res
+  try {
+    res = await deleteFingerprint({ id: row.id })
+  } catch (error) {
+    // Axios failures with request config already have a localized interceptor notice.
+    if (!error?.config && !error?.sessionExpiredHandled && error?.code !== 401) feedback.error(t('common.deleteUnconfirmed'))
+    return
+  }
+  if (successfulResponse(res)) {
+    feedback.success(t('fingerprint.deleteSuccess'))
     loadCustomFingerprints()
+  } else {
+    feedback.error(t(res?.code === 403 || res?.data?.code === 403 ? 'error.forbidden' : 'common.deleteFailed'))
   }
 }
 
@@ -2129,23 +2159,23 @@ async function handleDeleteFingerprint(row) {
 async function handleClearCustomFingerprints() {
   try {
     await ElMessageBox.confirm(
-      '确定要清空所有自定义指纹吗？此操作不可恢复！',
-      '警告',
+      t('fingerprint.confirmClear'),
+      t('common.warning'),
       {
         type: 'warning',
-        confirmButtonText: '确定清空',
-        cancelButtonText: '取消',
+        confirmButtonText: t('poc.confirmClearBtn'),
+        cancelButtonText: t('common.cancel'),
         confirmButtonClass: 'el-button--danger'
       }
     )
 
     const res = await clearCustomFingerprints({ clearAll: true })
     if (res.code === 0) {
-      ElMessage.success(`已清空 ${res.deleted || 0} 个自定义指纹`)
+      feedback.success(t('fingerprint.clearedCount', { count: res.deleted || 0 }))
       loadCustomFingerprints()
       loadCategories()
     } else {
-      ElMessage.error(res.msg || '清空失败')
+      feedback.error(res.msg || t('fingerprint.clearFailed'))
     }
   } catch {
     // 用户取消
@@ -2154,54 +2184,28 @@ async function handleClearCustomFingerprints() {
 
 // 导出自定义指纹（导出为单个yml文件）
 async function handleExportFingerprints() {
-  if (customFingerprints.value.length === 0 && customPagination.total === 0) {
-    ElMessage.warning(t('fingerprint.noDataToExport'))
+  if (!customReady.value || exportLoading.value) return
+  const query = appliedCustomQuery
+  const total = customPagination.total
+  if (!total) {
+    feedback.warning(t('fingerprint.noDataToExport'))
     return
   }
 
   exportLoading.value = true
 
   try {
-    // 获取所有自定义指纹
-    let allFingerprints = []
-
-    if (customPagination.total > customFingerprints.value.length) {
-      // 需要获取全部数据
-      const res = await getFingerprintList({
-        type: 'custom',
-        page: 1,
-        pageSize: customPagination.total
-      })
-      if (res.code === 0) {
-        allFingerprints = res.list || []
-      } else {
-        allFingerprints = customFingerprints.value
-      }
-    } else {
-      allFingerprints = customFingerprints.value
-    }
-
-    if (allFingerprints.length === 0) {
-      ElMessage.warning(t('fingerprint.noDataToExport'))
-      return
-    }
-
-    // 生成YAML内容（ARL finger.yml 兼容格式）
-    const yamlContent = allFingerprints.map(fp => {
-      // 转义规则中的单引号
-      const rule = (fp.rule || '').replace(/'/g, "''")
-      return `- name: "${fp.name}"\n  rule: '${rule}'`
-    }).join('\n\n')
+    const yamlContent = await customFingerprintYaml(query, total)
+    if (!customReady.value || query !== appliedCustomQuery) throw new Error('List changed')
 
     // 创建Blob并下载
     const blob = new Blob([yamlContent], { type: 'text/yaml;charset=utf-8' })
     const dateStr = new Date().toISOString().slice(0, 10)
     saveAs(blob, `custom-fingerprints-${dateStr}.yml`)
 
-    ElMessage.success(`成功导出 ${allFingerprints.length} 个指纹`)
-  } catch (e) {
-    console.error('Export error:', e)
-    ElMessage.error(t('fingerprint.exportFailed'))
+    feedback.success(t('fingerprint.customExportSuccess', { count: total }))
+  } catch {
+    feedback.error(t('fingerprint.exportFailed'))
   } finally {
     exportLoading.value = false
   }
@@ -2236,43 +2240,6 @@ function formatDom(dom) {
   }
 }
 
-// 复制ID到剪贴板
-function copyToClipboard(text) {
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-    navigator.clipboard.writeText(text).then(() => {
-      ElMessage.success('ID已复制到剪贴板')
-    }).catch(() => {
-      fallbackCopyToClipboard(text)
-    })
-  } else {
-    fallbackCopyToClipboard(text)
-  }
-}
-
-function fallbackCopyToClipboard(text) {
-  try {
-    const textarea = document.createElement('textarea')
-    textarea.value = text
-    textarea.style.position = 'fixed'
-    textarea.style.left = '-999999px'
-    textarea.style.top = '-999999px'
-    document.body.appendChild(textarea)
-    textarea.focus()
-    textarea.select()
-    const successful = document.execCommand('copy')
-    document.body.removeChild(textarea)
-
-    if (successful) {
-      ElMessage.success('ID已复制到剪贴板')
-    } else {
-      ElMessage.error('复制失败')
-    }
-  } catch (err) {
-    console.error('复制失败:', err)
-    ElMessage.error('复制失败')
-  }
-}
-
 // 显示验证对话框
 function showValidateDialog(row) {
   validateFingerprint.value = row
@@ -2284,7 +2251,7 @@ function showValidateDialog(row) {
 // 执行指纹验证
 async function handleValidateFingerprint() {
   if (!validateUrl.value) {
-    ElMessage.warning('请输入目标URL')
+    feedback.warning(t('fingerprint.pleaseEnterTargetUrl'))
     return
   }
 
@@ -2303,10 +2270,10 @@ async function handleValidateFingerprint() {
         details: res.details
       }
     } else {
-      ElMessage.error(res.msg || '验证失败')
+      feedback.error(t('fingerprint.validateFailed'))
     }
   } catch (e) {
-    ElMessage.error('验证请求失败: ' + e.message)
+    feedback.error(t('feedback.validationRequest'))
   } finally {
     validateLoading.value = false
   }
@@ -2344,7 +2311,7 @@ function formatValidateDetails(details) {
 function showBatchValidateDialog() {
   // 如果有正在运行的任务，提示用户
   if (persistentTask.value && persistentTask.value.status === 'running') {
-    ElMessage.warning('已有批量验证任务正在运行，请等待完成或先停止')
+    feedback.warning(t('feedback.batchRunning'))
     return
   }
   batchValidateUrl.value = ''
@@ -2353,7 +2320,7 @@ function showBatchValidateDialog() {
   batchValidateDialogVisible.value = true
 }
 
-// localStorage 持久化（只保存进度，不保存结果详情以减少存储占用）
+// 会话缓存只保存进度，不保存结果详情。
 function saveBatchTaskToStorage() {
   if (!batchTaskId.value) return
   const data = {
@@ -2366,12 +2333,12 @@ function saveBatchTaskToStorage() {
     matched: batchProgress.matched,
     savedAt: Date.now()
   }
-  localStorage.setItem(FINGERPRINT_BATCH_STORAGE_KEY, JSON.stringify(data))
+  batchCache.set(JSON.stringify(data))
 }
 
 // 恢复常驻任务（页面加载时调用）
 function restorePersistentTask() {
-  const saved = localStorage.getItem(FINGERPRINT_BATCH_STORAGE_KEY)
+  const saved = batchCache.get()
   if (!saved) return
   try {
     const info = JSON.parse(saved)
@@ -2383,7 +2350,7 @@ function restorePersistentTask() {
       batchProgress.total = info.total || 0
       batchProgress.completed = info.completed || 0
       batchProgress.matched = info.matched || 0
-      // 结果不在localStorage中保存，点击查看结果时重新请求
+      // 结果不在会话缓存中保存，点击查看结果时重新请求
 
       persistentTask.value = {
         taskId: info.taskId,
@@ -2399,10 +2366,10 @@ function restorePersistentTask() {
         startBatchPolling()
       }
     } else {
-      localStorage.removeItem(FINGERPRINT_BATCH_STORAGE_KEY)
+      batchCache.remove()
     }
   } catch (e) {
-    localStorage.removeItem(FINGERPRINT_BATCH_STORAGE_KEY)
+    batchCache.remove()
   }
 }
 
@@ -2421,7 +2388,7 @@ function updatePersistentTask(status) {
 // 关闭常驻任务
 function dismissPersistentTask() {
   persistentTask.value = null
-  localStorage.removeItem(FINGERPRINT_BATCH_STORAGE_KEY)
+  batchCache.remove()
   if (batchPollTimer) {
     clearInterval(batchPollTimer)
     batchPollTimer = null
@@ -2461,17 +2428,17 @@ function getScopeTagType(scope) {
 }
 function getScopeLabel(scope) {
   switch (scope) {
-    case 'builtin': return '内置指纹'
-    case 'custom': return '自定义指纹'
-    case 'active': return '主动指纹'
-    default: return '全部指纹'
+    case 'builtin': return t('fingerprint.builtinFingerprint')
+    case 'custom': return t('fingerprint.customFingerprint')
+    case 'active': return t('fingerprint.activeFingerprint')
+    default: return t('fingerprint.allFingerprints')
   }
 }
 
 // 执行批量验证（异步提交）
 async function handleBatchValidate() {
   if (!batchValidateUrl.value) {
-    ElMessage.warning('请输入目标URL')
+    feedback.warning(t('fingerprint.pleaseEnterTargetUrl'))
     return
   }
 
@@ -2507,12 +2474,12 @@ async function handleBatchValidate() {
 
       // 关闭弹窗
       batchValidateDialogVisible.value = false
-      ElMessage.success('批量验证任务已提交，可在页面顶部查看进度')
+      feedback.success(t('feedback.batchSent'))
     } else {
-      ElMessage.error(res.msg || '验证失败')
+      feedback.error(t('fingerprint.validateFailed'))
     }
   } catch (e) {
-    ElMessage.error('验证请求失败: ' + e.message)
+    feedback.error(t('feedback.validationRequest'))
   } finally {
     batchValidateLoading.value = false
   }
@@ -2547,14 +2514,14 @@ function startBatchPolling() {
           updatePersistentTask('completed')
           persistentTask.value.matched = res.matched || 0
           saveBatchTaskToStorage()
-          ElMessage.success(`批量验证完成，匹配 ${res.matched || 0} 个指纹`)
+          feedback.success(t('feedback.batchMatched', { count: res.matched || 0 }))
         } else if (res.status === 'failed') {
           clearInterval(batchPollTimer)
           batchPollTimer = null
           batchTaskStatus.value = 'failed'
           updatePersistentTask('failed')
           saveBatchTaskToStorage()
-          ElMessage.error(res.msg ? ('批量验证失败: ' + res.msg) : '批量验证失败')
+          feedback.error(t('fingerprint.batchFailed'))
         } else if (res.status === 'stopped') {
           clearInterval(batchPollTimer)
           batchPollTimer = null
@@ -2563,15 +2530,15 @@ function startBatchPolling() {
           updatePersistentTask('stopped')
           persistentTask.value.matched = res.matched || 0
           saveBatchTaskToStorage()
-          ElMessage.info('批量验证已停止')
+          feedback.info(t('fingerprint.batchStopped'))
         }
       } else if (res.code === 404) {
         clearInterval(batchPollTimer)
         batchPollTimer = null
         batchTaskStatus.value = ''
         persistentTask.value = null
-        localStorage.removeItem(FINGERPRINT_BATCH_STORAGE_KEY)
-        ElMessage.error('任务不存在或已过期')
+        batchCache.remove()
+        feedback.error(t('feedback.taskExpired'))
       }
     } catch (e) {
       console.error('Poll batch progress error:', e)
@@ -2586,9 +2553,9 @@ async function handleStopBatchValidate() {
     await stopFingerprintBatchValidate({ taskId: batchTaskId.value })
     batchTaskStatus.value = 'stopping'
     updatePersistentTask('stopping')
-    ElMessage.info('已发送停止信号')
+    feedback.info(t('feedback.stopRequested'))
   } catch (e) {
-    ElMessage.error('停止失败: ' + e.message)
+    feedback.error(t('feedback.stopFailed'))
   }
 }
 
@@ -2620,13 +2587,13 @@ async function handleMatchAssets() {
         matchedList: res.matchedList || []
       }
       if (res.updatedCount > 0) {
-        ElMessage.success(`已更新 ${res.updatedCount} 个资产的指纹信息`)
+        feedback.success(t('feedback.fingerprintsUpdated', { count: res.updatedCount }))
       }
     } else {
-      ElMessage.error(res.msg || '匹配失败')
+      feedback.error(t('feedback.matchFailed'))
     }
   } catch (e) {
-    ElMessage.error('匹配请求失败: ' + e.message)
+    feedback.error(t('feedback.matchFailed'))
   } finally {
     matchAssetsLoading.value = false
   }
@@ -2634,45 +2601,25 @@ async function handleMatchAssets() {
 
 // ==================== HTTP服务映射相关方法 ====================
 
-// HTTP服务映射全量数据（用于前端分页）
-const httpServiceAllData = ref([])
-
 // 加载HTTP服务映射列表
-async function loadHttpServiceMappings() {
-  httpServiceLoading.value = true
-  try {
-    // 构建请求参数，过滤掉 null 值
-    const params = {}
-    if (httpServiceFilter.isHttp !== null && httpServiceFilter.isHttp !== undefined && httpServiceFilter.isHttp !== '') {
-      params.isHttp = httpServiceFilter.isHttp
-    }
-    if (httpServiceFilter.keyword) {
-      params.keyword = httpServiceFilter.keyword
-    }
-
-    const res = await getHttpServiceMappingList(params)
-    if (res.code === 0) {
-      const list = res.list || []
-      httpServiceAllData.value = list
-
-      // 计算统计信息（基于当前筛选结果）
-      httpServiceStats.value = {
-        total: list.length,
-        httpCount: list.filter(item => item.isHttp).length,
-        nonHttpCount: list.filter(item => !item.isHttp).length
-      }
-
-      // 更新分页总数
-      httpServicePagination.total = list.length
-
-      // 前端分页
-      const start = (httpServicePagination.page - 1) * httpServicePagination.pageSize
-      const end = start + httpServicePagination.pageSize
-      httpServiceMappings.value = list.slice(start, end)
-    }
-  } finally {
-    httpServiceLoading.value = false
+function loadHttpServiceMappings() {
+  // 构建请求参数，过滤掉 null 值
+  const params = {}
+  if (httpServiceFilter.isHttp !== null && httpServiceFilter.isHttp !== undefined && httpServiceFilter.isHttp !== '') {
+    params.isHttp = httpServiceFilter.isHttp
   }
+  if (httpServiceFilter.keyword) {
+    params.keyword = httpServiceFilter.keyword
+  }
+
+  return httpServiceRead(() => getHttpServiceMappingList(params), () => {
+    const list = httpServiceAllData.value
+    const httpCount = list.filter(item => item.isHttp).length
+    httpServiceStats.value = { total: list.length, httpCount, nonHttpCount: list.length - httpCount }
+    httpServicePagination.total = list.length
+    const start = (httpServicePagination.page - 1) * httpServicePagination.pageSize
+    httpServiceMappings.value = list.slice(start, start + httpServicePagination.pageSize)
+  })
 }
 
 // 显示HTTP服务映射编辑对话框
@@ -2702,42 +2649,34 @@ async function handleSaveHttpServiceMapping() {
   await httpServiceMappingFormRef.value.validate()
   const res = await saveHttpServiceMapping(httpServiceMappingForm)
   if (res.code === 0) {
-    ElMessage.success(t('fingerprint.saveSuccess'))
+    feedback.success(t('fingerprint.saveSuccess'), 'service-mapping-save')
     httpServiceMappingDialogVisible.value = false
     loadHttpServiceMappings()
   } else {
-    ElMessage.error(res.msg || '保存失败')
+    feedback.error(t('feedback.failed'), 'service-mapping-save')
   }
 }
 
 // 切换HTTP服务映射启用状态
-async function handleToggleHttpServiceEnabled(row) {
-  try {
-    const res = await saveHttpServiceMapping({
-      id: row.id,
-      serviceName: row.serviceName,
-      isHttp: row.isHttp,
-      description: row.description,
-      enabled: row.enabled
-    })
-    if (res.code !== 0) {
-      row.enabled = !row.enabled
-      ElMessage.error(res.msg || '更新失败')
-    }
-  } catch {
-    row.enabled = !row.enabled
-  }
+function handleToggleHttpServiceEnabled(row) {
+  return updateRowStatus(row, () => saveHttpServiceMapping({
+    id: row.id,
+    serviceName: row.serviceName,
+    isHttp: row.isHttp,
+    description: row.description,
+    enabled: row.enabled
+  }))
 }
 
 // 删除HTTP服务映射
 async function handleDeleteHttpServiceMapping(row) {
-  await ElMessageBox.confirm('确定删除该映射吗？', '提示', { type: 'warning' })
+  await ElMessageBox.confirm(t('poc.confirmDeleteMapping'), t('common.tip'), { type: 'warning' })
   const res = await deleteHttpServiceMapping({ id: row.id })
   if (res.code === 0) {
-    ElMessage.success(t('fingerprint.deleteSuccess'))
+    feedback.success(t('fingerprint.deleteSuccess'))
     loadHttpServiceMappings()
   } else {
-    ElMessage.error(res.msg || '删除失败')
+    feedback.error(t('common.deleteFailed'))
   }
 }
 
@@ -2747,57 +2686,61 @@ async function handleDeleteHttpServiceMapping(row) {
 function handleHttpServiceSubTabChange(tab) {
   if (tab === 'serviceMapping' && httpServiceMappings.value.length === 0) {
     loadHttpServiceMappings()
-  } else if (tab === 'webPorts' && !webPortsConfig.httpPortsText) {
+  } else if (tab === 'webPorts' && !webPortsReady.value) {
     loadWebPortsConfig()
   }
 }
 
 // 加载Web端口配置
-async function loadWebPortsConfig() {
-  webPortsLoading.value = true
-  try {
-    const res = await getHttpServiceConfig()
-    if (res.code === 0 && res.data) {
-      const data = res.data
-      webPortsConfig.httpPortsText = (data.httpPorts || []).join(', ')
-      webPortsConfig.httpsPortsText = (data.httpsPorts || []).join(', ')
-      webPortsConfig.nonHttpPortsText = (data.nonHttpPorts || []).join(', ')
-      webPortsConfig.description = data.description || ''
+function loadWebPortsConfig() {
+  return webPortsRead(getHttpServiceConfig, res => {
+    const data = readConfig(res.data)
+    for (const key of ['httpPorts', 'httpsPorts', 'nonHttpPorts']) {
+      if (!Object.hasOwn(data, key) || (data[key] !== null && !Array.isArray(data[key]))) throw new TypeError('Invalid settings')
     }
-  } catch (e) {
-    console.error('Failed to load web ports config:', e)
-  } finally {
-    webPortsLoading.value = false
-  }
+    webPortsConfig.httpPortsText = (data.httpPorts || []).join(', ')
+    webPortsConfig.httpsPortsText = (data.httpsPorts || []).join(', ')
+    webPortsConfig.nonHttpPortsText = (data.nonHttpPorts || []).join(', ')
+    webPortsConfig.description = data.description || ''
+    resetPortStatus()
+  })
 }
 
 // 解析端口文本为数组
 function parsePortsText(text) {
-  if (!text) return []
-  // 支持逗号、空格、换行分隔
-  return text.split(/[,\s\n]+/)
-    .map(s => parseInt(s.trim(), 10))
-    .filter(n => !isNaN(n) && n > 0 && n <= 65535)
-    .filter((v, i, a) => a.indexOf(v) === i) // 去重
-    .sort((a, b) => a - b)
+  const ports = new Set()
+  for (const token of text.split(/[,\s]+/)) {
+    if (!token) continue
+    if (!/^\d+$/.test(token)) return null
+    const port = Number(token)
+    if (port < 1 || port > 65535) return null
+    ports.add(port)
+  }
+  return [...ports].sort((a, b) => a - b)
 }
 
-// 计算端口数量
 function parsePortsCount(text) {
-  return parsePortsText(text).length
+  return parsePortsText(text)?.length ?? '—'
+}
+
+function warnInvalidPort() {
+  feedback.warning(t('fingerprint.invalidPortEntry'))
 }
 
 // 保存Web端口配置
 async function handleSaveWebPortsConfig() {
+  if (!webPortsReady.value || webPortsSaving.value) return
   const httpPorts = parsePortsText(webPortsConfig.httpPortsText)
   const httpsPorts = parsePortsText(webPortsConfig.httpsPortsText)
   const nonHttpPorts = parsePortsText(webPortsConfig.nonHttpPortsText)
 
+  if (!httpPorts || !httpsPorts || !nonHttpPorts) return warnInvalidPort()
   if (httpPorts.length === 0 && httpsPorts.length === 0) {
-    ElMessage.warning('请至少配置一个Web端口')
+    feedback.warning(t('feedback.portRequired'))
     return
   }
 
+  portError.value = ''
   webPortsSaving.value = true
   try {
     const res = await saveHttpServiceConfig({
@@ -2806,14 +2749,19 @@ async function handleSaveWebPortsConfig() {
       nonHttpPorts,
       description: webPortsConfig.description
     })
-    if (res.code === 0) {
-      ElMessage.success(t('fingerprint.saveSuccess'))
+    if (!webPortsReady.value) return
+    if (successfulResponse(res)) {
       // 更新显示的文本（格式化后的）
       webPortsConfig.httpPortsText = httpPorts.join(', ')
       webPortsConfig.httpsPortsText = httpsPorts.join(', ')
       webPortsConfig.nonHttpPortsText = nonHttpPorts.join(', ')
+      portsSaved()
     } else {
-      ElMessage.error(res.msg || '保存失败')
+      portError.value = t('feedback.failed')
+    }
+  } catch (error) {
+    if (webPortsReady.value && !error?.sessionExpiredHandled && error?.code !== 401) {
+      portError.value = t('feedback.connectionFailed')
     }
   } finally {
     webPortsSaving.value = false
@@ -2826,34 +2774,33 @@ function resetWebPortsToDefault() {
   webPortsConfig.httpsPortsText = defaultHttpsPorts.join(', ')
   webPortsConfig.nonHttpPortsText = defaultNonHttpPorts.join(', ')
   webPortsConfig.description = '默认端口配置'
-  ElMessage.info('已恢复默认配置，请点击保存生效')
 }
 
 // 添加常用HTTP端口
 function addCommonHttpPorts() {
   const commonPorts = [80, 8080, 8000, 8888, 3000, 5000, 9000]
   const currentPorts = parsePortsText(webPortsConfig.httpPortsText)
+  if (!currentPorts) return warnInvalidPort()
   const newPorts = [...new Set([...currentPorts, ...commonPorts])].sort((a, b) => a - b)
   webPortsConfig.httpPortsText = newPorts.join(', ')
-  ElMessage.info('已添加常用HTTP端口，请点击保存生效')
 }
 
 // 添加常用HTTPS端口
 function addCommonHttpsPorts() {
   const commonPorts = [443, 8443, 9443, 4443]
   const currentPorts = parsePortsText(webPortsConfig.httpsPortsText)
+  if (!currentPorts) return warnInvalidPort()
   const newPorts = [...new Set([...currentPorts, ...commonPorts])].sort((a, b) => a - b)
   webPortsConfig.httpsPortsText = newPorts.join(', ')
-  ElMessage.info('已添加常用HTTPS端口，请点击保存生效')
 }
 
 // 添加常用非Web端口
 function addCommonNonHttpPorts() {
   const commonPorts = [22, 23, 25, 110, 143, 135, 139, 445, 3306, 3389, 5432, 6379, 27017]
   const currentPorts = parsePortsText(webPortsConfig.nonHttpPortsText)
+  if (!currentPorts) return warnInvalidPort()
   const newPorts = [...new Set([...currentPorts, ...commonPorts])].sort((a, b) => a - b)
   webPortsConfig.nonHttpPortsText = newPorts.join(', ')
-  ElMessage.info('已添加常用非Web端口，请点击保存生效')
 }
 
 // ==================== HTTP服务映射导入导出 ====================
@@ -2870,8 +2817,12 @@ function showHttpServiceImportDialog() {
 
 // 处理HTTP服务映射文件选择
 function handleHttpServiceFileChange(file) {
+  httpServiceImportContent.value = ''
+  httpServiceImportFileName.value = ''
+  const revision = ++httpImportRevision
   const reader = new FileReader()
   reader.onload = (e) => {
+    if (revision !== httpImportRevision || !batchCache.isCurrent() || !httpServiceImportDialogVisible.value) return
     httpServiceImportContent.value = e.target.result
     httpServiceImportFileName.value = file.name
   }
@@ -2885,41 +2836,47 @@ async function handleExportHttpService() {
     if (res.code === 0) {
       const blob = new Blob([res.content], { type: 'text/plain;charset=utf-8' })
       saveAs(blob, 'http-service-mapping.txt')
-      ElMessage.success(t('fingerprint.exportSuccess'))
+      feedback.success(t('fingerprint.exportSuccess'))
     } else {
-      ElMessage.error(res.msg || t('fingerprint.exportFailed'))
+      feedback.error(res.msg || t('fingerprint.exportFailed'))
     }
   } catch (e) {
     console.error('Export HTTP service config error:', e)
-    ElMessage.error(t('fingerprint.exportFailed'))
+    feedback.error(t('fingerprint.exportFailed'))
   }
 }
 
 // 导入HTTP服务映射配置
 async function handleImportHttpService() {
-  if (!httpServiceImportContent.value) {
-    ElMessage.warning(t('fingerprint.pleaseInputContent'))
+  if (httpServiceImportLoading.value || !httpServiceImportDialogVisible.value || !batchCache.isCurrent()) return
+  const content = httpServiceImportContent.value
+  if (!content.trim()) {
+    feedback.warning(t('fingerprint.pleaseInputContent'))
     return
   }
 
+  const revision = httpImportRevision
+  const current = () => revision === httpImportRevision && batchCache.isCurrent()
   httpServiceImportLoading.value = true
   try {
-    const res = await importHttpServiceConfig({
-      content: httpServiceImportContent.value
-    })
+    const decision = await ElMessageBox.confirm(t('fingerprint.httpServiceImportTip'), t('common.tip'), {
+      type: 'warning', confirmButtonText: t('common.confirm'), cancelButtonText: t('common.cancel')
+    }).catch(() => null)
+    if (decision !== 'confirm' || !current()) return
+    const res = await importHttpServiceConfig({ content })
+    if (!current()) return
 
-    if (res.code === 0) {
+    if (successfulResponse(res)) {
       httpServiceImportDialogVisible.value = false
-      ElMessage.success(res.msg || t('fingerprint.importSuccess'))
+      feedback.success(t('fingerprint.importSuccess'))
       // 刷新数据
       loadHttpServiceMappings()
       loadWebPortsConfig()
     } else {
-      ElMessage.error(res.msg || t('fingerprint.importFailed'))
+      feedback.error(t('fingerprint.importFailed'))
     }
-  } catch (e) {
-    console.error('Import HTTP service config error:', e)
-    ElMessage.error(t('fingerprint.importFailed'))
+  } catch {
+    if (current()) feedback.error(t('fingerprint.importFailed'))
   } finally {
     httpServiceImportLoading.value = false
   }
@@ -2928,27 +2885,19 @@ async function handleImportHttpService() {
 // ==================== 主动扫描指纹相关方法 ====================
 
 // 加载主动指纹列表
-async function loadActiveFingerprints() {
-  activeFingerprintLoading.value = true
-  try {
-    const params = {
-      page: activeFingerprintPagination.page,
-      pageSize: activeFingerprintPagination.pageSize,
-      keyword: activeFingerprintFilter.keyword
-    }
-    if (activeFingerprintFilter.enabled !== null && activeFingerprintFilter.enabled !== '') {
-      params.enabled = activeFingerprintFilter.enabled
-    }
-
-    const res = await getActiveFingerprintList(params)
-    if (res.code === 0) {
-      activeFingerprints.value = res.list || []
-      activeFingerprintPagination.total = res.total
-      activeFingerprintStats.value = res.stats || { total: 0, enabled: 0 }
-    }
-  } finally {
-    activeFingerprintLoading.value = false
+function loadActiveFingerprints() {
+  const params = {
+    page: activeFingerprintPagination.page,
+    pageSize: activeFingerprintPagination.pageSize,
+    keyword: activeFingerprintFilter.keyword
   }
+  if (activeFingerprintFilter.enabled !== null && activeFingerprintFilter.enabled !== '') {
+    params.enabled = activeFingerprintFilter.enabled
+  }
+
+  return activeFingerprintRead(() => getActiveFingerprintList(params), res => {
+    activeFingerprintStats.value = res.stats || { total: 0, enabled: 0 }
+  })
 }
 
 // 重置主动指纹筛选
@@ -3000,7 +2949,7 @@ function showActiveFingerprintForm(row = null) {
 // 搜索关联的被动指纹
 async function handleSearchRelatedPassiveFingerprint() {
   if (!activeFingerprintForm.name) {
-    ElMessage.warning('请先输入应用名称')
+    feedback.warning(t('feedback.enterAppName'))
     return
   }
 
@@ -3020,7 +2969,7 @@ async function handleSearchRelatedPassiveFingerprint() {
       passiveSearched.value = true
     }
   } catch (e) {
-    ElMessage.error('搜索失败: ' + e.message)
+    feedback.error(t('feedback.searchFailed'))
   } finally {
     searchPassiveLoading.value = false
   }
@@ -3029,7 +2978,7 @@ async function handleSearchRelatedPassiveFingerprint() {
 // 新增关联被动指纹
 function handleAddRelatedPassive() {
   if (!activeFingerprintForm.name) {
-    ElMessage.warning('请先输入应用名称')
+    feedback.warning(t('feedback.enterAppName'))
     return
   }
 
@@ -3066,12 +3015,12 @@ async function handleSaveRelatedPassive() {
   })
 
   if (res.code === 0) {
-    ElMessage.success(t('fingerprint.saveSuccess'))
+    feedback.success(t('fingerprint.saveSuccess'), 'passive-fingerprint-save')
     relatedPassiveDialogVisible.value = false
     // 刷新关联被动指纹列表
     handleSearchRelatedPassiveFingerprint()
   } else {
-    ElMessage.error(res.msg || '保存失败')
+    feedback.error(t('feedback.failed'), 'passive-fingerprint-save')
   }
 }
 
@@ -3086,7 +3035,7 @@ async function handleSaveActiveFingerprint() {
     .filter(p => p && p.startsWith('/'))
 
   if (paths.length === 0) {
-    ElMessage.warning('请输入有效的探测路径（以/开头）')
+    feedback.warning(t('feedback.pathFormat'), 'active-fingerprint-save')
     return
   }
 
@@ -3101,45 +3050,37 @@ async function handleSaveActiveFingerprint() {
   if (res.code === 0) {
     // 服务端可能返回"缺少同名被动指纹"等警告信息，需要透出
     if (res.msg && res.msg.indexOf('警告') !== -1) {
-      ElMessage({ type: 'warning', message: res.msg, duration: 8000, showClose: true })
+      feedback.warning(res.msg, 'active-fingerprint-save')
     } else {
-      ElMessage.success(t('fingerprint.saveSuccess'))
+      feedback.success(t('fingerprint.saveSuccess'), 'active-fingerprint-save')
     }
     activeFingerprintFormDialogVisible.value = false
     loadActiveFingerprints()
   } else {
-    ElMessage.error(res.msg || '保存失败')
+    feedback.error(t('feedback.failed'), 'active-fingerprint-save')
   }
 }
 
 // 切换主动指纹启用状态
-async function handleToggleActiveFingerprintEnabled(row) {
-  try {
-    const res = await saveActiveFingerprint({
-      id: row.id,
-      name: row.name,
-      paths: row.paths,
-      description: row.description,
-      enabled: row.enabled
-    })
-    if (res.code !== 0) {
-      row.enabled = !row.enabled
-      ElMessage.error(res.msg || '更新失败')
-    }
-  } catch {
-    row.enabled = !row.enabled
-  }
+function handleToggleActiveFingerprintEnabled(row) {
+  return updateRowStatus(row, () => saveActiveFingerprint({
+    id: row.id,
+    name: row.name,
+    paths: row.paths,
+    description: row.description,
+    enabled: row.enabled
+  }))
 }
 
 // 删除主动指纹
 async function handleDeleteActiveFingerprint(row) {
-  await ElMessageBox.confirm('确定删除该主动指纹吗？', '提示', { type: 'warning' })
+  await ElMessageBox.confirm(t('fingerprint.confirmDeleteActive'), t('common.tip'), { type: 'warning' })
   const res = await deleteActiveFingerprint({ id: row.id })
   if (res.code === 0) {
-    ElMessage.success(t('fingerprint.deleteSuccess'))
+    feedback.success(t('fingerprint.deleteSuccess'))
     loadActiveFingerprints()
   } else {
-    ElMessage.error(res.msg || '删除失败')
+    feedback.error(t('common.deleteFailed'))
   }
 }
 
@@ -3147,22 +3088,22 @@ async function handleDeleteActiveFingerprint(row) {
 async function handleClearActiveFingerprints() {
   try {
     await ElMessageBox.confirm(
-      '确定要清空所有主动扫描指纹吗？此操作不可恢复！',
-      '警告',
+      t('fingerprint.confirmClearActive'),
+      t('common.warning'),
       {
         type: 'warning',
-        confirmButtonText: '确定清空',
-        cancelButtonText: '取消',
+        confirmButtonText: t('poc.confirmClearBtn'),
+        cancelButtonText: t('common.cancel'),
         confirmButtonClass: 'el-button--danger'
       }
     )
 
     const res = await clearActiveFingerprints()
     if (res.code === 0) {
-      ElMessage.success(`已清空 ${res.deleted || 0} 个主动指纹`)
+      feedback.success(t('fingerprint.clearedCount', { count: res.deleted || 0 }))
       loadActiveFingerprints()
     } else {
-      ElMessage.error(res.msg || '清空失败')
+      feedback.error(res.msg || t('fingerprint.clearFailed'))
     }
   } catch {
     // 用户取消
@@ -3194,7 +3135,7 @@ function handleActiveFileChange(file) {
     activeImportFileName.value = file.name
   }
   reader.onerror = () => {
-    ElMessage.error(t('common.operationFailed'))
+    feedback.error(t('common.operationFailed'))
   }
   reader.readAsText(file.raw, 'UTF-8')
 }
@@ -3211,7 +3152,7 @@ function clearActiveImportFile() {
 // 导入主动指纹
 async function handleImportActiveFingerprints() {
   if (!activeImportContent.value.trim()) {
-    ElMessage.warning(t('fingerprint.selectFile'))
+    feedback.warning(t('fingerprint.selectFile'))
     return
   }
 
@@ -3223,25 +3164,13 @@ async function handleImportActiveFingerprints() {
 
     if (res.code === 0) {
       activeImportDialogVisible.value = false
-      ElMessageBox.alert(
-        DOMPurify.sanitize(`<div style="text-align: center; font-size: 14px;">
-          <p style="margin-bottom: 10px;">导入完成</p>
-          <p><strong class="text-success" style="font-size: 20px;">${res.imported || 0}</strong> 个指纹新增</p>
-          <p><strong class="text-warning" style="font-size: 20px;">${res.updated || 0}</strong> 个指纹更新</p>
-        </div>`),
-        '导入结果',
-        {
-          dangerouslyUseHTMLString: true,
-          confirmButtonText: '确定',
-          type: 'success'
-        }
-      )
+      feedback.success(t('feedback.imported', { added: res.imported || 0, updated: res.updated || 0 }))
       loadActiveFingerprints()
     } else {
-      ElMessage.error(res.msg || '导入失败')
+      feedback.error(res.msg || t('fingerprint.importFailed'))
     }
   } catch (err) {
-    ElMessage.error(t('fingerprint.importFailed') + ': ' + (err.message || t('common.error')))
+    feedback.error(t('fingerprint.importFailed'))
   } finally {
     activeImportLoading.value = false
   }
@@ -3250,7 +3179,7 @@ async function handleImportActiveFingerprints() {
 // 导出主动指纹
 async function handleExportActiveFingerprints() {
   if (activeFingerprintStats.value.total === 0) {
-    ElMessage.warning(t('fingerprint.noDataToExport'))
+    feedback.warning(t('fingerprint.noDataToExport'))
     return
   }
 
@@ -3261,12 +3190,12 @@ async function handleExportActiveFingerprints() {
       const blob = new Blob([res.content], { type: 'text/yaml;charset=utf-8' })
       const dateStr = new Date().toISOString().slice(0, 10)
       saveAs(blob, `active-fingerprints-${dateStr}.yaml`)
-      ElMessage.success(t('fingerprint.exportSuccess'))
+      feedback.success(t('fingerprint.exportSuccess'))
     } else {
-      ElMessage.error(res.msg || '导出失败')
+      feedback.error(t('fingerprint.exportFailed'))
     }
   } catch (err) {
-    ElMessage.error('导出请求失败: ' + (err.message || '未知错误'))
+    feedback.error(t('fingerprint.exportFailed'))
   } finally {
     activeExportLoading.value = false
   }
@@ -3283,7 +3212,7 @@ function showActiveValidateDialog(row) {
 // 执行主动指纹验证
 async function handleActiveValidateFingerprint() {
   if (!activeValidateUrl.value) {
-    ElMessage.warning('请输入目标URL')
+    feedback.warning(t('fingerprint.pleaseEnterTargetUrl'))
     return
   }
 
@@ -3302,10 +3231,10 @@ async function handleActiveValidateFingerprint() {
         results: res.results || []
       }
     } else {
-      ElMessage.error(res.msg || '验证失败')
+      feedback.error(t('fingerprint.validateFailed'))
     }
   } catch (e) {
-    ElMessage.error('验证请求失败: ' + e.message)
+    feedback.error(t('feedback.validationRequest'))
   } finally {
     activeValidateLoading.value = false
   }
@@ -3313,145 +3242,17 @@ async function handleActiveValidateFingerprint() {
 </script>
 
 <style lang="scss" scoped>
+@use "./settings/lists";
+
+.fingerprint-name {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .fingerprint-page {
-  .persistent-task-bar {
-    margin-bottom: 12px;
-  }
-
-  .persistent-task-card {
-    border-radius: 8px;
-    border-left: 4px solid var(--el-color-primary);
-
-    :deep(.el-card__body) {
-      padding: 12px 16px;
-    }
-  }
-
-  .persistent-task-content {
-    display: flex;
-    align-items: center;
-    gap: 16px;
-    flex-wrap: wrap;
-  }
-
-  .persistent-task-info {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex: 1;
-    min-width: 0;
-  }
-
-  .persistent-task-title {
-    font-weight: 600;
-    font-size: 14px;
-    white-space: nowrap;
-  }
-
-  .persistent-task-url {
-    color: var(--el-text-color-secondary);
-    font-size: 13px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    max-width: 300px;
-  }
-
-  .persistent-task-progress {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-  }
-
-  .persistent-task-stat {
-    font-size: 13px;
-    color: var(--el-text-color-secondary);
-    white-space: nowrap;
-    min-width: 60px;
-  }
-
-  .persistent-task-result {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-  }
-
-  .persistent-task-actions {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    flex-shrink: 0;
-  }
-
-  .rotating {
-    animation: rotating 1.5s linear infinite;
-  }
-
-  @keyframes rotating {
-    from {
-      transform: rotate(0deg);
-    }
-
-    to {
-      transform: rotate(360deg);
-    }
-  }
-
-  .tabs-with-action {
-    display: flex;
-    align-items: flex-start;
-    gap: 12px;
-  }
-
-  .flex-grow-tabs {
-    flex: 1;
-    min-width: 0;
-  }
-
-  .tabs-action-buttons {
-    padding-top: 4px;
-    flex-shrink: 0;
-    display: flex;
-    gap: 8px;
-  }
-
-  .card-header {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-
-    > span:first-child {
-      white-space: nowrap;
-      flex-shrink: 0;
-      font-weight: 500;
-    }
-  }
-
-  .tip-text {
-    color: var(--el-text-color-secondary);
-    font-size: 13px;
-    margin-bottom: 15px;
-    padding: 10px 12px;
-    background: var(--el-fill-color-light);
-    border-radius: 4px;
-    border-left: 3px solid var(--el-color-primary-light-5);
-    line-height: 1.6;
-  }
-
-  .filter-form {
-    margin-bottom: 15px;
-  }
-
-  .stats-bar {
-    margin-bottom: 15px;
-    display: flex;
-    gap: 10px;
-  }
-
-  .pagination {
-    margin-top: 20px;
-    justify-content: flex-end;
-  }
+  @include lists.library;
 
   .rule-section {
     margin-bottom: 15px;
@@ -3564,6 +3365,10 @@ async function handleActiveValidateFingerprint() {
   }
 
   .fingerprint-id {
+    border: none;
+    background: transparent;
+    padding: 0;
+    text-align: left;
     font-family: 'Consolas', 'Monaco', monospace;
     font-size: 12px;
     color: var(--el-color-primary);

@@ -9,7 +9,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"os"
 	"os/exec"
 	"reflect"
 	"regexp"
@@ -19,6 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"cscan/internal/egress"
 	"cscan/internal/model"
 	"cscan/pkg/utils"
 
@@ -27,110 +27,15 @@ import (
 	"github.com/zeromicro/go-zero/core/logx"
 )
 
-// chromedp 全局持久化分配器 + 共享浏览器实例
-// 使用 context.Background() 确保不因外部 context 取消而触发 chromedp 内部的 close-of-closed-channel panic
-// 共享浏览器模式：全局只启动 1 个 Chrome 进程，每次截图通过 NewContext(browserCtx) 创建新 Tab
-// 超时时取消 Tab 上下文（安全，仅关闭标签页），不取消浏览器上下文（避免触发 close-of-closed-channel panic）
-var (
-	globalAllocCtx    context.Context
-	globalAllocCancel context.CancelFunc
-	globalAllocOnce   sync.Once
-
-	globalBrowserCtx    context.Context
-	globalBrowserCancel context.CancelFunc
-	globalBrowserMu     sync.Mutex
-	globalBrowserInited bool
-
-	// chromedpSemaphore 限制并发 Tab 数，避免内存耗尽
-	chromedpSemaphore = make(chan struct{}, 3)
-)
-
-func getGlobalAllocator() (context.Context, context.CancelFunc) {
-	globalAllocOnce.Do(func() {
-		opts := append(chromedp.DefaultExecAllocatorOptions[:],
-			chromedp.Flag("headless", true),
-			chromedp.Flag("disable-gpu", false),
-			chromedp.Flag("no-sandbox", true),
-			chromedp.Flag("disable-dev-shm-usage", true),
-			chromedp.Flag("ignore-certificate-errors", true),
-			chromedp.Flag("disable-web-security", true),
-			chromedp.Flag("disable-features", "VizDisplayCompositor"),
-			chromedp.Flag("disable-background-timer-throttling", true),
-			chromedp.Flag("disable-backgrounding-occluded-windows", true),
-			chromedp.Flag("disable-renderer-backgrounding", true),
-			chromedp.Flag("force-color-profile", "srgb"),
-			chromedp.WindowSize(1920, 1080),
-			chromedp.UserAgent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"),
-		)
-		if chromePath := os.Getenv("CHROME_BIN"); chromePath != "" {
-			opts = append(opts, chromedp.ExecPath(chromePath))
-		}
-		globalAllocCtx, globalAllocCancel = chromedp.NewExecAllocator(context.Background(), opts...)
-	})
-	return globalAllocCtx, globalAllocCancel
-}
-
-// getGlobalBrowser 获取全局共享浏览器上下文（首次调用启动 Chrome 进程，后续复用）
-// 返回的 context 用于派生 Tab 上下文：chromedp.NewContext(browserCtx) 创建新标签页
-func getGlobalBrowser(taskLog func(level, format string, args ...interface{})) (context.Context, error) {
-	globalBrowserMu.Lock()
-	defer globalBrowserMu.Unlock()
-
-	if globalBrowserInited && globalBrowserCtx != nil {
-		return globalBrowserCtx, nil
-	}
-
-	// 重置可能残留的旧状态
-	if globalBrowserCancel != nil {
-		globalBrowserCancel()
-	}
-	globalBrowserCtx = nil
-	globalBrowserCancel = nil
-	globalBrowserInited = false
-
-	allocCtx, _ := getGlobalAllocator()
-	ctx, cancel := chromedp.NewContext(allocCtx)
-	// 执行空操作以触发浏览器实际启动（chromedp 是惰性初始化）
-	if err := chromedp.Run(ctx); err != nil {
-		cancel()
-		return nil, fmt.Errorf("chromedp browser init failed: %w", err)
-	}
-
-	globalBrowserCtx = ctx
-	globalBrowserCancel = cancel
-	globalBrowserInited = true
-	return globalBrowserCtx, nil
-}
-
-// CleanupChromedp 清理全局 chromedp 资源（浏览器进程 + 分配器）
-// 应在 Worker 停止时调用，确保 Chrome 进程不残留
-func CleanupChromedp() {
-	globalBrowserMu.Lock()
-	defer globalBrowserMu.Unlock()
-
-	if globalBrowserCancel != nil {
-		globalBrowserCancel()
-		globalBrowserCancel = nil
-	}
-	globalBrowserCtx = nil
-	globalBrowserInited = false
-
-	if globalAllocCancel != nil {
-		globalAllocCancel()
-		globalAllocCancel = nil
-	}
-	globalAllocCtx = nil
-
-	logx.Info("[Chromedp] Global browser and allocator cleaned up")
-}
-
 // FingerprintScanner 指纹扫描器
 // 使用 assetMutex 保护对共享 asset 数据的并发访问
 type FingerprintScanner struct {
 	BaseScanner
-	client                  *http.Client
-	wappalyzerClient        *wappalyzer.Wappalyze
-	customFingerprintEngine *CustomFingerprintEngine
+	client           *http.Client
+	wappalyzerClient *wappalyzer.Wappalyze
+	// Workers share one scanner across concurrent tasks; the engine is replaced before
+	// every fingerprint phase, so access must stay race-free.
+	customFingerprintEngine atomic.Pointer[CustomFingerprintEngine]
 	// Test seams also keep target construction observable without launching
 	// external httpx/Chrome or dialing public certificate endpoints.
 	runHttpx               func(context.Context, []*Asset, *FingerprintOptions, func(string, string, ...interface{})) error
@@ -511,6 +416,7 @@ func NewFingerprintScanner() *FingerprintScanner {
 			Timeout: 10 * time.Second,
 			Transport: &http.Transport{
 				TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+				IdleConnTimeout: 30 * time.Second,
 			},
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
 				if len(via) >= 3 {
@@ -521,6 +427,12 @@ func NewFingerprintScanner() *FingerprintScanner {
 		},
 		wappalyzerClient: wappalyzerClient,
 	}
+}
+
+// clientFor 返回本次任务使用的客户端：设置了扫描出口时经代理，否则复用扫描器自带的客户端。
+// 扫描器实例被并发任务共享，出口只能跟随各自的 ctx，不能存放在实例上。
+func (s *FingerprintScanner) clientFor(ctx context.Context) *http.Client {
+	return egress.FromContext(ctx).Client(s.client)
 }
 
 func (s *FingerprintScanner) runHttpxScan(ctx context.Context, assets []*Asset, opts *FingerprintOptions, taskLog func(string, string, ...interface{})) error {
@@ -573,7 +485,12 @@ func (s *FingerprintScanner) fetchCertificate(ctx context.Context, host string, 
 
 // SetCustomFingerprintEngine 设置自定义指纹引擎
 func (s *FingerprintScanner) SetCustomFingerprintEngine(engine *CustomFingerprintEngine) {
-	s.customFingerprintEngine = engine
+	s.customFingerprintEngine.Store(engine)
+}
+
+// customEngine returns the engine currently installed for the shared scanner.
+func (s *FingerprintScanner) customEngine() *CustomFingerprintEngine {
+	return s.customFingerprintEngine.Load()
 }
 
 // FingerprintOptions 指纹识别选项
@@ -938,8 +855,8 @@ dispatch:
 
 	// 执行主动指纹扫描（如果启用）
 	if opts.ActiveScan {
-		if s.customFingerprintEngine != nil {
-			activeCount := s.customFingerprintEngine.GetActiveFingerprintCount()
+		if engine := s.customEngine(); engine != nil {
+			activeCount := engine.GetActiveFingerprintCount()
 			if activeCount > 0 {
 				s.RunActiveFingerprint(ctx, httpAssets, opts, taskLog, config.OnAssetUpdated)
 			} else {
@@ -973,9 +890,9 @@ dispatch:
 		}
 	}
 	unknownConditions := 0
-	if s.customFingerprintEngine != nil && (opts.CustomEngine || opts.ActiveScan) {
+	if engine := s.customEngine(); engine != nil && (opts.CustomEngine || opts.ActiveScan) {
 		var conditionTypes []string
-		unknownConditions, conditionTypes = s.customFingerprintEngine.unknownConditionSummary(opts.CustomEngine, opts.ActiveScan)
+		unknownConditions, conditionTypes = engine.unknownConditionSummary(opts.CustomEngine, opts.ActiveScan)
 		if unknownConditions > 0 {
 			taskLog("WARN", "自定义指纹扫描摘要：未知条件=%d，类型=%s", unknownConditions, strings.Join(conditionTypes, ","))
 		}
@@ -1070,11 +987,12 @@ func checkByIsHTTPFlag(asset *Asset) (bool, bool) {
 }
 
 func checkByGlobalChecker(asset *Asset) (bool, bool) {
-	if globalHttpServiceChecker == nil {
+	checker := GetHttpServiceChecker()
+	if checker == nil {
 		return false, false
 	}
 	service := strings.ToLower(asset.Service)
-	if isHttp, found := globalHttpServiceChecker.IsHttpService(service); found {
+	if isHttp, found := checker.IsHttpService(service); found {
 		return isHttp, true
 	}
 	return false, false
@@ -1082,10 +1000,11 @@ func checkByGlobalChecker(asset *Asset) (bool, bool) {
 
 // checkByNonHttpPorts 检查是否在配置的非HTTP端口列表中
 func checkByNonHttpPorts(asset *Asset) (bool, bool) {
-	if globalHttpServiceChecker == nil {
+	checker := GetHttpServiceChecker()
+	if checker == nil {
 		return false, false
 	}
-	if globalHttpServiceChecker.IsNonHttpPort(asset.Port) {
+	if checker.IsNonHttpPort(asset.Port) {
 		return false, true // 明确排除
 	}
 	return false, false
@@ -1128,8 +1047,8 @@ func checkByEmptyService(asset *Asset) (bool, bool) {
 
 	// 如果全局检查器存在，检查服务名是否在配置中
 	// 对于不在配置中的未知服务（如cbt），也尝试HTTP探测
-	if globalHttpServiceChecker != nil {
-		if _, found := globalHttpServiceChecker.IsHttpService(strings.ToLower(asset.Service)); !found {
+	if checker := GetHttpServiceChecker(); checker != nil {
+		if _, found := checker.IsHttpService(strings.ToLower(asset.Service)); !found {
 			// 服务名不在配置中，尝试HTTP探测
 			return true, true
 		}
@@ -1146,17 +1065,24 @@ type HttpServiceChecker interface {
 	CheckIsHttp(serviceName string, port int) bool
 }
 
-// 全局HTTP服务检查器
-var globalHttpServiceChecker HttpServiceChecker
+// 全局HTTP服务检查器：Worker 在每个指纹阶段前整体替换，读取须与替换并发安全。
+var httpServiceCheckerState struct {
+	sync.RWMutex
+	checker HttpServiceChecker
+}
 
 // SetHttpServiceChecker 设置全局HTTP服务检查器
 func SetHttpServiceChecker(checker HttpServiceChecker) {
-	globalHttpServiceChecker = checker
+	httpServiceCheckerState.Lock()
+	httpServiceCheckerState.checker = checker
+	httpServiceCheckerState.Unlock()
 }
 
 // GetHttpServiceChecker 获取全局HTTP服务检查器
 func GetHttpServiceChecker() HttpServiceChecker {
-	return globalHttpServiceChecker
+	httpServiceCheckerState.RLock()
+	defer httpServiceCheckerState.RUnlock()
+	return httpServiceCheckerState.checker
 }
 
 // buildTargetURL keeps the legacy call shape while routing the decision through
@@ -1197,7 +1123,7 @@ func (s *FingerprintScanner) runAdditionalFingerprint(ctx context.Context, asset
 	// httpx 正常情况下已获取 body/title；若为空（重定向丢失、超时截断等异常），使用内置客户端兜底
 	var bodyBytes []byte
 	if asset.HttpBody == "" || asset.Title == "" {
-		resp, err := s.client.Get(targetUrl)
+		resp, err := s.clientFor(ctx).Get(targetUrl)
 		if err == nil {
 			defer resp.Body.Close()
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024*1024))
@@ -1271,7 +1197,7 @@ func (s *FingerprintScanner) runAdditionalFingerprint(ctx context.Context, asset
 		existingIconData := asset.IconData
 
 		// 传入 HTML body 用于解析 <link rel="icon"> 标签发现自定义favicon路径
-		iconHash, iconData := s.getIconHashWithData(targetUrl, asset.HttpBody)
+		iconHash, iconData := s.getIconHashWithData(ctx, targetUrl, asset.HttpBody)
 		if len(iconData) > 0 {
 			// 内置获取成功，使用内置数据
 			asset.IconData = iconData
@@ -1286,7 +1212,7 @@ func (s *FingerprintScanner) runAdditionalFingerprint(ctx context.Context, asset
 	}
 
 	// 如果启用自定义指纹引擎，使用自定义格式的规则进行识别
-	if opts.CustomEngine && s.customFingerprintEngine != nil {
+	if engine := s.customEngine(); opts.CustomEngine && engine != nil {
 		// 使用原始字节数据进行GBK编码匹配
 		if len(bodyBytes) == 0 {
 			bodyBytes = []byte(asset.HttpBody)
@@ -1316,7 +1242,7 @@ func (s *FingerprintScanner) runAdditionalFingerprint(ctx context.Context, asset
 			BodyTruncated:   strings.Contains(strings.ToLower(asset.HttpBody), "[truncated]"),
 			HeaderTruncated: strings.Contains(strings.ToLower(asset.HttpHeader), "[truncated]"),
 		}
-		findings := s.customFingerprintEngine.MatchWithEvidence(fpData)
+		findings := engine.MatchWithEvidence(fpData)
 		applyGovernedFingerprintFindings(asset, appResults, findings, taskLog)
 	}
 
@@ -1376,7 +1302,7 @@ func (s *FingerprintScanner) fetchCertsForAssets(ctx context.Context, assets []*
 
 // getIconHashWithData 获取favicon的hash值和原始数据
 // htmlBody: 可选的HTML body内容，用于解析 <link rel="icon"> 标签发现自定义favicon路径
-func (s *FingerprintScanner) getIconHashWithData(baseUrl string, htmlBody string) (string, []byte) {
+func (s *FingerprintScanner) getIconHashWithData(ctx context.Context, baseUrl string, htmlBody string) (string, []byte) {
 	// 构建favicon候选路径列表
 	faviconPaths := []string{}
 
@@ -1404,7 +1330,13 @@ func (s *FingerprintScanner) getIconHashWithData(baseUrl string, htmlBody string
 				iconUrl = baseUrl + p
 			}
 
-			resp, err := s.client.Get(iconUrl)
+			req, err := http.NewRequest(http.MethodGet, iconUrl, nil)
+			if err != nil {
+				return false, "", nil
+			}
+			// 用完即断：Go 1.27 起未读完的 404 页面也会保留连接，逐站查找时连接和代理隧道会不断堆积。
+			req.Close = true
+			resp, err := s.clientFor(ctx).Do(req)
 			if err != nil {
 				return false, "", nil
 			}
@@ -1507,7 +1439,7 @@ func (s *FingerprintScanner) fingerprint(ctx context.Context, asset *Asset, opts
 		}
 
 		targetUrl := buildTargetURL(scheme, asset.Host, asset.Port)
-		resp, err := s.client.Get(targetUrl)
+		resp, err := s.clientFor(ctx).Get(targetUrl)
 		if err != nil {
 			continue
 		}
@@ -1545,7 +1477,7 @@ func (s *FingerprintScanner) fingerprint(ctx context.Context, asset *Asset, opts
 		// 获取Icon Hash和原始数据
 		var faviconMMH3Hash string
 		if opts.IconHash {
-			iconHash, iconData := s.getIconHashWithData(targetUrl, asset.HttpBody)
+			iconHash, iconData := s.getIconHashWithData(ctx, targetUrl, asset.HttpBody)
 			if iconHash != "" {
 				asset.IconHash = iconHash // getIconHashWithData 返回 MMH3 hash
 			}
@@ -1572,7 +1504,7 @@ func (s *FingerprintScanner) fingerprint(ctx context.Context, asset *Asset, opts
 		}
 
 		// 使用自定义指纹引擎
-		if opts.CustomEngine && s.customFingerprintEngine != nil {
+		if engine := s.customEngine(); opts.CustomEngine && engine != nil {
 			fpData := &FingerprintData{
 				Title:         asset.Title,
 				Body:          asset.HttpBody,
@@ -1585,7 +1517,7 @@ func (s *FingerprintScanner) fingerprint(ctx context.Context, asset *Asset, opts
 				Cookies:       resp.Header.Get("Set-Cookie"),
 				BodyTruncated: len(body) > 50*1024 || strings.Contains(strings.ToLower(asset.HttpBody), "[truncated]"),
 			}
-			findings := s.customFingerprintEngine.MatchWithEvidence(fpData)
+			findings := engine.MatchWithEvidence(fpData)
 			applyGovernedFingerprintFindings(asset, appResults, findings, taskLog)
 		}
 
@@ -1681,7 +1613,7 @@ func (s *FingerprintScanner) identifyWithWappalyzer(headers http.Header, body []
 }
 
 // getIconHash 获取favicon的hash值
-func (s *FingerprintScanner) getIconHash(baseUrl string) string {
+func (s *FingerprintScanner) getIconHash(ctx context.Context, baseUrl string) string {
 	// 尝试常见的favicon路径
 	faviconPaths := []string{
 		"/favicon.ico",
@@ -1693,7 +1625,7 @@ func (s *FingerprintScanner) getIconHash(baseUrl string) string {
 	for _, path := range faviconPaths {
 		match, hash := func(p string) (bool, string) {
 			iconUrl := baseUrl + p
-			resp, err := s.client.Get(iconUrl)
+			resp, err := s.clientFor(ctx).Get(iconUrl)
 			if err != nil {
 				return false, ""
 			}
@@ -1769,16 +1701,17 @@ func (s *FingerprintScanner) takeScreenshot(ctx context.Context, targetUrl strin
 		return ""
 	}
 
-	browserCtx, err := getGlobalBrowser(taskLog)
+	target, err := screenshotTargetFor(egress.FromContext(ctx))
 	if err != nil {
-		taskLog("ERROR", "[Chromedp] Failed to get global browser: %v, skipping screenshot for %s", err, targetUrl)
+		taskLog("WARN", "[Chromedp] skip screenshot for %s: %v", targetUrl, err)
 		return ""
 	}
+	defer target.release()
 
 	// 从共享浏览器派生 Tab 上下文
 	// 注意：chromedp.WithErrorf 是 BrowserOption，不能在 Tab 派生时使用，
 	// 否则触发 "WithBrowserOption can only be used when allocating a new browser" panic
-	taskCtx, taskCancel := chromedp.NewContext(browserCtx)
+	taskCtx, taskCancel := chromedp.NewContext(target.browser.ctx)
 	defer taskCancel()
 
 	type screenshotResult struct {
@@ -1791,28 +1724,38 @@ func (s *FingerprintScanner) takeScreenshot(ctx context.Context, targetUrl strin
 		defer taskCancel()
 
 		var buf []byte
-		var pageHeight int64
-
-		err := chromedp.Run(taskCtx,
+		actions := []chromedp.Action[chromedp.Void]{
 			chromedp.Navigate(targetUrl),
-			chromedp.WaitReady("body", chromedp.ByQuery),
-			chromedp.ActionFunc(func(ctx context.Context) error {
-				time.Sleep(3 * time.Second)
-				return nil
-			}),
-			chromedp.Evaluate(`document.body.scrollHeight`, &pageHeight),
-			chromedp.ActionFunc(func(ctx context.Context) error {
-				if pageHeight < 1080 {
-					pageHeight = 1080
+			chromedp.WaitReady(chromedp.CSS("body")),
+			chromedp.Sleep(3 * time.Second),
+			chromedp.Func(func(ctx context.Context, tab *chromedp.Target) error {
+				pageHeight, err := chromedp.Evaluate[int64](`document.body.scrollHeight`)(ctx, tab)
+				if err != nil {
+					return err
 				}
-				return chromedp.EmulateViewport(1920, pageHeight).Do(ctx)
+				// A page can report an arbitrary height; an uncapped viewport allocates the whole bitmap.
+				pageHeight = min(max(pageHeight, 1080), maxScreenshotHeight)
+				_, err = chromedp.EmulateViewport(1920, pageHeight)(ctx, tab)
+				return err
 			}),
-			chromedp.Evaluate(`window.scrollTo(0, 0)`, nil),
-			chromedp.Sleep(2*time.Second),
-			chromedp.FullScreenshot(&buf, 90),
-		)
+			chromedp.Evaluate[chromedp.Void](`window.scrollTo(0, 0)`),
+			chromedp.Sleep(2 * time.Second),
+			chromedp.Func(func(ctx context.Context, tab *chromedp.Target) (err error) {
+				buf, err = captureFullPage(ctx, tab)
+				return err
+			}),
+		}
+		if target.auth != nil {
+			// 拦截请求后由 answerProxyAuth 应答代理认证并放行其余请求。
+			actions = append([]chromedp.Action[chromedp.Void]{answerProxyAuth(target.auth)}, actions...)
+		}
+		err := chromedp.Do(taskCtx, actions...)
 
 		if err != nil {
+			if target.exited() {
+				// 浏览器进程已经退出：从出口上摘下，下一次截图重新启动。
+				target.drop()
+			}
 			ch <- screenshotResult{"", err}
 			return
 		}
@@ -2230,12 +2173,13 @@ func (s *FingerprintScanner) RunActiveFingerprint(ctx context.Context, assets []
 		}
 	}
 
-	if s.customFingerprintEngine == nil {
+	engine := s.customEngine()
+	if engine == nil {
 		taskLog("INFO", "Active fingerprint: no custom engine configured, skipping")
 		return
 	}
 
-	activeCount := s.customFingerprintEngine.GetActiveFingerprintCount()
+	activeCount := engine.GetActiveFingerprintCount()
 	if activeCount == 0 {
 		taskLog("INFO", "Active fingerprint: no active fingerprints loaded, skipping")
 		return
@@ -2281,7 +2225,7 @@ func (s *FingerprintScanner) RunActiveFingerprint(ctx context.Context, assets []
 	changedAssets := make(map[*Asset]struct{})
 
 	// 获取主动指纹列表
-	activeFingerprints := s.customFingerprintEngine.GetActiveFingerprints()
+	activeFingerprints := engine.GetActiveFingerprints()
 
 	// 请求计数器
 	var requestCount int32
@@ -2358,7 +2302,7 @@ dispatch:
 						return
 					}
 
-					resp, err := s.client.Do(req)
+					resp, err := s.clientFor(ctx).Do(req)
 					if err != nil {
 						// 记录超时
 						timeoutMu.Lock()
@@ -2395,7 +2339,7 @@ dispatch:
 					}
 
 					// 匹配指纹
-					if s.customFingerprintEngine.MatchActiveFingerprint(fp, fpData) {
+					if engine.MatchActiveFingerprint(fp, fpData) {
 						// 404页面通常不算匹配成功（除非是特定指纹如ThinkPHP）
 						if resp.StatusCode == 404 && !strings.Contains(strings.ToLower(fp.Name), "thinkphp") {
 							return

@@ -58,13 +58,16 @@ func (s *CustomImportService) importCustomFingerprints(ctx context.Context, base
 	}
 
 	startTime := time.Now()
-	totalImported := 0
+	var docs []model.Fingerprint
 	totalSkipped := 0
 
 	logx.Infof("[CustomImport] Starting import fingerprints from: %s", fingerDir)
 
 	err := filepath.Walk(fingerDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil || info.IsDir() {
+		if err != nil {
+			return err
+		}
+		if info.IsDir() {
 			return nil
 		}
 
@@ -75,25 +78,20 @@ func (s *CustomImportService) importCustomFingerprints(ctx context.Context, base
 
 		data, err := os.ReadFile(path)
 		if err != nil {
-			return nil
+			return err
 		}
 
 		fingerprints, skipped := parseARLFingerprints(string(data))
 		totalSkipped += skipped
 
 		for _, fp := range fingerprints {
-			doc := &model.Fingerprint{
+			docs = append(docs, model.Fingerprint{
 				Name:      fp.Name,
 				Rule:      fp.Rule,
 				Source:    "custom",
 				IsBuiltin: false,
 				Enabled:   true,
-			}
-			if err := s.fingerprintModel.Upsert(ctx, doc); err != nil {
-				totalSkipped++
-			} else {
-				totalImported++
-			}
+			})
 		}
 
 		return nil
@@ -101,7 +99,14 @@ func (s *CustomImportService) importCustomFingerprints(ctx context.Context, base
 
 	if err != nil {
 		logx.Errorf("[CustomImport] Walk fingerprints error: %v", err)
+		return
 	}
+	totalImported, err := s.fingerprintModel.SeedCustomRules(ctx, docs)
+	if err != nil {
+		logx.Errorf("[CustomImport] Fingerprint initialization failed: %v", err)
+		return
+	}
+	totalSkipped += len(docs) - totalImported
 
 	duration := time.Since(startTime)
 	logx.Infof("[CustomImport] Fingerprints import completed: %d imported, %d skipped in %v", totalImported, totalSkipped, duration)
@@ -142,7 +147,7 @@ func (s *CustomImportService) importActiveFingerprints(ctx context.Context, base
 	}
 
 	startTime := time.Now()
-	totalImported := 0
+	var docs []model.ActiveFingerprint
 	totalSkipped := 0
 
 	logx.Infof("[CustomImport] Starting import active fingerprints from: %s", activePathsFile)
@@ -166,19 +171,18 @@ func (s *CustomImportService) importActiveFingerprints(ctx context.Context, base
 			continue
 		}
 
-		doc := &model.ActiveFingerprint{
+		docs = append(docs, model.ActiveFingerprint{
 			Name:    name,
 			Paths:   paths,
 			Enabled: true,
-		}
-
-		if err := s.activeFingerprintModel.Upsert(ctx, doc); err != nil {
-			logx.Debugf("[CustomImport] Upsert active fingerprint '%s' error: %v", name, err)
-			totalSkipped++
-		} else {
-			totalImported++
-		}
+		})
 	}
+	totalImported, err := s.activeFingerprintModel.SeedBuiltins(ctx, docs)
+	if err != nil {
+		logx.Errorf("[CustomImport] Active fingerprint initialization failed: %v", err)
+		return
+	}
+	totalSkipped += len(docs) - totalImported
 
 	duration := time.Since(startTime)
 	logx.Infof("[CustomImport] Active fingerprints import completed: %d imported, %d skipped in %v", totalImported, totalSkipped, duration)
@@ -219,13 +223,11 @@ func (s *CustomImportService) importCustomPocs(ctx context.Context, baseDir stri
 			return nil
 		}
 
-		existing, _ := s.customPocModel.FindByTemplateId(ctx, poc.TemplateId)
-		if existing != nil {
-			totalSkipped++
-			return nil
+		inserted, err := s.customPocModel.SeedBuiltin(ctx, *poc)
+		if err != nil {
+			return err
 		}
-
-		if err := s.customPocModel.Insert(ctx, poc); err != nil {
+		if inserted == 0 {
 			totalSkipped++
 		} else {
 			totalImported++
@@ -236,6 +238,7 @@ func (s *CustomImportService) importCustomPocs(ctx context.Context, baseDir stri
 
 	if err != nil {
 		logx.Errorf("[CustomImport] Walk POCs error: %v", err)
+		return
 	}
 
 	duration := time.Since(startTime)
@@ -335,9 +338,9 @@ func parseNucleiPoc(content string) *model.CustomPoc {
 	}
 }
 
-
 // 为了兼容性，在ServiceContext中添加这些方法的包装
 type SyncMethods struct {
+	rulesRoot          string
 	nucleiSync         *NucleiSyncService
 	fingerprintSync    *FingerprintSyncService
 	customImport       *CustomImportService
@@ -374,7 +377,12 @@ func (s *SyncMethods) SetWeakpassDictModel(model *model.WeakpassDictModel) {
 }
 
 func (s *SyncMethods) SyncNucleiTemplates() {
-	s.nucleiSync.SyncTemplates(context.Background())
+	s.nucleiSync.syncTemplates(context.Background(), true)
+}
+
+// SyncLocalTemplates 是显式同步入口，独立于启动时的初始化历史。
+func (s *SyncMethods) SyncLocalTemplates() {
+	s.nucleiSync.syncTemplates(context.Background(), false)
 }
 
 func (s *SyncMethods) SyncWappalyzerFingerprints() {
@@ -407,6 +415,17 @@ func (s *SyncMethods) GetStats() map[string]int {
 	return s.nucleiSync.GetStats()
 }
 
+func (s *SyncMethods) builtinPath(name string) string {
+	if s.rulesRoot != "" {
+		return filepath.Join(s.rulesRoot, name)
+	}
+	path := filepath.Join("/app/rules", name)
+	if _, err := os.Stat(path); os.IsNotExist(err) {
+		return filepath.Join("rules", name)
+	}
+	return path
+}
+
 // initBuiltinDirScanDicts 初始化内置目录扫描字典
 func (s *SyncMethods) initBuiltinDirScanDicts(ctx context.Context) {
 	if s.dirscanDictModel == nil {
@@ -414,10 +433,7 @@ func (s *SyncMethods) initBuiltinDirScanDicts(ctx context.Context) {
 	}
 
 	// 确定字典目录路径
-	dictDir := "/app/rules/url"
-	if _, err := os.Stat(dictDir); os.IsNotExist(err) {
-		dictDir = "rules/url"
-	}
+	dictDir := s.builtinPath("url")
 	if _, err := os.Stat(dictDir); os.IsNotExist(err) {
 		logx.Info("[SyncMethods] url directory not found, skipping builtin dicts")
 		return
@@ -451,7 +467,7 @@ func (s *SyncMethods) initBuiltinDirScanDicts(ctx context.Context) {
 		fileName := filepath.Base(path)
 		dictName := strings.TrimSuffix(fileName, filepath.Ext(fileName))
 
-		dict := &model.DirScanDict{
+		dict := model.DirScanDict{
 			Name:        dictName,
 			Description: "系统内置字典",
 			Content:     content,
@@ -460,8 +476,10 @@ func (s *SyncMethods) initBuiltinDirScanDicts(ctx context.Context) {
 			IsBuiltin:   true,
 		}
 
-		if err := s.dirscanDictModel.UpsertByName(ctx, dict); err != nil {
-			logx.Errorf("[SyncMethods] Failed to upsert builtin dict %s: %v", dictName, err)
+		if inserted, err := s.dirscanDictModel.SeedBuiltin(ctx, dict); err != nil {
+			logx.Errorf("[SyncMethods] Failed to initialize builtin dict %s: %v", dictName, err)
+			totalSkipped++
+		} else if inserted == 0 {
 			totalSkipped++
 		} else {
 			totalImported++
@@ -496,10 +514,7 @@ func (s *SyncMethods) initBuiltinSubdomainDicts(ctx context.Context) {
 	}
 
 	// 确定字典目录路径
-	dictDir := "/app/rules/subdomain"
-	if _, err := os.Stat(dictDir); os.IsNotExist(err) {
-		dictDir = "rules/subdomain"
-	}
+	dictDir := s.builtinPath("subdomain")
 	if _, err := os.Stat(dictDir); os.IsNotExist(err) {
 		logx.Info("[SyncMethods] subdomain directory not found, skipping builtin subdomain dicts")
 		return
@@ -524,14 +539,6 @@ func (s *SyncMethods) initBuiltinSubdomainDicts(ctx context.Context) {
 		fileName := filepath.Base(path)
 		dictName := strings.TrimSuffix(fileName, filepath.Ext(fileName))
 
-		// 检查是否已存在同名字典，如果存在则跳过
-		existing, _ := s.subdomainDictModel.FindByName(ctx, dictName)
-		if existing != nil && existing.Name != "" {
-			logx.Debugf("[SyncMethods] Subdomain dict '%s' already exists, skipping", dictName)
-			totalSkipped++
-			return nil
-		}
-
 		// 读取文件内容
 		data, err := os.ReadFile(path)
 		if err != nil {
@@ -546,7 +553,7 @@ func (s *SyncMethods) initBuiltinSubdomainDicts(ctx context.Context) {
 			return nil
 		}
 
-		dict := &model.SubdomainDict{
+		dict := model.SubdomainDict{
 			Name:        dictName,
 			Description: "系统内置子域名字典",
 			Content:     content,
@@ -555,8 +562,10 @@ func (s *SyncMethods) initBuiltinSubdomainDicts(ctx context.Context) {
 			IsBuiltin:   true,
 		}
 
-		if err := s.subdomainDictModel.Insert(ctx, dict); err != nil {
+		if inserted, err := s.subdomainDictModel.SeedBuiltin(ctx, dict); err != nil {
 			logx.Errorf("[SyncMethods] Failed to insert builtin subdomain dict %s: %v", dictName, err)
+			totalSkipped++
+		} else if inserted == 0 {
 			totalSkipped++
 		} else {
 			totalImported++
@@ -580,10 +589,7 @@ func (s *SyncMethods) importHttpServiceMappings(ctx context.Context) {
 	}
 
 	// 确定配置目录路径
-	configDir := "/app/rules/http-service"
-	if _, err := os.Stat(configDir); os.IsNotExist(err) {
-		configDir = "rules/http-service"
-	}
+	configDir := s.builtinPath("http-service")
 	if _, err := os.Stat(configDir); os.IsNotExist(err) {
 		logx.Info("[SyncMethods] http-service directory not found, skipping HTTP service mappings import")
 		return
@@ -591,60 +597,58 @@ func (s *SyncMethods) importHttpServiceMappings(ctx context.Context) {
 
 	logx.Infof("[SyncMethods] Importing HTTP service mappings from: %s", configDir)
 
-	totalImported := 0
-	totalSkipped := 0
-
-	err := filepath.Walk(configDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil || info.IsDir() {
-			return nil
-		}
-
-		// 只处理 .txt 文件
-		ext := strings.ToLower(filepath.Ext(path))
-		if ext != ".txt" {
-			return nil
-		}
-
-		// 读取文件内容
-		data, err := os.ReadFile(path)
-		if err != nil {
-			logx.Errorf("[SyncMethods] Failed to read HTTP service config file %s: %v", path, err)
-			return nil
-		}
-
-		content := string(data)
-		if strings.TrimSpace(content) == "" {
-			return nil
-		}
-
-		// 解析并导入
-		imported, skipped := s.parseAndImportHttpServiceConfig(ctx, content)
-		totalImported += imported
-		totalSkipped += skipped
-
-		return nil
+	var config model.HttpServiceConfig
+	var mappings []model.HttpServiceMapping
+	err := readBuiltinText(configDir, func(content string) {
+		mappings = append(mappings, parseHttpServiceConfig(content, &config)...)
 	})
-
 	if err != nil {
 		logx.Errorf("[SyncMethods] Walk HTTP service config directory error: %v", err)
+		return
 	}
-
-	logx.Infof("[SyncMethods] HTTP service mappings import completed: %d imported, %d skipped", totalImported, totalSkipped)
+	// 新库保留原先的默认端口与所有出厂文件的合并结果。旧库不合并用户配置。
+	if len(config.HttpPorts)+len(config.HttpsPorts)+len(config.NonHttpPorts) > 0 {
+		current, err := s.httpServiceModel.GetConfig(ctx)
+		if err != nil {
+			logx.Errorf("[SyncMethods] Failed to read HTTP service config: %v", err)
+			return
+		}
+		if current.Id.IsZero() {
+			config.HttpPorts = mergeUniquePorts(current.HttpPorts, config.HttpPorts)
+			config.HttpsPorts = mergeUniquePorts(current.HttpsPorts, config.HttpsPorts)
+			config.NonHttpPorts = mergeUniquePorts(current.NonHttpPorts, config.NonHttpPorts)
+		}
+	}
+	inserted, err := s.httpServiceModel.SeedBuiltins(ctx, config, mappings)
+	if err != nil {
+		logx.Errorf("[SyncMethods] HTTP service initialization failed: %v", err)
+		return
+	}
+	logx.Infof("[SyncMethods] HTTP service mappings: %d imported, %d skipped", inserted, len(mappings)-inserted)
 }
 
-// parseAndImportHttpServiceConfig 解析并导入HTTP服务映射配置
-func (s *SyncMethods) parseAndImportHttpServiceConfig(ctx context.Context, content string) (imported, skipped int) {
+// 文件未完整读取时不得将部分内容标记为已初始化。
+func readBuiltinText(dir string, visit func(string)) error {
+	return filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if info.IsDir() || !strings.EqualFold(filepath.Ext(path), ".txt") {
+			return nil
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		visit(string(data))
+		return nil
+	})
+}
+
+func parseHttpServiceConfig(content string, config *model.HttpServiceConfig) []model.HttpServiceMapping {
 	lines := strings.Split(content, "\n")
-
-	var httpPorts, httpsPorts, nonHttpPorts []int
+	var mappings []model.HttpServiceMapping
 	currentSection := ""
-
-	// 获取现有的服务映射，用于去重
-	existingMappings, _ := s.httpServiceModel.GetMappings(ctx)
-	existingServiceNames := make(map[string]bool)
-	for _, m := range existingMappings {
-		existingServiceNames[strings.ToLower(m.ServiceName)] = true
-	}
 
 	for _, line := range lines {
 		line = strings.TrimSpace(line)
@@ -663,15 +667,15 @@ func (s *SyncMethods) parseAndImportHttpServiceConfig(ctx context.Context, conte
 		switch currentSection {
 		case "http_ports":
 			if port := parsePortLine(line); port > 0 {
-				httpPorts = append(httpPorts, port)
+				config.HttpPorts = append(config.HttpPorts, port)
 			}
 		case "https_ports":
 			if port := parsePortLine(line); port > 0 {
-				httpsPorts = append(httpsPorts, port)
+				config.HttpsPorts = append(config.HttpsPorts, port)
 			}
 		case "non_http_ports":
 			if port := parsePortLine(line); port > 0 {
-				nonHttpPorts = append(nonHttpPorts, port)
+				config.NonHttpPorts = append(config.NonHttpPorts, port)
 			}
 		case "service_mapping":
 			// 解析服务映射: serviceName=http/non_http [disabled] # description
@@ -680,49 +684,15 @@ func (s *SyncMethods) parseAndImportHttpServiceConfig(ctx context.Context, conte
 				continue
 			}
 
-			// 检查是否已存在（去重）
-			if existingServiceNames[strings.ToLower(mapping.ServiceName)] {
-				skipped++
-				continue
-			}
-
-			doc := &model.HttpServiceMapping{
+			mappings = append(mappings, model.HttpServiceMapping{
 				ServiceName: strings.ToLower(mapping.ServiceName),
 				IsHttp:      mapping.IsHttp,
 				Description: mapping.Description,
 				Enabled:     mapping.Enabled,
-			}
-			if err := s.httpServiceModel.SaveMapping(ctx, doc); err != nil {
-				logx.Debugf("[SyncMethods] Save HTTP service mapping '%s' error: %v", mapping.ServiceName, err)
-				skipped++
-			} else {
-				imported++
-				existingServiceNames[strings.ToLower(mapping.ServiceName)] = true
-			}
+			})
 		}
 	}
-
-	// 保存端口配置（如果有新的端口，合并到现有配置）
-	if len(httpPorts) > 0 || len(httpsPorts) > 0 || len(nonHttpPorts) > 0 {
-		existingConfig, _ := s.httpServiceModel.GetConfig(ctx)
-		if existingConfig != nil {
-			// 合并端口（去重）
-			httpPorts = mergeUniquePorts(existingConfig.HttpPorts, httpPorts)
-			httpsPorts = mergeUniquePorts(existingConfig.HttpsPorts, httpsPorts)
-			nonHttpPorts = mergeUniquePorts(existingConfig.NonHttpPorts, nonHttpPorts)
-		}
-
-		config := &model.HttpServiceConfig{
-			HttpPorts:    httpPorts,
-			HttpsPorts:   httpsPorts,
-			NonHttpPorts: nonHttpPorts,
-		}
-		if err := s.httpServiceModel.SaveConfig(ctx, config); err != nil {
-			logx.Errorf("[SyncMethods] Save HTTP service config error: %v", err)
-		}
-	}
-
-	return imported, skipped
+	return mappings
 }
 
 // parsePortLine 解析端口行
@@ -796,7 +766,7 @@ func mergeUniquePorts(existing, newPorts []int) []int {
 }
 
 // initBuiltinBlacklist 初始化内置黑名单规则
-// 从 rules/blacklist 目录读取默认黑名单，合并到现有黑名单（不重复导入）
+// 仅在首次初始化时写入默认黑名单。
 func (s *SyncMethods) initBuiltinBlacklist(ctx context.Context) {
 	if s.blacklistModel == nil {
 		logx.Info("[SyncMethods] BlacklistModel is nil, skipping builtin blacklist import")
@@ -804,10 +774,7 @@ func (s *SyncMethods) initBuiltinBlacklist(ctx context.Context) {
 	}
 
 	// 确定黑名单目录路径
-	blacklistDir := "/app/rules/blacklist"
-	if _, err := os.Stat(blacklistDir); os.IsNotExist(err) {
-		blacklistDir = "rules/blacklist"
-	}
+	blacklistDir := s.builtinPath("blacklist")
 	if _, err := os.Stat(blacklistDir); os.IsNotExist(err) {
 		logx.Info("[SyncMethods] blacklist directory not found, skipping builtin blacklist import")
 		return
@@ -815,47 +782,10 @@ func (s *SyncMethods) initBuiltinBlacklist(ctx context.Context) {
 
 	logx.Infof("[SyncMethods] Importing builtin blacklist from: %s", blacklistDir)
 
-	// 获取现有黑名单规则
-	existingConfig, err := s.blacklistModel.Get(ctx)
-	if err != nil {
-		logx.Errorf("[SyncMethods] Failed to get existing blacklist: %v", err)
-		return
-	}
-
-	// 解析现有规则到集合（用于去重）
-	existingRules := make(map[string]bool)
-	if existingConfig != nil && existingConfig.Rules != "" {
-		for _, rule := range model.ParseBlacklistRules(existingConfig.Rules) {
-			existingRules[strings.ToLower(rule)] = true
-		}
-	}
-
-	// 收集新规则
+	seen := make(map[string]bool)
 	var newRules []string
-	totalImported := 0
-	totalSkipped := 0
-
-	err = filepath.Walk(blacklistDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil || info.IsDir() {
-			return nil
-		}
-
-		// 只处理 .txt 文件
-		if !strings.HasSuffix(strings.ToLower(path), ".txt") {
-			return nil
-		}
-
-		// 读取文件内容
-		data, err := os.ReadFile(path)
-		if err != nil {
-			logx.Errorf("[SyncMethods] Failed to read blacklist file %s: %v", path, err)
-			return nil
-		}
-
-		content := string(data)
-		lines := strings.Split(content, "\n")
-
-		for _, line := range lines {
+	err := readBuiltinText(blacklistDir, func(content string) {
+		for _, line := range strings.Split(content, "\n") {
 			line = strings.TrimSpace(line)
 			// 跳过空行和注释
 			if line == "" || strings.HasPrefix(line, "#") {
@@ -864,50 +794,24 @@ func (s *SyncMethods) initBuiltinBlacklist(ctx context.Context) {
 
 			// 检查是否已存在（去重，忽略大小写）
 			ruleLower := strings.ToLower(line)
-			if existingRules[ruleLower] {
-				totalSkipped++
+			if seen[ruleLower] {
 				continue
 			}
-
-			// 添加新规则
 			newRules = append(newRules, line)
-			existingRules[ruleLower] = true
-			totalImported++
+			seen[ruleLower] = true
 		}
-
-		return nil
 	})
 
 	if err != nil {
 		logx.Errorf("[SyncMethods] Walk blacklist directory error: %v", err)
+		return
 	}
-
-	// 如果有新规则，合并并保存
 	if len(newRules) > 0 {
-		// 合并规则
-		var allRules string
-		if existingConfig != nil && existingConfig.Rules != "" {
-			allRules = existingConfig.Rules + "\n" + strings.Join(newRules, "\n")
-		} else {
-			allRules = strings.Join(newRules, "\n")
+		if inserted, err := s.blacklistModel.SeedBuiltin(ctx, strings.Join(newRules, "\n")); err != nil {
+			logx.Errorf("[SyncMethods] Failed to initialize blacklist: %v", err)
+		} else if inserted > 0 {
+			logx.Infof("[SyncMethods] Initialized blacklist with %d rules", len(newRules))
 		}
-
-		// 保存更新后的黑名单
-		config := &model.BlacklistConfig{
-			Rules:  allRules,
-			Status: "enable",
-		}
-		if existingConfig != nil && !existingConfig.Id.IsZero() {
-			config.Id = existingConfig.Id
-		}
-
-		if err := s.blacklistModel.Save(ctx, config); err != nil {
-			logx.Errorf("[SyncMethods] Failed to save blacklist: %v", err)
-		} else {
-			logx.Infof("[SyncMethods] Builtin blacklist imported: %d new rules, %d skipped (already exist)", totalImported, totalSkipped)
-		}
-	} else {
-		logx.Infof("[SyncMethods] Builtin blacklist: no new rules to import (%d already exist)", totalSkipped)
 	}
 }
 
@@ -919,30 +823,16 @@ func (s *SyncMethods) initBuiltinWeakpassDicts(ctx context.Context) {
 		return
 	}
 
-	// 确定字典目录路径
-	dictDir := "/app/rules/weakpass"
-	if _, err := os.Stat(dictDir); os.IsNotExist(err) {
-		dictDir = "rules/weakpass"
-	}
-	if _, err := os.Stat(dictDir); os.IsNotExist(err) {
-		// 尝试多个可能的路径
-		possiblePaths := []string{
-			"rules/weakpass/default-weakpass.txt",
-			"../rules/weakpass/default-weakpass.txt",
-			"../../rules/weakpass/default-weakpass.txt",
-		}
-		for _, p := range possiblePaths {
-			if _, err := os.Stat(p); err == nil {
-				dictDir = p
+	path := s.builtinPath("weakpass/default-weakpass.txt")
+	if s.rulesRoot == "" {
+		for _, parent := range []string{"..", "../.."} {
+			if _, err := os.Stat(path); !os.IsNotExist(err) {
 				break
 			}
+			path = filepath.Join(parent, "rules/weakpass/default-weakpass.txt")
 		}
 	}
-
-	logx.Infof("[SyncMethods] Initializing builtin weakpass dicts from: %s", dictDir)
-
-	// 调用模型的初始化方法
-	if err := s.weakpassDictModel.InitBuiltinDicts(ctx); err != nil {
+	if err := s.weakpassDictModel.InitBuiltinDicts(ctx, path); err != nil {
 		logx.Errorf("[SyncMethods] Failed to init builtin weakpass dicts: %v", err)
 	} else {
 		logx.Info("[SyncMethods] Builtin weakpass dicts initialized successfully")

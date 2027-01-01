@@ -2,12 +2,12 @@ package logic
 
 import (
 	"context"
-	"errors"
 	"strings"
 
 	"cscan/api/internal/svc"
 	"cscan/api/internal/types"
 	"cscan/internal/model"
+	"cscan/pkg/xerr"
 
 	"gopkg.in/yaml.v3"
 )
@@ -26,18 +26,18 @@ func NewActiveFingerprintImportLogic(ctx context.Context, svcCtx *svc.ServiceCon
 
 func (l *ActiveFingerprintImportLogic) ActiveFingerprintImport(req *types.ActiveFingerprintImportReq) (*types.ActiveFingerprintImportResp, error) {
 	if req.Content == "" {
-		return nil, errors.New("内容不能为空")
+		return nil, xerr.NewParamError("内容不能为空")
 	}
 
 	// 解析YAML（dir.yaml格式：AppName: ["/path1", "/path2"]）
 	var dirYaml map[string][]string
 	err := yaml.Unmarshal([]byte(req.Content), &dirYaml)
 	if err != nil {
-		return nil, errors.New("YAML解析失败: " + err.Error())
+		return nil, xerr.NewParamError("导入文件格式错误")
 	}
 
 	if len(dirYaml) == 0 {
-		return nil, errors.New("未找到有效的指纹规则")
+		return nil, xerr.NewParamError("未找到有效的指纹规则")
 	}
 
 	// 转换为ActiveFingerprint
@@ -63,7 +63,7 @@ func (l *ActiveFingerprintImportLogic) ActiveFingerprintImport(req *types.Active
 	}
 
 	if len(docs) == 0 {
-		return nil, errors.New("未找到有效的指纹规则")
+		return nil, xerr.NewParamError("未找到有效的指纹规则")
 	}
 
 	// 批量导入

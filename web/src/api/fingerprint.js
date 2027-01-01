@@ -37,7 +37,7 @@ export function batchUpdateFingerprintEnabled(data) {
 
 // 导入指纹
 export function importFingerprints(data) {
-  return request.post('/fingerprint/import', data)
+  return request.post('/fingerprint/import', data, { silentError: true })
 }
 
 // 清空自定义指纹
@@ -100,7 +100,7 @@ export function getHttpServiceConfig() {
 
 // 保存HTTP端口配置
 export function saveHttpServiceConfig(data) {
-  return request.post('/httpservice/config', data)
+  return request.post('/httpservice/config', data, { silentError: true })
 }
 
 // 导出HTTP服务映射配置

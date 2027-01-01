@@ -2,12 +2,13 @@ package logic
 
 import (
 	"context"
-	"errors"
 	"fmt"
+	"strings"
 
 	"cscan/api/internal/svc"
 	"cscan/api/internal/types"
 	"cscan/internal/model"
+	"cscan/pkg/xerr"
 
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/bson/primitive"
@@ -26,11 +27,16 @@ func NewActiveFingerprintSaveLogic(ctx context.Context, svcCtx *svc.ServiceConte
 }
 
 func (l *ActiveFingerprintSaveLogic) ActiveFingerprintSave(req *types.ActiveFingerprintSaveReq) (*types.BaseResp, error) {
-	if req.Name == "" {
-		return nil, errors.New("应用名称不能为空")
+	if strings.TrimSpace(req.Name) == "" {
+		return nil, xerr.NewParamError("应用名称不能为空")
 	}
 	if len(req.Paths) == 0 {
-		return nil, errors.New("探测路径不能为空")
+		return nil, xerr.NewParamError("探测路径不能为空")
+	}
+	for _, path := range req.Paths {
+		if !strings.HasPrefix(path, "/") || strings.TrimSpace(path) != path {
+			return nil, xerr.NewParamError("路径格式错误")
+		}
 	}
 
 	doc := &model.ActiveFingerprint{
@@ -44,7 +50,7 @@ func (l *ActiveFingerprintSaveLogic) ActiveFingerprintSave(req *types.ActiveFing
 		// 更新
 		oid, err := primitive.ObjectIDFromHex(req.Id)
 		if err != nil {
-			return nil, errors.New("无效的ID")
+			return nil, xerr.NewParamError("无效的ID")
 		}
 		doc.Id = oid
 		err = l.svcCtx.ActiveFingerprintModel.Update(l.ctx, req.Id, bson.M{

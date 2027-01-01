@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -21,6 +22,15 @@ func targetArg(args []string) string {
 	return ""
 }
 
+// httpx v1.13 drops the older cipher suites from its default handshake; without
+// -ztls, sites that offer nothing newer are stored as plain HTTP with status 400.
+func TestHttpxArgsKeepLegacyTLS(t *testing.T) {
+	args := NewHttpxScanner().httpxArgs(t.Context(), "https://legacy.example.test", &HttpxOptions{Timeout: 5})
+	if !slices.Contains(args, "-ztls") {
+		t.Fatalf("args = %q, want -ztls", args)
+	}
+}
+
 // TestHttpxAttemptOutcomeClassification proves every explicit scheme attempt
 // has a distinct result instead of collapsing to nil/zero update.
 // **Validates: Requirements 2.5**
@@ -32,12 +42,12 @@ func TestHttpxAttemptOutcomeClassification(t *testing.T) {
 		err    error
 		want   HttpxAttemptOutcome
 	}{
-		{name: "success", stdout: `{"input":"https://outcome.example.test:443","scheme":"https","status-code":200}`, want: HttpxOutcomeSuccess},
+		{name: "success", stdout: `{"input":"https://outcome.example.test:443","scheme":"https","status_code":200}`, want: HttpxOutcomeSuccess},
 		{name: "timeout", err: context.DeadlineExceeded, want: HttpxOutcomeTimeout},
 		{name: "execution error", err: errors.New("binary unavailable"), want: HttpxOutcomeExecError},
 		{name: "no output", stdout: "  \n", want: HttpxOutcomeNoOutput},
 		{name: "parse error", stdout: "not-json", want: HttpxOutcomeParseError},
-		{name: "no matching asset", stdout: `{"input":"https://other.example.test:443","scheme":"https","status-code":200}`, want: HttpxOutcomeNoMatch},
+		{name: "no matching asset", stdout: `{"input":"https://other.example.test:443","scheme":"https","status_code":200}`, want: HttpxOutcomeNoMatch},
 		{name: "explicit non http", stdout: `{"input":"https://outcome.example.test:443","failed":true,"error":"not an http service"}`, want: HttpxOutcomeNotHTTP},
 	}
 	for _, tt := range tests {
@@ -64,7 +74,7 @@ func TestHttpxScanSuccessfulUpdatePreserved(t *testing.T) {
 	s.execute = func(_ context.Context, args []string, _ ExecuteOpts) (*ExecuteResult, error) {
 		target := targetArg(args)
 		if strings.HasPrefix(target, "http://") {
-			return &ExecuteResult{Stdout: `{"input":"http://success.example.test:8080","url":"https://success.example.test/home","scheme":"https","status-code":200,"title":"Home","tech":["Nginx"],"webserver":"nginx","content-type":"text/html","content-length":123,"headers":"X-Test: yes","body":"hello","favicon-mmh3":"42","favicon":"aWNvbg=="}`}, nil
+			return &ExecuteResult{Stdout: `{"input":"http://success.example.test:8080","url":"https://success.example.test/home","scheme":"https","status_code":200,"title":"Home","tech":["Nginx"],"webserver":"nginx","content-type":"text/html","content-length":123,"headers":"X-Test: yes","body":"hello","favicon-mmh3":"42","favicon":"aWNvbg=="}`}, nil
 		}
 		return &ExecuteResult{}, nil
 	}
@@ -100,7 +110,7 @@ func TestHttpxMixedSuccessTimeoutIntegration(t *testing.T) {
 	s.execute = func(_ context.Context, args []string, _ ExecuteOpts) (*ExecuteResult, error) {
 		target := targetArg(args)
 		if target == "http://ok.example.test:8080" {
-			return &ExecuteResult{Stdout: `{"input":"http://ok.example.test:8080","scheme":"http","status-code":204,"title":"ok"}`}, nil
+			return &ExecuteResult{Stdout: `{"input":"http://ok.example.test:8080","scheme":"http","status_code":204,"title":"ok"}`}, nil
 		}
 		if strings.Contains(target, "slow.example.test") {
 			return &ExecuteResult{}, context.DeadlineExceeded

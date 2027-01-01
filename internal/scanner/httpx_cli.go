@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"cscan/internal/egress"
 	"cscan/pkg/geolocation"
 
 	"github.com/zeromicro/go-zero/core/logx"
@@ -98,7 +99,7 @@ type HttpxCLIResult struct {
 	Scheme        string   `json:"scheme"`
 	Host          string   `json:"host"`
 	Port          string   `json:"port"`
-	StatusCode    int      `json:"status-code"`
+	StatusCode    int      `json:"status_code"`
 	Title         string   `json:"title"`
 	Technologies  []string `json:"tech,omitempty"`
 	WebServer     string   `json:"webserver,omitempty"`
@@ -234,9 +235,13 @@ dispatch:
 	}()
 
 	processed := make(map[*Asset]bool)
+	route := egress.FromContext(ctx)
 	for probe := range resultChan {
 		if probe.selected != nil && probe.asset != nil && !processed[probe.asset] {
 			applyHttpxResult(probe.asset, *probe.selected)
+			if route != nil {
+				fillResolvedIPs(ctx, probe.asset)
+			}
 			processed[probe.asset] = true
 		}
 		for _, attempt := range probe.attempts {
@@ -434,7 +439,7 @@ func (s *HttpxScanner) scanSingleTargetCLI(ctx context.Context, target string, o
 	if parsed, err := url.Parse(target); err == nil {
 		attempt.Scheme = normalizeScheme(parsed.Scheme)
 	}
-	args := s.httpxArgs(target, opts)
+	args := s.httpxArgs(ctx, target, opts)
 	commandLine := FormatCommandLine("httpx", args)
 	if s.executor != nil {
 		commandLine = s.executor.CommandLine(args)
@@ -515,12 +520,13 @@ func (s *HttpxScanner) scanSingleTargetCLI(ctx context.Context, target string, o
 	return attempt
 }
 
-func (s *HttpxScanner) httpxArgs(target string, opts *HttpxOptions) []string {
+func (s *HttpxScanner) httpxArgs(ctx context.Context, target string, opts *HttpxOptions) []string {
 	threads := opts.Concurrency
 	if threads <= 0 {
 		threads = 1
 	}
-	args := []string{"-u", target, "-json", "-silent", "-timeout", fmt.Sprintf("%d", opts.Timeout), "-threads", fmt.Sprintf("%d", threads), "-disable-update-check"}
+	// -ztls 保留旧 TLS 套件：httpx v1.13 的默认握手连不上仅支持 CBC-SHA256 或 ECDHE-3DES 的站点。
+	args := []string{"-u", target, "-json", "-silent", "-timeout", fmt.Sprintf("%d", opts.Timeout), "-threads", fmt.Sprintf("%d", threads), "-disable-update-check", "-ztls"}
 	if opts.FollowRedirects {
 		args = append(args, "-follow-redirects")
 		if opts.MaxRedirects > 0 {
@@ -548,7 +554,8 @@ func (s *HttpxScanner) httpxArgs(target string, opts *HttpxOptions) []string {
 	if opts.Title {
 		args = append(args, "-title")
 	}
-	if opts.OutputIP {
+	// httpx 的 -ip 在工具内直连解析域名；出口下不传该参数，缺失的 IP 由 applyHttpxResult 经出口补齐。
+	if opts.OutputIP && egress.FromContext(ctx) == nil {
 		args = append(args, "-ip")
 	}
 	for _, h := range opts.CustomHeaders {

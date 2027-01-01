@@ -213,17 +213,16 @@ func (e *CustomFingerprintEngine) MatchActiveFingerprint(fp *model.Fingerprint, 
 		return false
 	}
 
+	// 标题回退只用于没有任何规则的指纹：有规则却未命中时不能靠标题“兜底”，
+	// 否则任何标题含产品名的页面（如错误页）都会被误判为该产品
 	hasRule := fp.Rule != "" || len(fp.HTML) > 0 || len(fp.Headers) > 0 || len(fp.Scripts) > 0
 	if !hasRule {
 		return matchTitleFallback(fp.Name, data.Title)
 	}
 	if fp.Rule != "" {
-		return e.matchRule(fp.Rule, data) || matchTitleFallback(fp.Name, data.Title)
+		return e.matchRule(fp.Rule, data)
 	}
-	if e.matchARLWebappRules(fp, data) || e.matchWappalyzerRules(fp, data) {
-		return true
-	}
-	return matchTitleFallback(fp.Name, data.Title)
+	return e.matchARLWebappRules(fp, data) || e.matchWappalyzerRules(fp, data)
 }
 
 // matchTitleFallback 通过 title 进行回退匹配

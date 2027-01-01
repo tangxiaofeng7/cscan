@@ -52,7 +52,7 @@ func (l *ActiveFingerprintValidateLogic) ActiveFingerprintValidate(req *types.Ac
 
 	// 检查在线 Worker
 	if err := checkOnlineWorkers(l.ctx, l.svcCtx); err != nil {
-		return &types.ActiveFingerprintValidateResp{Code: 500, Msg: err.Error()}, nil
+		return &types.ActiveFingerprintValidateResp{Code: 500, Msg: "当前无可用的扫描节点，请检查节点服务状态"}, nil
 	}
 
 	// 直接入队主动指纹验证任务
@@ -82,10 +82,10 @@ func (l *ActiveFingerprintValidateLogic) ActiveFingerprintValidate(req *types.Ac
 	result, err := l.waitForActiveFingerprintValidateResult(taskId, 30*time.Second)
 	if err != nil {
 		l.Logger.Errorf("ActiveFingerprintValidate: wait result failed, taskId=%s, error=%v", taskId, err)
-		return &types.ActiveFingerprintValidateResp{Code: 500, Msg: "等待验证结果超时: " + err.Error()}, nil
+		return &types.ActiveFingerprintValidateResp{Code: 500, Msg: "等待验证结果超时"}, nil
 	}
 	if result.Error != "" {
-		return &types.ActiveFingerprintValidateResp{Code: 500, Msg: result.Error}, nil
+		return &types.ActiveFingerprintValidateResp{Code: 500, Msg: "节点验证失败"}, nil
 	}
 
 	// 转换结果
@@ -141,7 +141,7 @@ func (l *ActiveFingerprintValidateLogic) waitForActiveFingerprintValidateResult(
 				Error  string               `json:"error"`
 			}
 			if err := json.Unmarshal([]byte(statusData.Result), &resultWrapper); err != nil {
-				return &WorkerActiveFpResult{Error: "解析结果失败: " + err.Error()}, nil
+				return &WorkerActiveFpResult{Error: "解析结果失败"}, nil
 			}
 			if resultWrapper.Error != "" {
 				resultWrapper.Result.Error = resultWrapper.Error

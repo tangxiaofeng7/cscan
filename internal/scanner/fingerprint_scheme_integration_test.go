@@ -72,7 +72,7 @@ func TestFingerprintSchemePipelineUsesVerifiedHTTPS(t *testing.T) {
 			}
 			response := map[string]interface{}{
 				"input": target, "url": target, "scheme": parsed.Scheme,
-				"status-code": resp.StatusCode, "title": "Local TLS",
+				"status_code": resp.StatusCode, "title": "Local TLS",
 				"webserver": "local-tls", "headers": "Content-Type: text/html",
 				"body": string(body),
 			}
@@ -180,12 +180,12 @@ func TestFingerprintSchemePreservesVerifiedNonstandardCombinations(t *testing.T)
 	}{
 		{
 			name:    "verified HTTP on 443",
-			asset:   &Asset{Host: "http443.example.test", Port: 443, Service: SchemeHTTP, IsHTTP: true, HttpStatus: "200", Title: "HTTP"},
+			asset:   &Asset{Host: "http443.example.test", Port: 443, Service: SchemeHTTP, IsHTTP: true, HttpStatus: "200", Title: "HTTP", HttpBody: "<title>HTTP</title>"},
 			wantURL: "http://http443.example.test:443", wantCert: false,
 		},
 		{
 			name:    "verified HTTPS on nonstandard port",
-			asset:   &Asset{Host: "https8448.example.test", Port: 8448, Service: SchemeHTTPS, IsHTTP: true, HttpStatus: "200", Title: "HTTPS"},
+			asset:   &Asset{Host: "https8448.example.test", Port: 8448, Service: SchemeHTTPS, IsHTTP: true, HttpStatus: "200", Title: "HTTPS", HttpBody: "<title>HTTPS</title>"},
 			wantURL: "https://https8448.example.test:8448", wantCert: true,
 		},
 	}
@@ -193,6 +193,10 @@ func TestFingerprintSchemePreservesVerifiedNonstandardCombinations(t *testing.T)
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			scanner := NewFingerprintScanner()
+			scanner.client = &http.Client{Transport: observedRoundTripFunc(func(*http.Request) (*http.Response, error) {
+				t.Error("offline fixture attempted an HTTP request")
+				return nil, fmt.Errorf("network disabled for this test")
+			})}
 			var screenshotTarget string
 			scanner.captureScreen = func(_ context.Context, target string, _ func(string, string, ...interface{})) string {
 				screenshotTarget = target
