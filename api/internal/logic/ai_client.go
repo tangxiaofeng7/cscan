@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -18,34 +19,11 @@ import (
 	"github.com/zeromicro/go-zero/core/logx"
 )
 
-// aiCallTimeout 单次 AI 研判调用超时预算
-const aiCallTimeout = 60 * time.Second
-
-// aiFailFastThreshold 连续失败熔断阈值：AI 服务连续失败达到该次数即判定中断，终止批量研判
-const aiFailFastThreshold = 5
-
-// AI 批量研判并发控制
-const (
-	defaultAIConcurrency = 1 // 默认串行，避免触发 AI 服务速率限制
-	maxAIConcurrency     = 5 // 最大并发数
-)
-
 // ai429MaxRetry 429 限流最大重试次数
 const ai429MaxRetry = 2
 
 // ai429BaseDelay 429 限流重试基础延迟（实际延迟 = baseDelay * attempt）
 const ai429BaseDelay = 5 * time.Second
-
-// clampAIConcurrency 将并发值约束到 [1, maxAIConcurrency]，无效值回退默认
-func clampAIConcurrency(n int) int {
-	if n <= 0 {
-		return defaultAIConcurrency
-	}
-	if n > maxAIConcurrency {
-		return maxAIConcurrency
-	}
-	return n
-}
 
 var (
 	// aiClient AI 调用专用连接池客户端（无客户端级超时，由调用方 context 控制）
@@ -55,7 +33,7 @@ var (
 
 // aiHTTPClient 返回 AI 调用专用客户端。
 // 默认客户端带 30s 硬超时，会截断慢速 AI 接口的响应；此处不设客户端级超时，
-// 请求生命周期完全由调用方 context（aiCallTimeout）控制。
+// 请求生命周期完全由调用方 context 控制。
 func aiHTTPClient() *http.Client {
 	aiClientOnce.Do(func() {
 		cfg := httpclient.DefaultPoolConfig()
@@ -178,13 +156,13 @@ func (c *AIClient) Chat(ctx context.Context, prompt string, maxTokens int) (stri
 			Model:       c.model,
 			Messages:    []chatMessage{{Role: "user", Content: prompt}},
 			MaxTokens:   maxTokens,
-			Temperature: 0.1, // 低温度，研判结果更稳定
+			Temperature: 0.1,
 		}
 	}
 
 	bodyBytes, err := json.Marshal(reqBody)
 	if err != nil {
-		return "", fmt.Errorf("序列化请求失败: %w", err)
+		return "", errors.New("序列化请求失败")
 	}
 
 	// 429 限流重试：AI 服务返回 429 时按递增延迟重试
@@ -210,7 +188,7 @@ func (c *AIClient) Chat(ctx context.Context, prompt string, maxTokens int) (stri
 func (c *AIClient) doChatRequest(ctx context.Context, client *http.Client, url string, headers map[string]string, bodyBytes []byte) (string, bool, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(bodyBytes))
 	if err != nil {
-		return "", false, fmt.Errorf("创建请求失败: %w", err)
+		return "", false, errors.New("创建请求失败")
 	}
 	for k, v := range headers {
 		req.Header.Set(k, v)
@@ -218,32 +196,32 @@ func (c *AIClient) doChatRequest(ctx context.Context, client *http.Client, url s
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", false, fmt.Errorf("请求AI服务失败: %w", err)
+		return "", false, clientDiagnostic("请求AI服务失败", err)
 	}
 	defer resp.Body.Close()
 
 	respBody, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return "", false, fmt.Errorf("读取响应失败: %w", err)
+		return "", false, clientDiagnostic("读取响应失败", err)
 	}
 
 	if resp.StatusCode == http.StatusTooManyRequests {
-		logx.Errorf("[AIClient] API返回429限流, body: %s", string(respBody))
-		return "", true, fmt.Errorf("AI服务限流(429): %s", truncateStr(string(respBody), 300))
+		logx.Error("[AIClient] API返回429限流")
+		return "", true, errors.New("AI服务限流(429)")
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		logx.Errorf("[AIClient] API返回非200状态: %d, body: %s", resp.StatusCode, string(respBody))
-		return "", false, fmt.Errorf("AI服务返回错误(%d): %s", resp.StatusCode, truncateStr(string(respBody), 300))
+		logx.Errorf("[AIClient] API返回非200状态: %d", resp.StatusCode)
+		return "", false, fmt.Errorf("AI服务返回错误(%d)", resp.StatusCode)
 	}
 
 	if c.protocol == "anthropic" {
 		var anthResp anthropicResponse
 		if err := json.Unmarshal(respBody, &anthResp); err != nil {
-			return "", false, fmt.Errorf("解析Anthropic响应失败: %w", err)
+			return "", false, errors.New("解析Anthropic响应失败")
 		}
 		if anthResp.Error != nil {
-			return "", false, fmt.Errorf("Anthropic API错误: %s", anthResp.Error.Message)
+			return "", false, errors.New("Anthropic API错误")
 		}
 		var texts []string
 		for _, block := range anthResp.Content {
@@ -257,10 +235,10 @@ func (c *AIClient) doChatRequest(ctx context.Context, client *http.Client, url s
 	// OpenAI协议
 	var openAIResp openAIResponse
 	if err := json.Unmarshal(respBody, &openAIResp); err != nil {
-		return "", false, fmt.Errorf("解析OpenAI响应失败: %w", err)
+		return "", false, errors.New("解析OpenAI响应失败")
 	}
 	if openAIResp.Error != nil {
-		return "", false, fmt.Errorf("OpenAI API错误: %s", openAIResp.Error.Message)
+		return "", false, errors.New("OpenAI API错误")
 	}
 	if len(openAIResp.Choices) == 0 {
 		return "", false, fmt.Errorf("AI返回结果为空")
@@ -268,10 +246,12 @@ func (c *AIClient) doChatRequest(ctx context.Context, client *http.Client, url s
 	return openAIResp.Choices[0].Message.Content, false, nil
 }
 
-// truncateStr 截断字符串
-func truncateStr(s string, maxLen int) string {
-	if len(s) <= maxLen {
-		return s
+// 网络错误可能夹带完整 URL 或响应内容。只保留可供调用方判断的上下文状态。
+func clientDiagnostic(stage string, err error) error {
+	for _, cause := range []error{context.Canceled, context.DeadlineExceeded} {
+		if errors.Is(err, cause) {
+			return fmt.Errorf("%s: %w", stage, cause)
+		}
 	}
-	return s[:maxLen] + "..."
+	return errors.New(stage)
 }

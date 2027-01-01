@@ -19,6 +19,7 @@ function mockFetch(payload, { ok = true, status = 200 } = {}) {
 }
 
 const baseConfig = { baseUrl: 'http://ai.local', apiKey: 'k-123', model: 'm-1' }
+const privateRequest = { redirect: 'error', credentials: 'omit', referrerPolicy: 'no-referrer' }
 
 describe('chat request construction', () => {
   beforeEach(() => vi.unstubAllGlobals())
@@ -28,6 +29,7 @@ describe('chat request construction', () => {
     const text = await chat({ config: { ...baseConfig, protocol: 'anthropic' }, prompt: 'p' })
     const [url, init] = fetchMock.mock.calls[0]
     expect(url).toBe('http://ai.local/v1/messages')
+    expect(init).toMatchObject({ ...privateRequest, method: 'POST' })
     expect(init.headers['x-api-key']).toBe('k-123')
     expect(init.headers['anthropic-version']).toBe('2023-06-01')
     expect(JSON.parse(init.body).messages).toEqual([{ role: 'user', content: 'p' }])
@@ -39,6 +41,7 @@ describe('chat request construction', () => {
     const text = await chat({ config: { ...baseConfig, protocol: 'openai' }, prompt: 'p' })
     const [url, init] = fetchMock.mock.calls[0]
     expect(url).toBe('http://ai.local/v1/chat/completions')
+    expect(init).toMatchObject({ ...privateRequest, method: 'POST' })
     expect(init.headers.Authorization).toBe('Bearer k-123')
     expect(text).toBe('hi')
   })
@@ -65,15 +68,24 @@ describe('chat error handling', () => {
   })
 
   test('throws NETWORK when fetch fails', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('Failed to fetch')))
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('private fixture')))
     await expect(chat({ config: { ...baseConfig, protocol: 'anthropic' }, prompt: 'p' }))
-      .rejects.toMatchObject({ code: 'NETWORK' })
+      .rejects.toMatchObject({ code: 'NETWORK', message: expect.not.stringContaining('private fixture') })
   })
 
   test('throws HTTP with status code on non-2xx', async () => {
-    mockFetch('unauthorized', { ok: false, status: 401 })
+    const text = vi.fn(async () => 'private fixture')
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, status: 401, text }))
     await expect(chat({ config: { ...baseConfig, protocol: 'anthropic' }, prompt: 'p' }))
-      .rejects.toMatchObject({ code: 'HTTP', message: expect.stringContaining('401') })
+      .rejects.toMatchObject({ code: 'HTTP', status: 401, message: expect.stringContaining('401') })
+    expect(text).not.toHaveBeenCalled()
+  })
+
+  test('invalid provider JSON never includes response text in the error', async () => {
+    const json = vi.fn().mockRejectedValue(new SyntaxError('private fixture'))
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json }))
+    await expect(chat({ config: { ...baseConfig, protocol: 'openai' }, prompt: 'p' }))
+      .rejects.toMatchObject({ code: 'INVALID_RESPONSE', message: expect.not.stringContaining('private fixture') })
   })
 
   test('AbortError is re-thrown as-is', async () => {
@@ -94,10 +106,43 @@ describe('fetchModels', () => {
     expect(models).toEqual(['claude-3', 'gpt-3.5-turbo', 'gpt-4o'])
   })
 
-  test('uses origin for models URL, stripping path from baseUrl', async () => {
+  test('keeps the legacy OpenAI models URL for a bare /anthropic path', async () => {
     const fetchMock = mockFetch({ data: [{ id: 'm1' }] })
     await fetchModels({ baseUrl: 'https://host.example.com/anthropic', apiKey: 'k', protocol: 'openai' })
     expect(fetchMock.mock.calls[0][0]).toBe('https://host.example.com/v1/models')
+  })
+
+  test.each([
+    ['anthropic', '/api/anthropic'],
+    ['anthropic', '/api/anthropic/'],
+    ['openai', '/api/paas/v4/']
+  ])('uses BigModel discovery and Bearer auth for %s at %s', async (protocol, path) => {
+    const fetchMock = mockFetch({ data: [{ id: 'm1' }] })
+    await fetchModels({ ...baseConfig, protocol, baseUrl: `https://open.bigmodel.cn${path}` })
+    const [url, init] = fetchMock.mock.calls[0]
+    expect(url).toBe('https://open.bigmodel.cn/api/paas/v4/models')
+    expect(init).toMatchObject({ ...privateRequest, method: 'GET' })
+    expect(init.headers).toEqual({ Authorization: 'Bearer k-123' })
+  })
+
+  test.each(['ai.example.org', 'open.bigmodel.cn.example.org'])('keeps the Anthropic gateway prefix on %s', async host => {
+    const fetchMock = mockFetch({ data: [{ id: 'm1' }] })
+    const baseUrl = `https://${host}/api/anthropic`
+    await fetchModels({ ...baseConfig, protocol: 'anthropic', baseUrl })
+    const [url, init] = fetchMock.mock.calls[0]
+    expect(url).toBe(`${baseUrl}/v1/models`)
+    expect(init.headers['x-api-key']).toBe('k-123')
+    expect(init.headers.Authorization).toBeUndefined()
+  })
+
+  test.each(['/gateway', '/gateway/v1/'])('preserves %s with a single v1 and no keyless auth headers', async path => {
+    const fetchMock = mockFetch({ data: [{ id: 'm1' }] })
+    await fetchModels({ protocol: 'openai', baseUrl: `https://ai.example.org${path}`, apiKey: '' })
+    const [url, init] = fetchMock.mock.calls[0]
+    expect(url).toBe('https://ai.example.org/gateway/v1/models')
+    const headers = new Headers(init.headers)
+    expect(headers.has('Authorization')).toBe(false)
+    expect(headers.has('Content-Type')).toBe(false)
   })
 
   test('uses Bearer auth for openai protocol', async () => {
@@ -123,6 +168,23 @@ describe('fetchModels', () => {
     await expect(fetchModels({ protocol: 'openai' })).rejects.toMatchObject({ code: 'NO_BASE_URL' })
   })
 
+  test.each([
+    'invalid url', 'ftp://ai.local', 'https://user:pass@ai.local', 'https://ai.local?key=test', 'https://ai.local#test'
+  ])('rejects %s before sending a key or prompt', async baseUrl => {
+    const fetchMock = mockFetch({})
+    const config = { ...baseConfig, protocol: 'openai', baseUrl }
+    await expect(fetchModels(config)).rejects.toMatchObject({ code: 'INVALID_URL' })
+    await expect(chat({ config, prompt: 'p' })).rejects.toMatchObject({ code: 'INVALID_URL' })
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  test('reports the HTTP status without exposing the provider response', async () => {
+    mockFetch('private fixture', { ok: false, status: 401 })
+    await expect(fetchModels({ ...baseConfig, protocol: 'openai' })).rejects.toMatchObject({
+      code: 'HTTP', status: 401, message: expect.not.stringContaining('private fixture')
+    })
+  })
+
   test('throws NETWORK on fetch failure', async () => {
     vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('fail')))
     await expect(fetchModels(baseConfig)).rejects.toMatchObject({ code: 'NETWORK' })
@@ -146,9 +208,11 @@ describe('loadAIConfig', () => {
   })
 
   test('falls back to defaults on error', async () => {
-    getAIConfig.mockRejectedValue(new Error('boom'))
-    vi.spyOn(console, 'error').mockImplementation(() => {})
+    getAIConfig.mockRejectedValue(Object.assign(new Error('boom'), { config: { headers: { Authorization: 'private fixture' } } }))
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
     const config = await loadAIConfig()
+    expect(log).not.toHaveBeenCalled()
+    log.mockRestore()
     expect(config).toEqual({ ...DEFAULT_AI_CONFIG, updateTime: '' })
   })
 })

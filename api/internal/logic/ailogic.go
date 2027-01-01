@@ -2,15 +2,19 @@ package logic
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/url"
 	"strings"
+	"unicode"
 
 	"cscan/api/internal/svc"
 	"cscan/api/internal/types"
 	"cscan/internal/model"
+	"cscan/pkg/xerr"
 
 	"github.com/zeromicro/go-zero/core/logx"
-	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/bson/primitive"
 )
 
 type GeneratePocLogic struct {
@@ -227,25 +231,41 @@ func NewAIConfigLogic(ctx context.Context, svcCtx *svc.ServiceContext) *AIConfig
 // GetConfig 获取AI配置
 func (l *AIConfigLogic) GetConfig() (*types.AIConfigGetResp, error) {
 	configModel := model.NewAPIConfigModel(l.svcCtx.MongoDB)
-	doc, err := configModel.FindByPlatform(l.ctx, "ai")
-	if err != nil || doc == nil {
+	doc, err := configModel.FindAIConfigForEdit(l.ctx)
+	if errors.Is(err, model.ErrAPIConfigConflict) {
+		return &types.AIConfigGetResp{Code: 409, Msg: "配置不一致，请联系管理员核对"}, nil
+	}
+	if err != nil {
+		return &types.AIConfigGetResp{Code: xerr.ServerError, Msg: "读取配置失败"}, nil
+	}
+	if doc == nil {
 		return &types.AIConfigGetResp{
 			Code: 0,
 			Msg:  "success",
 			Data: &types.AIConfig{
 				Protocol: "openai",
-				Status:   "enable",
+				Status:   model.StatusEnable,
 			},
 		}, nil
+	}
+	if doc.Status == model.StatusDisable {
+		return &types.AIConfigGetResp{Code: xerr.OK, Msg: "success", Data: &types.AIConfig{Status: model.StatusDisable}}, nil
 	}
 
 	// Key 字段存储格式: protocol|baseUrl|model
 	parts := strings.Split(doc.Key, "|")
 	protocol, baseUrl, modelName := "openai", "", ""
-	if len(parts) >= 3 {
+	// 存量公开字段可能误填了真实密钥。无法核对时保留身份、版本和已知协议，便于修复。
+	if len(parts) == 3 && (parts[0] == "openai" || parts[0] == "anthropic") {
 		protocol = parts[0]
-		baseUrl = parts[1]
-		modelName = parts[2]
+		if secret, err := openAIConfigSecret(l.svcCtx.Config.AIConfigKey, doc); err == nil {
+			if validServiceAddress(parts[1]) && !privateAIField(parts[1], secret) {
+				baseUrl = parts[1]
+			}
+			if !privateAIField(parts[2], secret) {
+				modelName = parts[2]
+			}
+		}
 	}
 
 	return &types.AIConfigGetResp{
@@ -253,9 +273,10 @@ func (l *AIConfigLogic) GetConfig() (*types.AIConfigGetResp, error) {
 		Msg:  "success",
 		Data: &types.AIConfig{
 			Id:         doc.Id.Hex(),
+			Revision:   doc.Revision,
 			Protocol:   protocol,
 			BaseUrl:    baseUrl,
-			ApiKey:     doc.Secret,
+			HasApiKey:  doc.Secret != "" || len(doc.SealedSecret) > 0,
 			Model:      modelName,
 			Status:     doc.Status,
 			CreateTime: doc.CreateTime.Format("2006-01-02 15:04:05"),
@@ -264,39 +285,109 @@ func (l *AIConfigLogic) GetConfig() (*types.AIConfigGetResp, error) {
 	}, nil
 }
 
-// SaveConfig 保存AI配置
-func (l *AIConfigLogic) SaveConfig(req *types.AIConfigSaveReq) (*types.BaseResp, error) {
-	configModel := model.NewAPIConfigModel(l.svcCtx.MongoDB)
+// 地址是公开的配置项，不能把用户名、密码或带凭据的查询串放在这里。
+func validServiceAddress(address string) bool {
+	u, err := url.Parse(address)
+	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Hostname() != "" &&
+		u.User == nil && !strings.ContainsAny(address, "|?#")
+}
 
-	// 查找现有配置
-	existing, err := configModel.FindByPlatform(l.ctx, "ai")
+func aiConfigSecret(req *types.AIConfigSaveReq, existing *model.APIConfig) (string, error) {
+	if !validServiceAddress(req.BaseUrl) || privateAIField(req.BaseUrl, req.ApiKey) || privateAIField(req.Model, req.ApiKey) ||
+		(req.Protocol != "openai" && req.Protocol != "anthropic") {
+		return "", errors.New("请检查协议、服务地址和模型名称，地址不能带凭据或查询参数")
+	}
+	if existing != nil && existing.Secret != "" &&
+		(privateAIField(req.BaseUrl, existing.Secret) || privateAIField(req.Model, existing.Secret)) {
+		return "", errors.New("服务地址和模型名称不能包含密钥")
+	}
+	if req.ClearApiKey {
+		if req.ApiKey != "" {
+			return "", errors.New("不能同时清除和替换密钥")
+		}
+		return "", nil
+	}
+	if invalidCredentialReplacement(req.ApiKey) || strings.IndexFunc(req.ApiKey, unicode.IsControl) >= 0 ||
+		aiRedaction(req.ApiKey) {
+		return "", errors.New("密钥不能仅含空白，也不能包含控制字符或使用脱敏占位符")
+	}
+	if req.ApiKey != "" {
+		return req.ApiKey, nil
+	}
+	if existing == nil || existing.Secret == "" {
+		return "", nil
+	}
+	parts := strings.Split(existing.Key, "|")
+	if len(parts) != 3 || parts[0] != req.Protocol || parts[1] != req.BaseUrl {
+		return "", errors.New("协议或服务地址已更改，请重新输入密钥或明确清除")
+	}
+	return existing.Secret, nil
+}
+
+// SaveConfig 保存AI配置
+func (l *AIConfigLogic) SaveConfig(req *types.AIConfigSaveReq) (*types.APIConfigSaveResp, error) {
+	configModel := model.NewAPIConfigModel(l.svcCtx.MongoDB)
+	conflict := &types.APIConfigSaveResp{Code: 409, Msg: "配置已变化或不可编辑，请重新读取后核对"}
+	existing, err := configModel.FindAIConfigForEdit(l.ctx)
+	if errors.Is(err, model.ErrAPIConfigConflict) {
+		return conflict, nil
+	}
+	if err != nil {
+		return &types.APIConfigSaveResp{Code: xerr.ServerError, Msg: "原配置无法核实，未保存"}, nil
+	}
+	// Bind the edit to the form the administrator actually saw. A new read
+	// here cannot supply a missing version on behalf of an older client.
+	if existing == nil {
+		if req.Id != "" || req.Revision != "" || req.ClearApiKey {
+			return conflict, nil
+		}
+	} else if existing.Status != model.StatusEnable || req.Id != existing.Id.Hex() || req.Revision != existing.Revision {
+		return conflict, nil
+	}
+	// 仅在编辑副本中打开密钥，保留原始存储状态供写入时核对。
+	edit := existing
+	if existing != nil {
+		if secret, openErr := openAIConfigSecret(l.svcCtx.Config.AIConfigKey, existing); openErr == nil {
+			current := *existing
+			current.Secret = secret
+			edit = &current
+		} else if !req.ClearApiKey && req.ApiKey == "" {
+			return &types.APIConfigSaveResp{Code: xerr.ServerError, Msg: "无法读取原密钥，未保存。请核对服务端配置或明确替换密钥"}, nil
+		}
+	}
+	secret, err := aiConfigSecret(req, edit)
+	if err != nil {
+		return &types.APIConfigSaveResp{Code: xerr.ParamError, Msg: err.Error()}, nil
+	}
+	revision := primitive.NewObjectID().Hex()
 
 	// Key 字段存储格式: protocol|baseUrl|model
 	keyValue := fmt.Sprintf("%s|%s|%s", req.Protocol, req.BaseUrl, req.Model)
+	sealed, err := sealAIConfigSecret(l.svcCtx.Config.AIConfigKey, keyValue, secret)
+	if err != nil {
+		return &types.APIConfigSaveResp{Code: xerr.ServerError, Msg: "未能加密密钥，未保存。请先配置持久化密钥"}, nil
+	}
 
-	if err == nil && existing != nil && existing.Id.Hex() != "" {
+	if existing != nil {
 		// 更新现有配置
-		err = configModel.Update(l.ctx, existing.Id.Hex(), bson.M{
-			"key":    keyValue,
-			"secret": req.ApiKey,
-			"status": "enable",
-		})
-		if err != nil {
-			return &types.BaseResp{Code: 500, Msg: "更新配置失败: " + err.Error()}, nil
-		}
+		err = configModel.UpdateAIConfig(l.ctx, existing, keyValue, sealed, revision)
 	} else {
 		// 创建新配置
 		doc := &model.APIConfig{
-			Platform: "ai",
-			Key:      keyValue,
-			Secret:   req.ApiKey,
-			Status:   "enable",
+			Platform:     "ai",
+			Key:          keyValue,
+			SealedSecret: sealed,
+			Revision:     revision,
+			Status:       model.StatusEnable,
 		}
-		err = configModel.Insert(l.ctx, doc)
-		if err != nil {
-			return &types.BaseResp{Code: 500, Msg: "保存配置失败: " + err.Error()}, nil
-		}
+		err = configModel.InsertPlatform(l.ctx, doc)
+	}
+	if errors.Is(err, model.ErrAPIConfigConflict) {
+		return conflict, nil
+	}
+	if err != nil {
+		return &types.APIConfigSaveResp{Code: xerr.ServerError, Msg: "保存配置失败"}, nil
 	}
 
-	return &types.BaseResp{Code: 0, Msg: "保存成功"}, nil
+	return &types.APIConfigSaveResp{Code: xerr.OK, Msg: "保存成功", Revision: revision}, nil
 }
