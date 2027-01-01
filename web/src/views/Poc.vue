@@ -8,10 +8,10 @@
             <el-icon :size="18" :class="persistentTask.status === 'running' ? 'rotating' : ''">
               <Loading v-if="persistentTask.status === 'running'" />
               <CircleCheck v-else-if="persistentTask.status === 'completed'" color="#67c23a" />
-              <CircleClose v-else-if="persistentTask.status === 'failed'" color="#f56c6c" />
+              <CircleClose v-else :color="persistentTask.status === 'partial' ? 'var(--el-color-warning)' : 'var(--el-color-danger)'" />
             </el-icon>
             <span class="persistent-task-title">
-              {{ persistentTask.status === 'running' ? 'POC批量验证进行中' : persistentTask.status === 'completed' ? 'POC批量验证已完成' : 'POC批量验证失败' }}
+              {{ persistentTask.status === 'running' ? 'POC批量验证进行中' : persistentTask.status === 'completed' ? 'POC批量验证已完成' : $t(persistentTask.reason) }}
             </span>
             <el-tag size="small" :type="getPocScopeTagType(persistentTask.scope)">{{ getPocScopeLabel(persistentTask.scope) }}</el-tag>
             <span class="persistent-task-url">{{ persistentTask.urlCount }} 个目标</span>
@@ -29,7 +29,7 @@
             <el-tag type="info" size="small" style="margin-left: 4px;">共 {{ persistentTask.total || 0 }} 个</el-tag>
           </div>
           <div class="persistent-task-actions">
-            <el-button v-if="persistentTask.status === 'completed'" type="primary" size="small" @click="showGlobalBatchResultDialog">
+            <el-button v-if="globalBatchValidateResults.length" type="primary" size="small" @click="showGlobalBatchResultDialog">
               查看结果
             </el-button>
             <el-button type="info" size="small" text @click="dismissPersistentTask">
@@ -44,19 +44,22 @@
       <el-tabs v-model="activeTab" @tab-change="handleTabChange" class="flex-grow-tabs">
       <!-- Nuclei默认模板 -->
       <el-tab-pane :label="$t('poc.defaultTemplates')" name="nucleiTemplates">
-        <el-card>
+        <ReadFailure v-if="nucleiTemplateFailed" @retry="loadNucleiTemplates" />
+        <el-card v-else>
           <template #header>
             <div class="card-header">
               <span>{{ $t('poc.nucleiTemplateLib') }}</span>
               <span class="card-header-hint">
                 {{ $t('poc.totalTemplates', { count: templateStats.total || 0 }) }}
               </span>
-              <el-button type="primary" size="small" style="margin-left: auto" :loading="syncLoading" @click="handleOpenDownloadDialog">
-                <el-icon><Refresh /></el-icon>{{ $t('poc.syncTemplate') }}
-              </el-button>
-              <el-button type="danger" size="small" plain style="margin-left: 10px" @click="handleClearTemplates">
-                {{ $t('poc.clearTemplates') }}
-              </el-button>
+              <div class="header-actions">
+                <el-button type="primary" size="small" :loading="syncLoading" @click="handleOpenDownloadDialog">
+                  <el-icon><Refresh /></el-icon>{{ $t('poc.syncTemplate') }}
+                </el-button>
+                <el-button type="danger" size="small" plain @click="handleClearTemplates">
+                  {{ $t('poc.clearTemplates') }}
+                </el-button>
+              </div>
             </div>
           </template>
           <p class="tip-text">
@@ -68,10 +71,10 @@
               <div class="filter-row-label">{{ $t('poc.filterSearch') }}</div>
               <div class="filter-row-controls">
                 <el-input v-model="templateFilter.keyword" :placeholder="$t('poc.searchAllPlaceholder')" clearable style="width: 320px" @keyup.enter="handleTemplateSearch" />
-                <el-select v-model="templateFilter.tag" :placeholder="$t('poc.filterTag')" clearable filterable style="width: 150px" @change="handleTemplateSearch">
+                <el-select v-model="templateFilter.tag" :aria-label="$t('poc.filterTag')" :placeholder="$t('poc.filterTag')" clearable filterable style="width: 150px" @change="handleTemplateSearch">
                   <el-option v-for="t in templateFacets.tags" :key="t.value" :label="`${t.value} (${t.count})`" :value="t.value" />
                 </el-select>
-                <el-select v-model="templateFilter.category" :placeholder="$t('poc.filterCategory')" clearable filterable style="width: 140px" @change="handleTemplateSearch">
+                <el-select v-model="templateFilter.category" :aria-label="$t('poc.filterCategory')" :placeholder="$t('poc.filterCategory')" clearable filterable style="width: 140px" @change="handleTemplateSearch">
                   <el-option v-for="c in templateFacets.categories" :key="c.value" :label="`${c.value} (${c.count})`" :value="c.value" />
                 </el-select>
                 <el-button type="primary" @click="handleTemplateSearch">{{ $t('common.search') }}</el-button>
@@ -140,6 +143,7 @@
               <div class="filter-row-controls">
                 <el-select
                   v-model="templateFilter.products"
+                  :aria-label="$t('poc.productPlaceholder')"
                   :placeholder="$t('poc.productPlaceholder')"
                   multiple
                   filterable
@@ -169,7 +173,7 @@
             :data="nucleiTemplates"
             stripe
             v-loading="nucleiTemplateLoading"
-            max-height="500"
+            v-fit-table max-height="var(--list-height, 55dvh)"
             @selection-change="handleTemplateSelectionChange"
           >
             <el-table-column type="selection" width="45" />
@@ -184,6 +188,10 @@
               <template #default="{ row }">
                 <el-tag v-if="row.protocol" effect="plain" size="small">{{ row.protocol }}</el-tag>
                 <span v-else>-</span>
+                <!-- 高风险类别（code / dos / fuzz）入库默认停用，不参与标签/等级全选 -->
+                <el-tooltip v-if="row.disabledReason" :content="$t('poc.defaultDisabledReason', { reason: row.disabledReason })" placement="top">
+                  <el-tag type="warning" size="small" style="margin-left: 4px">{{ row.disabledReason }}</el-tag>
+                </el-tooltip>
               </template>
             </el-table-column>
             <el-table-column prop="cveIds" :label="'CVE'" width="140">
@@ -219,7 +227,7 @@
             v-model:current-page="templatePagination.page"
             v-model:page-size="templatePagination.pageSize"
             :total="templatePagination.total"
-            :page-sizes="[50, 100, 200]"
+            :page-sizes="[20, 50, 100]"
             layout="total, sizes, prev, pager, next"
             class="pagination"
             @size-change="loadNucleiTemplates"
@@ -230,7 +238,8 @@
 
       <!-- 标签映射 -->
       <el-tab-pane :label="$t('poc.tagMapping')" name="tagMapping">
-        <el-card>
+        <ReadFailure v-if="tagMappingFailed" @retry="loadTagMappings" />
+        <el-card v-else>
           <template #header>
             <div class="card-header">
               <span>{{ $t('poc.appTagMappingConfig') }}</span>
@@ -245,7 +254,7 @@
           <p class="tip-text">
             {{ $t('poc.tagMappingTip') }}
           </p>
-          <el-table :data="tagMappings" stripe v-loading="tagMappingLoading" max-height="500">
+          <el-table :data="tagMappings" stripe v-loading="tagMappingLoading" v-fit-table max-height="var(--list-height, 55dvh)">
             <el-table-column prop="appName" :label="$t('poc.appName')" width="180" />
             <el-table-column prop="nucleiTags" :label="$t('poc.pocTags')" min-width="250">
               <template #default="{ row }">
@@ -274,21 +283,22 @@
 
       <!-- 自定义POC -->
       <el-tab-pane :label="$t('poc.customPoc')" name="customPoc">
-        <el-card>
+        <ReadFailure v-if="customPocFailed" @retry="loadCustomPocs" />
+        <el-card v-else>
           <template #header>
             <div class="card-header">
               <span>{{ $t('poc.customNucleiPoc') }}</span>
               <span class="card-header-hint">
                 {{ $t('poc.totalPocs', { count: pocPagination.total || 0 }) }}
               </span>
-              <div style="margin-left: auto">
-                <el-button type="danger" size="small" @click="handleClearAllPocs" :loading="clearPocLoading" style="margin-right: 10px">
+              <div class="header-actions">
+                <el-button type="danger" size="small" plain @click="handleClearAllPocs" :loading="clearPocLoading">
                   <el-icon><Delete /></el-icon>{{ $t('poc.clearPoc') }}
                 </el-button>
-                <el-button type="warning" size="small" @click="handleExportPocs" :loading="exportPocLoading" style="margin-right: 10px">
+                <el-button size="small" @click="handleExportPocs" :loading="exportPocLoading">
                   <el-icon><Download /></el-icon>{{ $t('poc.exportPoc') }}
                 </el-button>
-                <el-button type="success" size="small" @click="showImportPocDialog" style="margin-right: 10px">
+                <el-button size="small" @click="showImportPocDialog">
                   <el-icon><Upload /></el-icon>{{ $t('poc.importPoc') }}
                 </el-button>
                 <el-button type="primary" size="small" @click="showCustomPocForm()">
@@ -303,10 +313,12 @@
               <div class="filter-row-label">{{ $t('poc.filterSearch') }}</div>
               <div class="filter-row-controls">
                 <el-input v-model="customPocFilter.keyword" :placeholder="$t('poc.searchAllPlaceholder')" clearable style="width: 300px" @keyup.enter="handlePocSearch" />
-                <el-select v-model="customPocFilter.tag" :placeholder="$t('poc.filterTag')" clearable filterable style="width: 140px" @change="handlePocSearch">
+                <el-select v-model="customPocFilter.tag" :aria-label="$t('poc.filterTag')"
+                  :placeholder="$t('poc.filterTag')" clearable filterable style="width: 140px" @change="handlePocSearch">
                   <el-option v-for="t in customPocFacets.tags" :key="t.value" :label="`${t.value} (${t.count})`" :value="t.value" />
                 </el-select>
-                <el-select v-model="customPocFilter.enabled" :placeholder="$t('poc.allStatus')" clearable style="width: 110px" @change="handlePocSearch">
+                <el-select v-model="customPocFilter.enabled" :aria-label="$t('poc.allStatus')"
+                  :placeholder="$t('poc.allStatus')" clearable style="width: 110px" @change="handlePocSearch">
                   <el-option :label="$t('poc.enabled')" :value="true" />
                   <el-option :label="$t('poc.disabled')" :value="false" />
                 </el-select>
@@ -376,6 +388,7 @@
               <div class="filter-row-controls">
                 <el-select
                   v-model="customPocFilter.products"
+                  :aria-label="$t('poc.productPlaceholder')"
                   :placeholder="$t('poc.productPlaceholder')"
                   multiple
                   filterable
@@ -390,7 +403,7 @@
               </div>
             </div>
           </div>
-          <el-table :data="customPocs" stripe v-loading="customPocLoading" max-height="500">
+          <el-table :data="customPocs" stripe v-loading="customPocLoading" v-fit-table max-height="var(--list-height, 55dvh)">
             <el-table-column prop="templateId" :label="$t('poc.templateId')" width="200" show-overflow-tooltip />
             <el-table-column prop="name" :label="$t('poc.name')" min-width="160" show-overflow-tooltip />
             <el-table-column prop="severity" :label="$t('poc.severityLevel')" width="90" sortable :sort-method="sortBySeverity">
@@ -451,15 +464,16 @@
 
       <!-- 目录扫描字典 -->
       <el-tab-pane :label="$t('poc.dirscanDict')" name="dirscanDict">
-        <el-card>
+        <ReadFailure v-if="dirscanDictFailed" @retry="loadDirscanDicts" />
+        <el-card v-else>
           <template #header>
             <div class="card-header">
               <span>{{ $t('poc.dirscanDictManage') }}</span>
               <span class="card-header-hint">
                 {{ $t('poc.totalDicts', { count: dirscanDictPagination.total || 0 }) }}
               </span>
-              <div style="margin-left: auto">
-                <el-button type="danger" size="small" @click="handleClearDirscanDict" :loading="clearDictLoading" style="margin-right: 10px">
+              <div class="header-actions">
+                <el-button type="danger" size="small" plain @click="handleClearDirscanDict" :loading="clearDictLoading">
                   <el-icon><Delete /></el-icon>{{ $t('poc.clearCustomDict') }}
                 </el-button>
                 <el-button type="primary" size="small" @click="showDirscanDictForm()">
@@ -471,18 +485,18 @@
           <p class="tip-text">
             {{ $t('poc.dirscanDictTip') }}
           </p>
-          <el-table :data="dirscanDicts" stripe v-loading="dirscanDictLoading" max-height="500">
+          <el-table :data="dirscanDicts" stripe v-loading="dirscanDictLoading" v-fit-table max-height="var(--list-height, 55dvh)">
             <el-table-column prop="name" :label="$t('poc.dictName')" width="200" />
             <el-table-column prop="description" :label="$t('poc.description')" min-width="200" show-overflow-tooltip />
             <el-table-column prop="pathCount" :label="$t('poc.pathCount')" width="100" />
-            <el-table-column prop="isBuiltin" :label="$t('poc.dictType')" width="80">
+            <el-table-column prop="isBuiltin" :label="$t('poc.dictType')" :width="locale === 'en-US' ? 110 : 80">
               <template #default="{ row }">
                 <el-tag :type="row.isBuiltin ? 'info' : 'success'" size="small">
                   {{ row.isBuiltin ? $t('poc.builtin') : $t('poc.custom') }}
                 </el-tag>
               </template>
             </el-table-column>
-            <el-table-column prop="enabled" :label="$t('poc.status')" width="80">
+            <el-table-column prop="enabled" :label="$t('poc.status')" :width="locale === 'en-US' ? 110 : 80">
               <template #default="{ row }">
                 <el-tag :type="row.enabled ? 'success' : 'info'" size="small">
                   {{ row.enabled ? $t('poc.enabled') : $t('poc.disabled') }}
@@ -492,7 +506,7 @@
             <el-table-column :label="$t('poc.operation')" width="150">
               <template #default="{ row }">
                 <el-button type="primary" link size="small" @click="showDirscanDictForm(row)">{{ $t('poc.edit') }}</el-button>
-                <el-button type="danger" link size="small" @click="handleDeleteDirscanDict(row)">{{ $t('poc.delete') }}</el-button>
+                <el-button type="danger" link size="small" :disabled="row.isBuiltin !== false" @click="handleDeleteDirscanDict(row)">{{ $t('poc.delete') }}</el-button>
               </template>
             </el-table-column>
           </el-table>
@@ -511,15 +525,16 @@
 
       <!-- 子域名字典 -->
       <el-tab-pane :label="$t('poc.subdomainDict')" name="subdomainDict">
-        <el-card>
+        <ReadFailure v-if="subdomainDictFailed" @retry="loadSubdomainDicts" />
+        <el-card v-else>
           <template #header>
             <div class="card-header">
               <span>{{ $t('poc.subdomainDictManage') }}</span>
               <span class="text-muted" style="font-size: 13px; margin-left: 10px">
                 {{ $t('poc.totalDicts', { count: subdomainDictPagination.total || 0 }) }}
               </span>
-              <div style="margin-left: auto">
-                <el-button type="danger" size="small" @click="handleClearSubdomainDict" :loading="clearSubdomainDictLoading" style="margin-right: 10px">
+              <div class="header-actions">
+                <el-button type="danger" size="small" plain @click="handleClearSubdomainDict" :loading="clearSubdomainDictLoading">
                   <el-icon><Delete /></el-icon>{{ $t('poc.clearCustomDict') }}
                 </el-button>
                 <el-button type="primary" size="small" @click="showSubdomainDictForm()">
@@ -531,18 +546,18 @@
           <p class="tip-text">
             {{ $t('poc.subdomainDictTip') }}
           </p>
-          <el-table :data="subdomainDicts" stripe v-loading="subdomainDictLoading" max-height="500">
+          <el-table :data="subdomainDicts" stripe v-loading="subdomainDictLoading" v-fit-table max-height="var(--list-height, 55dvh)">
             <el-table-column prop="name" :label="$t('poc.dictName')" width="200" />
             <el-table-column prop="description" :label="$t('poc.description')" min-width="200" show-overflow-tooltip />
             <el-table-column prop="wordCount" :label="$t('poc.wordCount')" width="100" />
-            <el-table-column prop="isBuiltin" :label="$t('poc.dictType')" width="80">
+            <el-table-column prop="isBuiltin" :label="$t('poc.dictType')" :width="locale === 'en-US' ? 110 : 80">
               <template #default="{ row }">
                 <el-tag :type="row.isBuiltin ? 'info' : 'success'" size="small">
                   {{ row.isBuiltin ? $t('poc.builtin') : $t('poc.custom') }}
                 </el-tag>
               </template>
             </el-table-column>
-            <el-table-column prop="enabled" :label="$t('poc.status')" width="80">
+            <el-table-column prop="enabled" :label="$t('poc.status')" :width="locale === 'en-US' ? 110 : 80">
               <template #default="{ row }">
                 <el-tag :type="row.enabled ? 'success' : 'info'" size="small">
                   {{ row.enabled ? $t('poc.enabled') : $t('poc.disabled') }}
@@ -552,7 +567,7 @@
             <el-table-column :label="$t('poc.operation')" width="150">
               <template #default="{ row }">
                 <el-button type="primary" link size="small" @click="showSubdomainDictForm(row)">{{ $t('poc.edit') }}</el-button>
-                <el-button type="danger" link size="small" @click="handleDeleteSubdomainDict(row)">{{ $t('poc.delete') }}</el-button>
+                <el-button type="danger" link size="small" :disabled="row.isBuiltin !== false" @click="handleDeleteSubdomainDict(row)">{{ $t('poc.delete') }}</el-button>
               </template>
             </el-table-column>
           </el-table>
@@ -571,15 +586,16 @@
 
       <!-- 弱口令字典 -->
       <el-tab-pane :label="$t('poc.weakpassDict')" name="weakpassDict">
-        <el-card>
+        <ReadFailure v-if="weakpassDictFailed" @retry="loadWeakpassDicts" />
+        <el-card v-else>
           <template #header>
             <div class="card-header">
               <span>{{ $t('poc.weakpassDictManage') }}</span>
               <span class="text-muted" style="font-size: 13px; margin-left: 10px">
                 {{ $t('poc.totalDicts', { count: weakpassDictPagination.total || 0 }) }}
               </span>
-              <div style="margin-left: auto">
-                <el-button type="danger" size="small" @click="handleClearWeakpassDict" :loading="clearWeakpassDictLoading" style="margin-right: 10px">
+              <div v-if="isAdmin" class="header-actions">
+                <el-button type="danger" size="small" plain @click="handleClearWeakpassDict" :loading="clearWeakpassDictLoading">
                   <el-icon><Delete /></el-icon>{{ $t('poc.clearCustomDict') }}
                 </el-button>
                 <el-button type="primary" size="small" @click="showWeakpassDictForm()">
@@ -591,7 +607,7 @@
           <p class="tip-text">
             {{ $t('poc.weakpassDictTip') }}
           </p>
-          <el-table :data="weakpassDicts" stripe v-loading="weakpassDictLoading" max-height="500">
+          <el-table :data="weakpassDicts" stripe v-loading="weakpassDictLoading" v-fit-table max-height="var(--list-height, 55dvh)">
             <el-table-column prop="name" :label="$t('poc.dictName')" width="180" />
             <el-table-column prop="description" :label="$t('poc.description')" min-width="150" show-overflow-tooltip />
             <el-table-column prop="service" :label="$t('poc.serviceType')" width="100">
@@ -607,10 +623,11 @@
                 </el-tag>
               </template>
             </el-table-column>
+            <!-- 字典正文即明文凭据：非管理员只读元数据，编辑与删除为管理员操作 -->
             <el-table-column :label="$t('poc.operation')" width="150">
               <template #default="{ row }">
-                <el-button type="primary" link size="small" @click="showWeakpassDictForm(row)">{{ $t('poc.edit') }}</el-button>
-                <el-button type="danger" link size="small" @click="handleDeleteWeakpassDict(row)">{{ $t('poc.delete') }}</el-button>
+                <el-button v-if="isAdmin" type="primary" link size="small" @click="showWeakpassDictForm(row)">{{ $t('poc.edit') }}</el-button>
+                <el-button v-if="isAdmin" type="danger" link size="small" @click="handleDeleteWeakpassDict(row)">{{ $t('poc.delete') }}</el-button>
               </template>
             </el-table-column>
           </el-table>
@@ -629,16 +646,18 @@
 
       <!-- JSFinder 配置 -->
       <el-tab-pane :label="$t('poc.jsfinderConfigTab')" name="jsfinderConfig">
-        <el-card>
+        <ReadFailure v-if="jsfinderFailed" @retry="loadJSFinderConfigData" />
+        <el-card v-else :inert="!jsfinderReady && !jsfinderSaveLoading && !jsfinderResetLoading">
           <template #header>
             <div class="card-header">
               <span>{{ $t('poc.jsfinderConfig') }}</span>
-              <div style="margin-left: auto">
-                <el-button size="small" @click="handleResetJSFinderConfig" :loading="jsfinderResetLoading" style="margin-right: 10px">
+              <InlineFeedback v-bind="listStatus" />
+              <div class="header-actions">
+                <el-button size="small" @click="handleResetJSFinderConfig" :disabled="!jsfinderReady || jsfinderSaveLoading || jsfinderResetLoading" :loading="jsfinderResetLoading">
                   <el-icon><RefreshLeft /></el-icon>{{ $t('poc.jsfinderResetDefault') }}
                 </el-button>
-                <el-button type="primary" size="small" @click="handleSaveJSFinderConfig" :loading="jsfinderSaveLoading">
-                  <el-icon><Check /></el-icon>{{ $t('poc.save') }}
+                <el-button type="primary" size="small" @click="handleSaveJSFinderConfig" :disabled="!jsfinderReady || jsfinderSaveLoading || jsfinderResetLoading" :loading="jsfinderSaveLoading">
+                  <el-icon><Check /></el-icon>{{ t(listError && !resetError ? 'feedback.saveAgain' : 'poc.save') }}
                 </el-button>
               </div>
             </div>
@@ -654,28 +673,29 @@
             />
           </div>
           <el-row :gutter="16" v-loading="jsfinderLoading">
-            <el-col :xs="24" :md="6" v-for="field in jsfinderFields" :key="field.key" style="margin-bottom: 16px">
+            <el-col :xs="24" :sm="12" :lg="6" v-for="field in jsfinderFields" :key="field.key" style="margin-bottom: 16px">
               <div class="jsfinder-list-card">
                 <div class="jsfinder-list-title">
                   {{ $t(field.labelKey) }}
-                  <span v-if="jsfinderSearchQuery && jsfinderMatchCount(field.key) > 0" class="jsfinder-match-badge">
-                    {{ $t('poc.jsfinderMatchCount', { count: jsfinderMatchCount(field.key) }) }}
+                  <span v-if="matchedLines[field.key].length" class="jsfinder-match-badge">
+                    {{ $t('poc.jsfinderMatchCount', { count: matchedLines[field.key].length }) }}
                   </span>
                 </div>
                 <div class="jsfinder-list-hint">{{ $t(field.hintKey) }}</div>
                 <el-input
                   type="textarea"
-                  :model-value="jsfinderText(field.key)"
+                  :disabled="!jsfinderReady || jsfinderSaveLoading || jsfinderResetLoading"
+                  :model-value="listDrafts[field.key]"
                   @input="val => jsfinderUpdateText(field.key, val)"
                   :autosize="{ minRows: 8, maxRows: 20 }"
                 />
-                <div v-if="jsfinderSearchQuery && getMatchedLines(field.key).length" class="jsfinder-match-strip">
-                  <span
-                    v-for="(line, i) in getMatchedLines(field.key)"
-                    :key="i"
-                    class="jsfinder-match-chip"
-                    v-html="highlightLine(line, jsfinderSearchQuery)"
-                  />
+                <div v-if="matchedLines[field.key].length" class="jsfinder-match-strip">
+                  <span v-for="(line, i) in matchedLines[field.key]" :key="i" class="jsfinder-match-chip">
+                    <template v-for="(part, j) in highlightLine(line, jsfinderSearchQuery)" :key="j">
+                      <mark v-if="j % 2" class="jsfinder-highlight">{{ part }}</mark>
+                      <template v-else>{{ part }}</template>
+                    </template>
+                  </span>
                 </div>
               </div>
             </el-col>
@@ -684,14 +704,15 @@
       </el-tab-pane>
       </el-tabs>
       <div class="tabs-action-buttons">
-        <el-button type="warning" size="small" @click="showGlobalBatchValidateDialog">
+        <el-button type="primary" plain size="small" @click="showGlobalBatchValidateDialog">
           <el-icon><Search /></el-icon>{{ $t('poc.batchValidate') }}
         </el-button>
       </div>
     </div>
 
     <!-- 目录扫描字典编辑对话框 -->
-    <el-dialog v-model="dirscanDictDialogVisible" :title="dirscanDictForm.id ? $t('poc.editDict') : $t('poc.addDictTitle')" width="700px">
+    <AppDrawer v-model="dirscanDictDialogVisible" :title="dirscanDictForm.id ? $t('poc.editDict') : $t('poc.addDictTitle')"
+      size="700px" :locked="pendingDictionaries.has(dirscanDictForm)">
       <el-form ref="dirscanDictFormRef" :model="dirscanDictForm" :rules="dirscanDictRules" label-width="100px">
         <el-form-item :label="$t('poc.dictNameLabel')" prop="name">
           <el-input v-model="dirscanDictForm.name" :placeholder="$t('poc.dictNamePlaceholder')" />
@@ -720,13 +741,14 @@
         </el-form-item>
       </el-form>
       <template #footer>
-        <el-button @click="dirscanDictDialogVisible = false">{{ $t('poc.cancel') }}</el-button>
-        <el-button type="primary" @click="handleSaveDirscanDict">{{ $t('poc.save') }}</el-button>
+        <el-button :disabled="pendingDictionaries.has(dirscanDictForm)" @click="dirscanDictDialogVisible = false">{{ $t('poc.cancel') }}</el-button>
+        <el-button type="primary" :loading="pendingDictionaries.has(dirscanDictForm)" @click="handleSaveDirscanDict">{{ $t('poc.save') }}</el-button>
       </template>
-    </el-dialog>
+    </AppDrawer>
 
     <!-- 子域名字典编辑对话框 -->
-    <el-dialog v-model="subdomainDictDialogVisible" :title="subdomainDictForm.id ? $t('poc.editDict') : $t('poc.addDictTitle')" width="700px">
+    <AppDrawer v-model="subdomainDictDialogVisible" :title="subdomainDictForm.id ? $t('poc.editDict') : $t('poc.addDictTitle')"
+      size="700px" :locked="pendingDictionaries.has(subdomainDictForm)">
       <el-form ref="subdomainDictFormRef" :model="subdomainDictForm" :rules="subdomainDictRules" label-width="100px">
         <el-form-item :label="$t('poc.dictNameLabel')" prop="name">
           <el-input v-model="subdomainDictForm.name" :placeholder="$t('poc.dictNamePlaceholder')" />
@@ -755,13 +777,14 @@
         </el-form-item>
       </el-form>
       <template #footer>
-        <el-button @click="subdomainDictDialogVisible = false">{{ $t('poc.cancel') }}</el-button>
-        <el-button type="primary" @click="handleSaveSubdomainDict">{{ $t('poc.save') }}</el-button>
+        <el-button :disabled="pendingDictionaries.has(subdomainDictForm)" @click="subdomainDictDialogVisible = false">{{ $t('poc.cancel') }}</el-button>
+        <el-button type="primary" :loading="pendingDictionaries.has(subdomainDictForm)" @click="handleSaveSubdomainDict">{{ $t('poc.save') }}</el-button>
       </template>
-    </el-dialog>
+    </AppDrawer>
 
     <!-- 弱口令字典编辑对话框 -->
-    <el-dialog v-model="weakpassDictDialogVisible" :title="weakpassDictForm.id ? $t('poc.editDict') : $t('poc.addDictTitle')" width="700px">
+    <AppDrawer v-model="weakpassDictDialogVisible" :title="weakpassDictForm.id ? $t('poc.editDict') : $t('poc.addDictTitle')"
+      size="700px" :locked="pendingDictionaries.has(weakpassDictForm)">
       <el-form ref="weakpassDictFormRef" :model="weakpassDictForm" :rules="weakpassDictRules" label-width="100px">
         <el-form-item :label="$t('poc.dictNameLabel')" prop="name">
           <el-input v-model="weakpassDictForm.name" :placeholder="$t('poc.dictNamePlaceholder')" />
@@ -795,13 +818,13 @@
         </el-form-item>
       </el-form>
       <template #footer>
-        <el-button @click="weakpassDictDialogVisible = false">{{ $t('poc.cancel') }}</el-button>
-        <el-button type="primary" @click="handleSaveWeakpassDict">{{ $t('poc.save') }}</el-button>
+        <el-button :disabled="pendingDictionaries.has(weakpassDictForm)" @click="weakpassDictDialogVisible = false">{{ $t('poc.cancel') }}</el-button>
+        <el-button type="primary" :loading="pendingDictionaries.has(weakpassDictForm)" @click="handleSaveWeakpassDict">{{ $t('poc.save') }}</el-button>
       </template>
-    </el-dialog>
+    </AppDrawer>
 
     <!-- 标签映射编辑对话框 -->
-    <el-dialog v-model="tagMappingDialogVisible" :title="tagMappingForm.id ? $t('poc.editMapping') : $t('poc.addMappingTitle')" width="500px">
+    <AppDrawer v-model="tagMappingDialogVisible" :title="tagMappingForm.id ? $t('poc.editMapping') : $t('poc.addMappingTitle')" size="500px">
       <el-form ref="tagMappingFormRef" :model="tagMappingForm" :rules="tagMappingRules" label-width="100px">
         <el-form-item :label="$t('poc.appNameLabel')" prop="appName">
           <el-input v-model="tagMappingForm.appName" :placeholder="$t('poc.appNamePlaceholder')" />
@@ -827,10 +850,10 @@
         <el-button @click="tagMappingDialogVisible = false">{{ $t('poc.cancel') }}</el-button>
         <el-button type="primary" @click="handleSaveTagMapping">{{ $t('poc.save') }}</el-button>
       </template>
-    </el-dialog>
+    </AppDrawer>
 
     <!-- 自定义POC编辑对话框 -->
-    <el-dialog v-model="customPocDialogVisible" :title="customPocForm.id ? $t('poc.editPoc') : $t('poc.addPocTitle')" width="900px">
+    <AppDrawer v-model="customPocDialogVisible" :title="customPocForm.id ? $t('poc.editPoc') : $t('poc.addPocTitle')" size="900px">
       <el-form ref="customPocFormRef" :model="customPocForm" :rules="customPocRules" label-width="100px">
         <el-form-item :label="$t('poc.yamlContent')" prop="content">
           <div style="width: 100%">
@@ -851,19 +874,19 @@
         </el-form-item>
         <el-divider content-position="left">{{ $t('poc.parseResult') }}</el-divider>
         <el-row :gutter="20">
-          <el-col :span="12">
+          <el-col :xs="24" :sm="12">
             <el-form-item :label="$t('poc.templateIdLabel')" prop="templateId">
               <el-input v-model="customPocForm.templateId" :placeholder="$t('poc.templateIdParsed')" />
             </el-form-item>
           </el-col>
-          <el-col :span="12">
+          <el-col :xs="24" :sm="12">
             <el-form-item :label="$t('poc.nameLabel')" prop="name">
               <el-input v-model="customPocForm.name" :placeholder="$t('poc.nameParsed')" />
             </el-form-item>
           </el-col>
         </el-row>
         <el-row :gutter="20">
-          <el-col :span="12">
+          <el-col :xs="24" :sm="12">
             <el-form-item :label="$t('poc.severityLabel')" prop="severity">
               <el-select v-model="customPocForm.severity" style="width: 100%">
                 <el-option label="Critical" value="critical" />
@@ -874,7 +897,7 @@
               </el-select>
             </el-form-item>
           </el-col>
-          <el-col :span="12">
+          <el-col :xs="24" :sm="12">
             <el-form-item :label="$t('poc.authorLabel')">
               <el-input v-model="customPocForm.author" :placeholder="$t('poc.authorParsed')" />
             </el-form-item>
@@ -900,11 +923,9 @@
         <el-button type="success" @click="handleValidatePocSyntax" :loading="syntaxValidating">{{ $t('poc.validateSyntax') }}</el-button>
         <el-button type="primary" @click="handleSaveCustomPoc">{{ $t('poc.save') }}</el-button>
       </template>
-    </el-dialog>
+    </AppDrawer>
 
-    <!-- AI辅助编写POC对话框 -->
-    <el-dialog v-model="aiAssistDialogVisible" :title="$t('poc.aiAssistTitle')" width="700px">
-      <!-- AI服务配置已迁移至 系统管理 > AI配置 -->
+    <AppDrawer v-model="aiAssistDialogVisible" :title="$t('poc.aiAssistTitle')" size="700px" append-to-body>
       <el-alert type="info" :closable="false" style="margin-bottom: 15px">
         <template #title>
           {{ $t('poc.aiConfigMovedHint') }}
@@ -950,22 +971,13 @@
         <el-button @click="aiAssistDialogVisible = false">{{ $t('poc.cancel') }}</el-button>
         <el-button type="primary" @click="generatePocWithAi" :loading="aiGenerating">{{ $t('poc.generatePoc') }}</el-button>
       </template>
-    </el-dialog> 
+    </AppDrawer>
 
-    <!-- 导入POC对话框 -->
-    <el-dialog
-      v-model="importPocDialogVisible"
-      :title="$t('poc.importPocTitle')"
-      width="550px"
-      :close-on-click-modal="!importPocLoading"
-      :close-on-press-escape="!importPocLoading"
-      :show-close="!importPocLoading"
-    >
+    <AppDrawer v-model="importPocDialogVisible" :title="$t('poc.importPocTitle')" size="550px" :locked="importPocLoading">
       <!-- 导入中显示进度 -->
       <div v-if="importPocLoading" class="download-progress">
         <el-progress
           :percentage="importPocProgress"
-          :status="importPocStatus === 'failed' ? 'exception' : (importPocStatus === 'completed' ? 'success' : '')"
           :stroke-width="20"
           striped
           striped-flow
@@ -973,13 +985,21 @@
         <div class="progress-info">
           <span v-if="importPocStatus === 'extracting'">{{ $t('poc.extracting') }}</span>
           <span v-else-if="importPocStatus === 'importing'">{{ $t('poc.importingPocs') }}</span>
-          <span v-else-if="importPocStatus === 'completed'">{{ $t('poc.importCompleted') }}</span>
-          <span v-else-if="importPocStatus === 'failed'" class="error-text">{{ importPocError }}</span>
           <span v-if="uploadedFileCount > 0" class="template-count">
             {{ $t('poc.scannedFiles', { count: uploadedFileCount }) }}
           </span>
         </div>
       </div>
+
+      <div v-else-if="importPocResult" role="status" class="import-result">
+        <strong>{{ t('poc.importSummary', { ...importPocResult, outcome: t('poc.importOutcome.' + importPocStatus) }) }}</strong>
+        <p v-if="importPocResult.unclassifiedCount">{{ t('poc.importUnclassified', importPocResult) }}</p>
+        <p v-if="importPocResult.unknownCount || importPocResult.unsentCount">{{ t('poc.importUnconfirmed', importPocResult) }}</p>
+        <p v-for="issue in importPocResult.issues" :key="issue.index">
+          {{ t('poc.documentIssue', { index: issue.index, reason: t('poc.' + issue.key) }) }}
+        </p>
+      </div>
+      <p v-else-if="importPocError" role="alert" class="error-text">{{ importPocError }}</p>
 
       <!-- 上传ZIP包 -->
       <template v-else>
@@ -1011,7 +1031,7 @@
       </template>
 
       <template #footer>
-        <template v-if="importPocStatus === 'completed'">
+        <template v-if="importPocResult">
           <el-button type="primary" @click="handleImportPocComplete">{{ $t('poc.done') }}</el-button>
         </template>
         <template v-else-if="importPocStatus === 'failed'">
@@ -1027,10 +1047,10 @@
           <el-button disabled>{{ $t('poc.processing') }}...</el-button>
         </template>
       </template>
-    </el-dialog>
+    </AppDrawer>
 
     <!-- 查看模板内容对话框 -->
-    <el-dialog v-model="templateContentDialogVisible" :title="currentTemplate.name || $t('poc.templateContent')" width="900px">
+    <AppDrawer v-model="templateContentDialogVisible" :title="currentTemplate.name || $t('poc.templateContent')" size="900px" read-only>
       <el-descriptions :column="2" border size="small" style="margin-bottom: 15px">
         <el-descriptions-item :label="$t('poc.templateId')">{{ currentTemplate.id }}</el-descriptions-item>
         <el-descriptions-item :label="$t('poc.severityLevel')">
@@ -1064,24 +1084,16 @@
       </div>
       <template #footer>
         <el-button @click="templateContentDialogVisible = false">{{ $t('poc.close') }}</el-button>
-        <el-button type="primary" @click="copyTemplateContent">{{ $t('poc.copyContent') }}</el-button>
+        <el-button type="primary" @click="clipboard.copy(currentTemplate.content)">{{ t(clipboard.has('copy') ? 'feedback.copied' : 'poc.copyContent') }}</el-button>
       </template>
-    </el-dialog>
+    </AppDrawer>
 
-    <!-- 同步Nuclei模板库对话框 -->
-    <el-dialog 
-      v-model="downloadTemplateDialogVisible" 
-      :title="$t('poc.syncTemplateLib')" 
-      width="550px"
-      :close-on-click-modal="!downloadTemplateLoading"
-      :close-on-press-escape="!downloadTemplateLoading"
-      :show-close="!downloadTemplateLoading"
-    >
+    <AppDrawer v-model="downloadTemplateDialogVisible" :title="$t('poc.syncTemplateLib')"
+      size="550px" :locked="downloadTemplateLoading">
       <!-- 处理中显示进度 -->
       <div v-if="downloadTemplateLoading" class="download-progress">
         <el-progress 
           :percentage="downloadProgress" 
-          :status="downloadStatus === 'failed' ? 'exception' : (downloadStatus === 'completed' ? 'success' : '')"
           :stroke-width="20"
           striped
           striped-flow
@@ -1089,13 +1101,15 @@
         <div class="progress-info">
           <span v-if="downloadStatus === 'downloading'">{{ $t('poc.downloadInProgress') }}</span>
           <span v-else-if="downloadStatus === 'extracting'">{{ $t('poc.extracting') }}</span>
-          <span v-else-if="downloadStatus === 'completed'">{{ $t('poc.downloadCompleted') }}</span>
-          <span v-else-if="downloadStatus === 'failed'" class="error-text">{{ downloadError }}</span>
-          <span v-if="downloadTemplateCount > 0" class="template-count">
-            {{ $t('poc.downloadedTemplates', { count: downloadTemplateCount }) }}
-          </span>
         </div>
       </div>
+      <div v-else-if="downloadResult" role="status" class="import-result">
+        <strong>{{ t('poc.importSummary', { ...downloadResult, outcome: t('poc.importOutcome.' + downloadStatus) }) }}</strong>
+        <p v-if="downloadResult.invalidCount || downloadResult.writeErrorCount">{{ t('poc.importReasons', downloadResult) }}</p>
+        <p v-if="downloadResult.unclassifiedCount">{{ t('poc.importUnclassified', downloadResult) }}</p>
+        <p v-if="downloadResult.unknownCount || downloadResult.unsentCount">{{ t('poc.importUnconfirmed', downloadResult) }}</p>
+      </div>
+      <p v-else-if="downloadError" role="alert" class="error-text">{{ downloadError }}</p>
       
       <!-- 上传ZIP包 -->
       <template v-else>
@@ -1107,6 +1121,7 @@
             :limit="1"
             accept=".zip"
             :on-change="handleZipFileChange"
+            :on-remove="resetDownloadDialog"
             :on-exceed="handleZipExceed"
           >
             <el-icon class="el-icon--upload"><Upload /></el-icon>
@@ -1122,6 +1137,9 @@
           <div v-if="selectedZipFile" class="selected-file">
             <el-tag type="success">{{ selectedZipFile.name }} ({{ formatFileSize(selectedZipFile.size) }})</el-tag>
           </div>
+          <el-checkbox v-if="selectedZipFile" v-model="syncConfirmed" class="confirm-template-sync">
+            {{ t('poc.confirmTemplateSync') }}
+          </el-checkbox>
         </div>
       </template>
       
@@ -1129,12 +1147,13 @@
         <template v-if="downloadStatus === 'completed'">
           <el-button type="primary" @click="handleUploadComplete">{{ $t('poc.done') }}</el-button>
         </template>
-        <template v-else-if="downloadStatus === 'failed'">
+        <template v-else-if="downloadStatus === 'failed' || downloadStatus === 'partial'">
+          <el-button @click="downloadTemplateDialogVisible = false">{{ $t('common.close') }}</el-button>
           <el-button @click="resetDownloadDialog">{{ $t('poc.retry') }}</el-button>
         </template>
         <template v-else-if="!downloadTemplateLoading">
           <el-button @click="downloadTemplateDialogVisible = false">{{ $t('poc.cancel') }}</el-button>
-          <el-button type="primary" @click="handleUploadZip" :disabled="!selectedZipFile">
+          <el-button type="primary" @click="handleUploadZip" :disabled="!selectedZipFile || !syncConfirmed">
             {{ $t('poc.startImport') }}
           </el-button>
         </template>
@@ -1142,10 +1161,10 @@
           <el-button disabled>{{ $t('poc.processing') }}...</el-button>
         </template>
       </template>
-    </el-dialog>
+    </AppDrawer>
 
     <!-- POC验证对话框 -->
-    <el-dialog v-model="pocValidateDialogVisible" :title="$t('poc.validatePoc')" width="700px" @close="handleValidateDialogClose">
+    <AppDrawer v-model="pocValidateDialogVisible" :title="$t('poc.validatePoc')" size="700px" @close="handleValidateDialogClose">
       <el-form label-width="80px">
         <el-form-item :label="$t('poc.pocName')">
           <el-input :value="validatePoc.name" disabled />
@@ -1164,38 +1183,35 @@
           <span>{{ $t('poc.executionLog') }}</span>
           <el-checkbox v-model="pocValidateIncludeDebug" size="small" @change="restartValidationLogs">{{ $t('common.includeDebug') }}</el-checkbox>
           <el-tag v-if="pocValidateLoading" type="warning" size="small">{{ $t('poc.executing') }}</el-tag>
+          <el-tag v-else-if="pocValidateResult?.reason" type="warning" size="small">{{ $t(pocValidateResult.reason) }}</el-tag>
           <el-tag v-else-if="pocValidateResult && pocValidateResult.matched" type="success" size="small">{{ $t('poc.vulnFound') }}</el-tag>
           <el-tag v-else-if="pocValidateResult" type="info" size="small">{{ $t('poc.completed') }}</el-tag>
         </div>
-        <div class="logs-content" ref="logsContainerRef">
-          <div v-for="(log, index) in pocValidateLogs" :key="index" :class="['log-line', 'log-' + log.level.toLowerCase()]">
-            <span class="log-time">{{ log.timestamp }}</span>
-            <span class="log-level">[{{ log.level }}]</span>
-            <span class="log-msg">{{ log.message }}</span>
-          </div>
-        </div>
+        <LogViewer class="logs-content" compact :label="$t('poc.executionLog')" :lines="pocValidateLogs"
+          :empty-text="pocValidateLoading ? $t('poc.executing') : $t('container.noLogs')" />
       </div>
       
       <!-- 验证结果区域 -->
       <div v-if="pocValidateResult && !pocValidateLoading" class="validate-result">
         <div class="result-header">
-          <el-tag :type="pocValidateResult.matched ? 'danger' : 'info'" size="large">
+          <el-tag v-if="pocValidateResult.reason" type="warning" size="large">{{ $t(pocValidateResult.reason) }}</el-tag>
+          <el-tag v-else :type="pocValidateResult.matched ? 'danger' : 'info'" size="large">
             {{ pocValidateResult.matched ? '✓ ' + $t('poc.vulnFound') : '✗ ' + $t('poc.validateCompleteNoVuln') }}
           </el-tag>
-          <el-tag :type="getSeverityType(pocValidateResult.severity)" size="small" style="margin-left: 10px">
+          <el-tag v-if="!pocValidateResult.reason" :type="getSeverityType(pocValidateResult.severity)" size="small" style="margin-left: 10px">
             {{ pocValidateResult.severity }}
           </el-tag>
         </div>
-        <pre class="result-details">{{ pocValidateResult.details }}</pre>
+        <pre v-if="!pocValidateResult.reason" class="result-details">{{ pocValidateResult.details }}</pre>
       </div>
       <template #footer>
         <el-button @click="pocValidateDialogVisible = false">{{ $t('poc.close') }}</el-button>
         <el-button type="primary" @click="handleValidatePoc" :loading="pocValidateLoading" :disabled="!pocValidateUrl">{{ $t('poc.validate') }}</el-button>
       </template>
-    </el-dialog>
+    </AppDrawer>
 
     <!-- 全局批量验证POC对话框 -->
-    <el-dialog v-model="globalBatchValidateDialogVisible" :title="$t('poc.batchValidatePoc')" width="650px">
+    <AppDrawer v-model="globalBatchValidateDialogVisible" :title="$t('poc.batchValidatePoc')" size="650px">
       <el-form label-width="100px">
         <el-form-item :label="$t('poc.selectPocType')">
           <el-radio-group v-model="globalBatchScope">
@@ -1253,10 +1269,11 @@
           开始验证
         </el-button>
       </template>
-    </el-dialog>
+    </AppDrawer>
 
     <!-- 全局批量验证结果对话框 -->
-    <el-dialog v-model="globalBatchResultDialogVisible" title="POC批量验证结果" width="900px">
+    <AppDrawer v-model="globalBatchResultDialogVisible" :title="$t('poc.batchResultTitle')" size="900px" read-only>
+      <el-alert v-if="persistentTask?.reason" type="warning" :title="$t(persistentTask.reason)" :closable="false" />
       <div v-if="globalBatchValidateResults.length > 0" class="batch-validate-results">
         <div class="results-header" style="margin-bottom: 15px;">
           <el-tag type="danger" size="large">发现漏洞: {{ globalBatchValidateResults.filter(r => r.matched).length }}</el-tag>
@@ -1297,10 +1314,10 @@
       <template #footer>
         <el-button @click="globalBatchResultDialogVisible = false">关闭</el-button>
       </template>
-    </el-dialog>
+    </AppDrawer>
 
     <!-- 默认模板批量验证对话框 -->
-    <el-dialog v-model="templateBatchValidateDialogVisible" :title="$t('poc.batchValidatePoc')" width="900px" @close="handleBatchValidateDialogClose">
+    <AppDrawer v-model="templateBatchValidateDialogVisible" :title="$t('poc.batchValidatePoc')" size="900px" @close="handleBatchValidateDialogClose">
       <el-form label-width="100px">
         <el-form-item :label="$t('poc.selectedTemplates')">
           <div class="selected-templates">
@@ -1352,27 +1369,22 @@
       </el-form>
       
       <!-- 批量验证进度 -->
-      <div v-if="templateBatchValidateLoading || templateBatchValidateResults.length > 0" class="batch-validate-progress">
+      <div v-if="templateBatchValidateLoading || templateBatchValidateProgress.status" class="batch-validate-progress">
         <div class="progress-header">
           <span>{{ $t('poc.validateProgress') }}: {{ templateBatchValidateProgress.completed }}/{{ templateBatchValidateProgress.total }}</span>
           <el-progress 
-            :percentage="templateBatchValidateProgress.total > 0 ? Math.round(templateBatchValidateProgress.completed / templateBatchValidateProgress.total * 100) : 0" 
-            :status="templateBatchValidateLoading ? '' : 'success'"
-            style="width: 200px; margin-left: 15px"
+            :percentage="validationPercentage(templateBatchValidateProgress)"
+            :status="templateBatchValidateProgress.status"
           />
         </div>
         
         <!-- 执行日志 -->
-        <div style="display: flex; align-items: center; gap: 10px; margin-bottom: 5px;">
+        <div class="logs-header">
+          <span>{{ $t('poc.executionLog') }}</span>
           <el-checkbox v-model="batchValidateIncludeDebug" size="small" @change="restartBatchLogs">{{ $t('common.includeDebug') }}</el-checkbox>
         </div>
-        <div class="logs-content" ref="batchLogsContainerRef" style="max-height: 150px;">
-          <div v-for="(log, index) in templateBatchValidateLogs" :key="index" :class="['log-line', 'log-' + log.level.toLowerCase()]">
-            <span class="log-time">{{ log.timestamp }}</span>
-            <span class="log-level">[{{ log.level }}]</span>
-            <span class="log-msg">{{ log.message }}</span>
-          </div>
-        </div>
+        <LogViewer class="logs-content" compact :label="$t('poc.executionLog')" :lines="templateBatchValidateLogs"
+          :empty-text="templateBatchValidateLoading ? $t('poc.executing') : $t('container.noLogs')" />
       </div>
       
       <!-- 批量验证结果 -->
@@ -1422,10 +1434,10 @@
           {{ $t('poc.startValidate') }}
         </el-button>
       </template>
-    </el-dialog>
+    </AppDrawer>
 
     <!-- 扫描现有资产对话框 -->
-    <el-dialog v-model="scanAssetsDialogVisible" :title="$t('poc.scanExistingAssets')" width="900px" @close="handleScanAssetsDialogClose">
+    <AppDrawer v-model="scanAssetsDialogVisible" :title="$t('poc.scanExistingAssets')" size="900px" @close="handleScanAssetsDialogClose">
       <el-descriptions :column="2" border size="small" style="margin-bottom: 15px">
         <el-descriptions-item :label="$t('poc.pocName')">{{ scanAssetsPoc.name }}</el-descriptions-item>
         <el-descriptions-item :label="$t('poc.templateId')">{{ scanAssetsPoc.templateId }}</el-descriptions-item>
@@ -1455,30 +1467,24 @@
         <div class="progress-header">
           <span>{{ $t('poc.scanProgress') }}: {{ scanAssetsProgress.completed }}/{{ scanAssetsProgress.total }}</span>
           <el-progress 
-            :percentage="scanAssetsProgress.total > 0 ? Math.round(scanAssetsProgress.completed / scanAssetsProgress.total * 100) : 0" 
-            :status="scanAssetsLoading ? '' : 'success'"
-            style="width: 200px; margin-left: 15px"
+            :percentage="validationPercentage(scanAssetsProgress)"
+            :status="scanAssetsProgress.status"
           />
-          <el-tag v-if="scanAssetsProgress.vulnCount > 0" type="danger" size="small" style="margin-left: 15px">
+          <el-tag v-if="scanAssetsProgress.vulnCount > 0" type="danger" size="small">
             {{ $t('poc.foundVulns') }}: {{ scanAssetsProgress.vulnCount }}
           </el-tag>
         </div>
         
         <!-- 执行日志 -->
-        <div class="validate-logs" style="margin-top: 15px">
+        <div class="validate-logs">
           <div class="logs-header">
             <span>{{ $t('poc.executionLog') }}</span>
             <el-checkbox v-model="scanAssetsIncludeDebug" size="small" @change="restartScanAssetsLogs">{{ $t('common.includeDebug') }}</el-checkbox>
             <el-tag v-if="scanAssetsLoading" type="warning" size="small">{{ $t('poc.scanning') }}</el-tag>
             <el-tag v-else type="success" size="small">{{ $t('poc.scanCompleted') }}</el-tag>
           </div>
-          <div class="logs-content" ref="scanAssetsLogsRef" style="max-height: 300px;">
-            <div v-for="(log, index) in scanAssetsLogs" :key="index" :class="['log-line', 'log-' + log.level.toLowerCase()]">
-              <span class="log-time">{{ log.timestamp }}</span>
-              <span class="log-level">[{{ log.level }}]</span>
-              <span class="log-msg">{{ log.message }}</span>
-            </div>
-          </div>
+          <LogViewer class="logs-content" compact :label="$t('poc.executionLog')" :lines="scanAssetsLogs"
+            :empty-text="scanAssetsLoading ? $t('poc.scanning') : $t('container.noLogs')" />
         </div>
       </div>
       
@@ -1488,28 +1494,30 @@
           {{ scanAssetsStarted ? $t('poc.rescan') : $t('poc.startScan') }}
         </el-button>
       </template>
-    </el-dialog>
+    </AppDrawer>
     
-    <!-- 隐藏的文件选择器 - 放在根级别确保ref正确绑定 -->
-    <input 
-      ref="folderInputRef" 
-      type="file" 
-      webkitdirectory 
-      directory 
-      multiple 
-      style="display: none" 
-      @change="handleFolderSelect"
-    />
   </div>
 </template>
 
 <script setup>
+import AppDrawer from '@/components/common/AppDrawer.vue'
+import { useSaveStatus } from '@/composables/useSaveStatus'
+import InlineFeedback from '@/components/common/InlineFeedback.vue'
+import { useCopyFeedback } from '@/composables/useCopyFeedback'
+import { sessionCache } from '@/utils/sessionPrivacy'
+import { importTemplateBatches, importCustomBatches } from '@/utils/templateImport'
+import { validationReceipt } from '@/utils/validationReceipt'
+import { vFitTable } from '@/directives/fitTable'
+import ReadFailure from '@/components/common/ReadFailure.vue'
+import LogViewer from '@/components/logs/LogViewer.vue'
+import { useTableRead, useReadState, readConfig, successfulResponse } from '@/composables/useReadState'
+import { usePageRefresh } from '@/composables/usePageRefresh'
 import { ref, reactive, computed, onMounted, onUnmounted, watch } from 'vue'
-import DOMPurify from 'dompurify'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
-import { ElMessage, ElMessageBox } from 'element-plus'
-import { Plus, Refresh, ArrowDown, UploadFilled, Upload, Download, Delete, MagicStick, FolderOpened, RefreshLeft, Check, Search, Loading, CircleCheck, CircleClose, Close } from '@element-plus/icons-vue'
+import { ElMessageBox } from 'element-plus'
+import { feedback } from '@/utils/feedback'
+import { Plus, Refresh, ArrowDown, UploadFilled, Upload, Download, Delete, MagicStick, RefreshLeft, Check, Search, Loading, CircleCheck, CircleClose, Close } from '@element-plus/icons-vue'
 import { getTagMappingList, saveTagMapping, deleteTagMapping, getCustomPocList, getCustomPocCategories, saveCustomPoc, batchImportCustomPoc, deleteCustomPoc, clearAllCustomPoc, getNucleiTemplateList, getNucleiTemplateCategories, syncNucleiTemplates, clearNucleiTemplates, getNucleiTemplateDetail, validatePoc as validatePocApi, getPocValidationResult, scanAssetsWithPoc, validatePocSyntax, batchValidatePoc } from '@/api/poc'
 import { DEFAULT_AI_CONFIG, loadAIConfig, chat, extractYamlBlock } from '@/utils/aiClient'
 import { getDirScanDictList, saveDirScanDict, deleteDirScanDict, clearDirScanDict } from '@/api/dirscan'
@@ -1517,14 +1525,14 @@ import { getSubdomainDictList, saveSubdomainDict, deleteSubdomainDict, clearSubd
 import { getWeakpassDictList, saveWeakpassDict, deleteWeakpassDict, clearWeakpassDict } from '@/api/weakpass'
 import { getJSFinderConfig, saveJSFinderConfig, resetJSFinderConfig } from '@/api/jsfinder'
 import { useUserStore } from '@/stores/user'
-import jsYaml from 'js-yaml'
 import JSZip from 'jszip'
 import { saveAs } from 'file-saver'
 import { getTaskLogs } from '@/api/task'
 
 const route = useRoute()
 const router = useRouter()
-const { t } = useI18n()
+const clipboard = useCopyFeedback({ legacy: true })
+const { t, locale } = useI18n()
 const userStore = useUserStore()
 
 // 有效的tab名称
@@ -1547,7 +1555,6 @@ watch(() => route.query.tab, (newTab) => {
 
 // Nuclei默认模板
 const nucleiTemplates = ref([])
-const nucleiTemplateLoading = ref(false)
 const selectedTemplates = ref([])
 const templateStats = ref({})
 // 严重级别固定展示顺序（官方模板库已无 Unknown 级别）
@@ -1577,24 +1584,23 @@ const templatePagination = reactive({
   total: 0
 })
 const syncLoading = ref(false)
-const folderInputRef = ref(null)
-const forceImport = ref(false)
+const syncConfirmed = ref(false)
 const templateContentDialogVisible = ref(false)
+watch(templateContentDialogVisible, clipboard.reset, { flush: 'sync' })
 const currentTemplate = ref({})
 
 // 同步模板（上传ZIP）
 const downloadTemplateDialogVisible = ref(false)
 const downloadTemplateLoading = ref(false)
 const downloadProgress = ref(0)
-const downloadStatus = ref('') // extracting/downloading/completed/failed
-const downloadTemplateCount = ref(0)
+const downloadStatus = ref('')
+const downloadResult = ref(null)
 const downloadError = ref('')
 const selectedZipFile = ref(null)
 const zipUploadRef = ref(null)
 
 // 标签映射
 const tagMappings = ref([])
-const tagMappingLoading = ref(false)
 const tagMappingDialogVisible = ref(false)
 const tagMappingFormRef = ref()
 const tagMappingForm = reactive({
@@ -1612,13 +1618,11 @@ const tagMappingRules = computed(() => ({
 
 // 自定义POC
 const customPocs = ref([])
-const customPocLoading = ref(false)
 const customPocDialogVisible = ref(false)
 const syntaxValidating = ref(false) // 语法验证中
 
 // 目录扫描字典
 const dirscanDicts = ref([])
-const dirscanDictLoading = ref(false)
 const dirscanDictDialogVisible = ref(false)
 const dirscanDictFormRef = ref()
 const clearDictLoading = ref(false)
@@ -1641,7 +1645,6 @@ const dirscanDictPagination = reactive({
 
 // 子域名字典
 const subdomainDicts = ref([])
-const subdomainDictLoading = ref(false)
 const subdomainDictDialogVisible = ref(false)
 const subdomainDictFormRef = ref()
 const clearSubdomainDictLoading = ref(false)
@@ -1664,7 +1667,6 @@ const subdomainDictPagination = reactive({
 
 // 弱口令字典
 const weakpassDicts = ref([])
-const weakpassDictLoading = ref(false)
 const weakpassDictDialogVisible = ref(false)
 const weakpassDictFormRef = ref()
 const clearWeakpassDictLoading = ref(false)
@@ -1688,10 +1690,8 @@ const weakpassDictPagination = reactive({
 })
 
 // JSFinder 配置
-const jsfinderLoading = ref(false)
 const jsfinderSaveLoading = ref(false)
 const jsfinderResetLoading = ref(false)
-const jsfinderLoaded = ref(false)
 const jsfinderConfig = reactive({
   highRiskRoutes: [],
   authRequiredKeywords: [],
@@ -1699,6 +1699,13 @@ const jsfinderConfig = reactive({
   domainBlacklist: []
 })
 const jsfinderSearchQuery = ref('')
+const listDrafts = reactive({})
+const matchedLines = computed(() => {
+  const q = jsfinderSearchQuery.value.toLowerCase()
+  return Object.fromEntries(Object.entries(jsfinderConfig).map(([key, items]) =>
+    [key, q ? items.filter(item => item.toLowerCase().includes(q)) : []]
+  ))
+})
 const jsfinderFields = [
   { key: 'highRiskRoutes', labelKey: 'poc.jsfinderHighRiskRoutes', hintKey: 'poc.jsfinderHighRiskRoutesHint' },
   { key: 'authRequiredKeywords', labelKey: 'poc.jsfinderAuthRequiredKeywords', hintKey: 'poc.jsfinderAuthRequiredKeywordsHint' },
@@ -1724,6 +1731,18 @@ const serviceOptions = [
 // AI辅助编写POC
 const aiAssistDialogVisible = ref(false)
 const aiGenerating = ref(false)
+let editorRevision = 0
+// Closing and reopening in one tick must still revoke the previous reply.
+watch(aiAssistDialogVisible, visible => {
+  if (!visible) {
+    editorRevision++
+    aiGenerating.value = false
+  }
+}, { flush: 'sync' })
+watch(customPocDialogVisible, visible => {
+  if (!visible) aiAssistDialogVisible.value = false
+}, { flush: 'sync' })
+onUnmounted(() => { editorRevision++ })
 const aiAssistForm = reactive({
   description: '',
   vulnType: '',
@@ -1768,7 +1787,8 @@ const uploadedFileCount = ref(0)
 const importPocZipFile = ref(null)
 const importPocZipUploadRef = ref(null)
 const importPocProgress = ref(0)
-const importPocStatus = ref('') // extracting/importing/completed/failed
+const importPocStatus = ref('')
+const importPocResult = ref(null)
 const importPocError = ref('')
 const exportPocLoading = ref(false)
 const clearPocLoading = ref(false)
@@ -1807,7 +1827,6 @@ const pocValidateResult = ref(null)
 const pocValidateLoading = ref(false)
 const pocValidateLogs = ref([])
 const pocValidateIncludeDebug = ref(false)
-const logsContainerRef = ref(null)
 let logPollTimer = null
 let logPollLastCount = 0
 let currentTaskId = null
@@ -1818,9 +1837,9 @@ const scanAssetsPoc = ref({})
 const scanAssetsLoading = ref(false)
 const scanAssetsStarted = ref(false)
 const scanAssetsLogs = ref([])
-const scanAssetsLogsRef = ref(null)
 const scanAssetsIncludeDebug = ref(false)
 const scanAssetsProgress = reactive({
+  status: '',
   total: 0,
   completed: 0,
   vulnCount: 0
@@ -1839,8 +1858,7 @@ const templateBatchValidateLoading = ref(false)
 const templateBatchValidateLogs = ref([])
 const templateBatchValidateResults = ref([])
 const batchValidateIncludeDebug = ref(false)
-const templateBatchValidateProgress = reactive({ total: 0, completed: 0 })
-const batchLogsContainerRef = ref(null)
+const templateBatchValidateProgress = reactive({ total: 0, completed: 0, status: '' })
 const currentBatchTaskIds = ref([]) // 当前批次的任务ID列表
 let batchLogPollTimer = null
 let batchLogLastCount = 0
@@ -1855,16 +1873,12 @@ const globalBatchValidateUrls = ref('')
 const globalBatchTargetInputType = ref('text')
 const globalBatchUrlUploadRef = ref(null)
 const globalBatchValidateLoading = ref(false)
-const globalBatchValidateLogs = ref([])
-const globalBatchValidateResults = ref([])
-const globalBatchValidateProgress = reactive({ total: 0, completed: 0 })
-const globalBatchLogsContainerRef = ref(null)
 let globalBatchPollTimer = null
-let globalCurrentBatchId = null
-const POC_GLOBAL_BATCH_STORAGE_KEY = 'cscan_poc_global_batch_task'
+const batchCache = sessionCache('poc')
 
 // 常驻任务状态（页面顶部进度条）
 const persistentTask = ref(null)
+const globalBatchValidateResults = computed(() => persistentTask.value?.results || [])
 
 // 计算属性：解析全局批量URL为数组
 const globalBatchTargetUrls = computed(() => {
@@ -1887,6 +1901,14 @@ const batchTargetUrls = computed(() => {
   return [...new Set(urls)]
 })
 
+const { loading: nucleiTemplateLoading, failed: nucleiTemplateFailed, load: nucleiTemplateRead } = useTableRead(nucleiTemplates, templatePagination)
+const { loading: tagMappingLoading, failed: tagMappingFailed, load: tagMappingRead } = useTableRead(tagMappings)
+const { loading: customPocLoading, failed: customPocFailed, load: customPocRead } = useTableRead(customPocs, pocPagination)
+const { loading: dirscanDictLoading, failed: dirscanDictFailed, load: dirscanDictRead } = useTableRead(dirscanDicts, dirscanDictPagination)
+const { loading: subdomainDictLoading, failed: subdomainDictFailed, load: subdomainDictRead } = useTableRead(subdomainDicts, subdomainDictPagination)
+const { loading: weakpassDictLoading, failed: weakpassDictFailed, load: weakpassDictRead } = useTableRead(weakpassDicts, weakpassDictPagination)
+const { loading: jsfinderLoading, failed: jsfinderFailed, ready: jsfinderReady, run: jsfinderRead } = useReadState()
+
 onMounted(() => {
   // 如果URL没有tab参数，添加默认的tab参数
   if (!route.query.tab) {
@@ -1903,23 +1925,26 @@ onMounted(() => {
 function handleTabChange(tab) {
   // Tab切换时更新URL
   router.replace({ query: { ...route.query, tab: tab } })
-  
-  if (tab === 'nucleiTemplates' && nucleiTemplates.value.length === 0) {
-    loadNucleiTemplateCategories()
-    loadNucleiTemplates()
-  } else if (tab === 'tagMapping' && tagMappings.value.length === 0) {
-    loadTagMappings()
-  } else if (tab === 'customPoc' && customPocs.value.length === 0) {
-    loadCustomPocs()
-    loadCustomPocFacets()
-  } else if (tab === 'dirscanDict' && dirscanDicts.value.length === 0) {
-    loadDirscanDicts()
-  } else if (tab === 'subdomainDict' && subdomainDicts.value.length === 0) {
-    loadSubdomainDicts()
-  } else if (tab === 'weakpassDict' && weakpassDicts.value.length === 0) {
-    loadWeakpassDicts()
-  } else if (tab === 'jsfinderConfig' && !jsfinderLoaded.value) {
-    loadJSFinderConfigData()
+  loadTab(tab)
+}
+
+usePageRefresh(() => Promise.all([loadAiConfig(), loadTab(activeTab.value, true)]))
+
+function loadTab(tab, force = false) {
+  if (tab === 'nucleiTemplates' && (force || !nucleiTemplates.value.length)) {
+    return Promise.all([loadNucleiTemplateCategories(), loadNucleiTemplates()])
+  } else if (tab === 'tagMapping' && (force || !tagMappings.value.length)) {
+    return loadTagMappings()
+  } else if (tab === 'customPoc' && (force || !customPocs.value.length)) {
+    return Promise.all([loadCustomPocs(), loadCustomPocFacets()])
+  } else if (tab === 'dirscanDict' && (force || !dirscanDicts.value.length)) {
+    return loadDirscanDicts()
+  } else if (tab === 'subdomainDict' && (force || !subdomainDicts.value.length)) {
+    return loadSubdomainDicts()
+  } else if (tab === 'weakpassDict' && (force || !weakpassDicts.value.length)) {
+    return loadWeakpassDicts()
+  } else if (tab === 'jsfinderConfig' && (force || !jsfinderReady.value)) {
+    return loadJSFinderConfigData()
   }
 }
 
@@ -1953,23 +1978,12 @@ function buildTemplateFilterPayload() {
   }
 }
 
-async function loadNucleiTemplates() {
-  nucleiTemplateLoading.value = true
-  try {
-    const res = await getNucleiTemplateList({
-      ...buildTemplateFilterPayload(),
-      page: templatePagination.page,
-      pageSize: templatePagination.pageSize
-    })
-    if (res.code === 0) {
-      nucleiTemplates.value = res.list || []
-      templatePagination.total = res.total
-    } else {
-      ElMessage.error(res.msg || '加载模板失败')
-    }
-  } finally {
-    nucleiTemplateLoading.value = false
-  }
+function loadNucleiTemplates() {
+  return nucleiTemplateRead(() => getNucleiTemplateList({
+    ...buildTemplateFilterPayload(),
+    page: templatePagination.page,
+    pageSize: templatePagination.pageSize
+  }), () => { selectedTemplates.value = [] })
 }
 
 // 应用筛选（重置到第一页，列表与分面计数同时刷新）
@@ -2032,7 +2046,8 @@ function resetDownloadDialog() {
   downloadTemplateLoading.value = false
   downloadProgress.value = 0
   downloadStatus.value = ''
-  downloadTemplateCount.value = 0
+  downloadResult.value = null
+  syncConfirmed.value = false
   downloadError.value = ''
   selectedZipFile.value = null
   if (zipUploadRef.value) {
@@ -2049,8 +2064,9 @@ function formatFileSize(bytes) {
 
 // 处理ZIP文件选择
 function handleZipFileChange(file) {
+  syncConfirmed.value = false
   if (file.raw.type !== 'application/zip' && !file.name.endsWith('.zip')) {
-    ElMessage.error(t('poc.onlyZipAllowed'))
+    feedback.error(t('poc.onlyZipAllowed'))
     zipUploadRef.value?.clearFiles()
     selectedZipFile.value = null
     return
@@ -2059,12 +2075,12 @@ function handleZipFileChange(file) {
 }
 
 function handleZipExceed() {
-  ElMessage.warning(t('poc.onlyOneFile'))
+  feedback.warning(t('poc.onlyOneFile'))
 }
 
 // 上传ZIP包并解析
 async function handleUploadZip() {
-  if (!selectedZipFile.value) return
+  if (!selectedZipFile.value || !syncConfirmed.value || downloadTemplateLoading.value) return
   
   downloadTemplateLoading.value = true
   downloadStatus.value = 'extracting'
@@ -2092,12 +2108,10 @@ async function handleUploadZip() {
     
     await Promise.all(filePromises)
     downloadProgress.value = 60
-    downloadTemplateCount.value = yamlFiles.length
     
     if (yamlFiles.length === 0) {
       downloadStatus.value = 'failed'
       downloadError.value = t('poc.noTemplatesInZip')
-      downloadTemplateLoading.value = false
       return
     }
     
@@ -2105,138 +2119,27 @@ async function handleUploadZip() {
     downloadStatus.value = 'downloading'
     downloadProgress.value = 70
 
-    const batchSize = 200
-    let successCount = 0
-
-    for (let i = 0; i < yamlFiles.length; i += batchSize) {
-      const batch = yamlFiles.slice(i, i + batchSize)
-      const res = await syncNucleiTemplates({
-        templates: batch,
-        force: i === 0
-      })
-      if (res.code === 0) {
-        successCount += res.successCount || batch.length
-      }
-      downloadProgress.value = 70 + Math.floor((i / yamlFiles.length) * 25)
+    const result = await importTemplateBatches(yamlFiles, syncNucleiTemplates, processed => {
+      downloadProgress.value = 70 + Math.floor((processed / yamlFiles.length) * 30)
+    })
+    downloadResult.value = result
+    downloadStatus.value = result.status
+    if (result.successCount || result.unknownCount) {
+      loadNucleiTemplateCategories()
+      loadNucleiTemplates()
     }
-    
-    downloadProgress.value = 100
-    downloadStatus.value = 'completed'
-    downloadTemplateCount.value = successCount
-    downloadTemplateLoading.value = false
-    
-  } catch (error) {
-    console.error('解析ZIP失败:', error)
+  } catch {
     downloadStatus.value = 'failed'
-    downloadError.value = t('poc.zipParseFailed') + ': ' + (error.message || '')
+    downloadError.value = t('poc.zipParseFailed')
+  } finally {
     downloadTemplateLoading.value = false
   }
 }
 
-// 上传完成后关闭对话框并刷新模板列表
+// 已在收到回执时刷新列表，关闭对话框不改变导入结论。
 function handleUploadComplete() {
   downloadTemplateDialogVisible.value = false
   resetDownloadDialog()
-  ElMessage.success(t('poc.syncSuccess'))
-  loadNucleiTemplateCategories()
-  loadNucleiTemplates()
-}
-
-// 处理文件夹选择
-async function handleFolderSelect(event) {
-  const files = event.target.files
-  if (!files || files.length === 0) return
-  
-  // 筛选 .yaml 和 .yml 文件
-  const yamlFiles = Array.from(files).filter(file => {
-    const name = file.name.toLowerCase()
-    return (name.endsWith('.yaml') || name.endsWith('.yml')) && !file.webkitRelativePath.includes('/.git/')
-  })
-  
-  if (yamlFiles.length === 0) {
-    ElMessage.warning('未找到有效的模板文件（.yaml/.yml）')
-    event.target.value = ''
-    return
-  }
-  
-  ElMessage.info(`正在导入 ${yamlFiles.length} 个模板文件...`)
-  syncLoading.value = true
-  
-  try {
-    // 读取所有文件内容
-    const templates = []
-    for (const file of yamlFiles) {
-      try {
-        const content = await readFileContent(file)
-        // 获取相对路径作为模板路径
-        const relativePath = file.webkitRelativePath || file.name
-        templates.push({
-          path: relativePath,
-          content: content
-        })
-      } catch (e) {
-        console.error('读取文件失败:', file.name, e)
-      }
-    }
-    
-    if (templates.length === 0) {
-      ElMessage.error('没有成功读取任何模板文件')
-      return
-    }
-    
-    // 分批上传（每批100个）
-    const batchSize = 100
-    let successCount = 0
-    let errorCount = 0
-    
-    for (let i = 0; i < templates.length; i += batchSize) {
-      const batch = templates.slice(i, i + batchSize)
-      const isFirstBatch = i === 0
-      
-      try {
-        const res = await syncNucleiTemplates({
-          templates: batch,
-          force: forceImport.value && isFirstBatch // 只在第一批时清空
-        })
-        if (res.code === 0) {
-          successCount += res.successCount || batch.length
-          errorCount += res.errorCount || 0
-        } else {
-          errorCount += batch.length
-        }
-      } catch (e) {
-        errorCount += batch.length
-      }
-      
-      // 显示进度
-      const progress = Math.min(i + batchSize, templates.length)
-      ElMessage.info(`导入进度: ${progress}/${templates.length}`)
-    }
-    
-    ElMessage.success(`导入完成！成功: ${successCount}, 失败: ${errorCount}`)
-    
-    // 刷新数据
-    setTimeout(() => {
-      loadNucleiTemplateCategories()
-      loadNucleiTemplates()
-    }, 1000)
-    
-  } catch (e) {
-    ElMessage.error('导入失败: ' + e.message)
-  } finally {
-    syncLoading.value = false
-    event.target.value = '' // 清空input以便重复选择
-  }
-}
-
-// 读取文件内容
-function readFileContent(file) {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader()
-    reader.onload = (e) => resolve(e.target.result)
-    reader.onerror = (e) => reject(e)
-    reader.readAsText(file)
-  })
 }
 
 // 清空模板
@@ -2255,14 +2158,14 @@ async function handleClearTemplates() {
   try {
     const res = await clearNucleiTemplates()
     if (res.code === 0) {
-      ElMessage.success(res.msg || t('poc.clearSuccess'))
+      feedback.success(res.msg || t('poc.clearSuccess'))
       loadNucleiTemplateCategories()
       loadNucleiTemplates()
     } else {
-      ElMessage.error(res.msg || t('poc.clearFailed'))
+      feedback.error(res.msg || t('poc.clearFailed'))
     }
   } catch (e) {
-    ElMessage.error(t('poc.clearFailed') + ': ' + e.message)
+    feedback.error(t('poc.clearFailed'))
   } finally {
     syncLoading.value = false
   }
@@ -2283,54 +2186,8 @@ async function showTemplateContent(row) {
   templateContentDialogVisible.value = true
 }
 
-function fallbackCopyToClipboard(text) {
-  try {
-    const textarea = document.createElement('textarea')
-    textarea.value = text
-    textarea.style.position = 'fixed'
-    textarea.style.left = '-999999px'
-    textarea.style.top = '-999999px'
-    document.body.appendChild(textarea)
-    textarea.focus()
-    textarea.select()
-    const successful = document.execCommand('copy')
-    document.body.removeChild(textarea)
-
-    if (successful) {
-      ElMessage.success(t('poc.copiedToClipboard'))
-    } else {
-      ElMessage.error(t('poc.copyFailed'))
-    }
-  } catch (err) {
-    console.error('复制失败:', err)
-    ElMessage.error(t('poc.copyFailed'))
-  }
-}
-
-function copyTemplateContent() {
-  if (currentTemplate.value.content) {
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(currentTemplate.value.content).then(() => {
-        ElMessage.success(t('poc.copiedToClipboard'))
-      }).catch(() => {
-        fallbackCopyToClipboard(currentTemplate.value.content)
-      })
-    } else {
-      fallbackCopyToClipboard(currentTemplate.value.content)
-    }
-  }
-}
-
-async function loadTagMappings() {
-  tagMappingLoading.value = true
-  try {
-    const res = await getTagMappingList()
-    if (res.code === 0) {
-      tagMappings.value = res.list || []
-    }
-  } finally {
-    tagMappingLoading.value = false
-  }
+function loadTagMappings() {
+  return tagMappingRead(() => getTagMappingList())
 }
 
 function buildCustomPocFilterPayload() {
@@ -2399,21 +2256,12 @@ function togglePocCveFacet(val) {
   handlePocSearch()
 }
 
-async function loadCustomPocs() {
-  customPocLoading.value = true
-  try {
-    const res = await getCustomPocList({
-      ...buildCustomPocFilterPayload(),
-      page: pocPagination.page,
-      pageSize: pocPagination.pageSize
-    })
-    if (res.code === 0) {
-      customPocs.value = res.list || []
-      pocPagination.total = res.total
-    }
-  } finally {
-    customPocLoading.value = false
-  }
+function loadCustomPocs() {
+  return customPocRead(() => getCustomPocList({
+    ...buildCustomPocFilterPayload(),
+    page: pocPagination.page,
+    pageSize: pocPagination.pageSize
+  }))
 }
 
 // 重置自定义POC筛选条件
@@ -2469,24 +2317,38 @@ async function handleSaveTagMapping() {
   
   const res = await saveTagMapping(submitData)
   if (res.code === 0) {
-    ElMessage.success(t('poc.saveSuccess'))
+    feedback.success(t('poc.saveSuccess'), 'rule-mapping-save')
     tagMappingDialogVisible.value = false
     loadTagMappings()
   } else {
-    ElMessage.error(res.msg)
+    feedback.error(res.msg || t('common.operationFailed'), 'rule-mapping-save')
   }
+}
+
+async function confirmedDeletion(receipt) {
+  let res
+  try {
+    res = await receipt
+  } catch (error) {
+    // Axios failures with request config already have a localized interceptor notice.
+    if (!error?.config && !error?.sessionExpiredHandled && error?.code !== 401) feedback.error(t('common.deleteUnconfirmed'))
+    return false
+  }
+  if (successfulResponse(res)) return true
+  feedback.error(t(res?.code === 403 || res?.data?.code === 403 ? 'error.forbidden' : 'common.deleteFailed'))
+  return false
 }
 
 async function handleDeleteTagMapping(row) {
   await ElMessageBox.confirm(t('poc.confirmDeleteMapping'), t('common.tip'), { type: 'warning' })
-  const res = await deleteTagMapping({ id: row.id })
-  if (res.code === 0) {
-    ElMessage.success(t('poc.deleteSuccess'))
+  if (await confirmedDeletion(deleteTagMapping({ id: row.id }))) {
+    feedback.success(t('poc.deleteSuccess'))
     loadTagMappings()
   }
 }
 
 function showCustomPocForm(row = null) {
+  aiAssistDialogVisible.value = false
   if (row) {
     Object.assign(customPocForm, {
       id: row.id,
@@ -2521,28 +2383,33 @@ function showCustomPocForm(row = null) {
   customPocDialogVisible.value = true
 }
 
+function validationMessage(res, fallback = 'poc.validationUnknown') {
+  if (res?.code === 503) return t('poc.validationUnavailable')
+  if (res?.code === 504) return t('poc.validationTimeout')
+  if (res?.code === 499) return t('poc.validationCancelled')
+  if (res?.code === 400 && res.msg === '内容必须是单个 YAML 对象') return t('poc.invalidDocument')
+  if (res?.code === 400 && res.msg === 'POC内容不能为空') return t('poc.pleaseEnterPocContent')
+  if (res?.code === 500 && res.msg === '无法确认校验结果') return t('poc.validationUnknown')
+  return t(fallback)
+}
+
 // 验证POC语法
 async function handleValidatePocSyntax() {
   if (!customPocForm.content) {
-    ElMessage.warning(t('poc.pleaseEnterPocContent'))
+    feedback.warning(t('poc.pleaseEnterPocContent'))
     return
   }
   
   syntaxValidating.value = true
   try {
     const res = await validatePocSyntax({ content: customPocForm.content })
-    if (res.code === 0) {
-      if (res.valid) {
-        ElMessage.success(t('poc.syntaxValidatePass'))
-      } else {
-        ElMessage.error(t('poc.syntaxError') + ': ' + res.error)
-      }
+    if (res?.code === 0 && res.data === undefined && res.valid === true && !res.error) {
+      feedback.success(t('poc.syntaxValidatePass'))
     } else {
-      ElMessage.error(res.msg || t('poc.validateFailed'))
+      feedback.error(validationMessage(res))
     }
-  } catch (e) {
-    console.error('验证POC语法失败:', e)
-    ElMessage.error(t('poc.validateFailed') + ': ' + e.message)
+  } catch {
+    feedback.error(t('poc.validationUnknown'))
   } finally {
     syntaxValidating.value = false
   }
@@ -2568,23 +2435,26 @@ async function handleSaveCustomPoc() {
     enabled: customPocForm.enabled
   }
   
-  const res = await saveCustomPoc(submitData)
-  if (res.code === 0) {
-    ElMessage.success(t('poc.saveSuccess'))
-    customPocDialogVisible.value = false
-    // 保存成功后清除AI生成的缓存
-    aiGeneratedPocCache.value = ''
-    handlePocSearch()
-  } else {
-    ElMessage.error(res.msg)
+  let res
+  try {
+    res = await saveCustomPoc(submitData)
+  } catch {
+    return feedback.error(t('poc.saveFailed'), 'rule-save')
   }
+  // 保存只返回业务码和提示，嵌套结果或校验回执都不能确认草稿已写入。
+  if (res?.code !== 0 || res.data !== undefined || res.valid !== undefined || res.error) {
+    return feedback.error(validationMessage(res, 'poc.saveFailed'), 'rule-save')
+  }
+  feedback.success(t('poc.saveSuccess'), 'rule-save')
+  customPocDialogVisible.value = false
+  aiGeneratedPocCache.value = ''
+  handlePocSearch()
 }
 
 async function handleDeleteCustomPoc(row) {
   await ElMessageBox.confirm(t('poc.confirmDeletePoc'), t('common.tip'), { type: 'warning' })
-  const res = await deleteCustomPoc({ id: row.id })
-  if (res.code === 0) {
-    ElMessage.success(t('poc.deleteSuccess'))
+  if (await confirmedDeletion(deleteCustomPoc({ id: row.id }))) {
+    feedback.success(t('poc.deleteSuccess'))
     handlePocSearch()
   }
 }
@@ -2593,36 +2463,32 @@ async function handleDeleteCustomPoc(row) {
 
 // 导出所有自定义POC（每个POC一个文件，打包成ZIP）
 async function handleExportPocs() {
+  if (exportPocLoading.value) return
   if (customPocs.value.length === 0) {
-    ElMessage.warning(t('poc.noPocToExport'))
+    feedback.warning(t('poc.noPocToExport'))
     return
   }
   
   exportPocLoading.value = true
   
   try {
-    // 获取所有POC（可能需要分页获取全部）
-    let allPocs = []
-    
-    // 如果当前页数据不是全部，需要获取全部数据
-    if (pocPagination.total > customPocs.value.length) {
-      const res = await getCustomPocList({ page: 1, pageSize: pocPagination.total })
-      if (res.code === 0) {
-        allPocs = res.list || []
-      } else {
-        allPocs = customPocs.value
-      }
-    } else {
-      allPocs = customPocs.value
+    const expected = pocPagination.total
+    const visible = customPocs.value
+    let allPocs = visible
+    if (expected > visible.length) {
+      const res = await getCustomPocList({ ...buildCustomPocFilterPayload(), page: 1, pageSize: expected })
+      const data = res?.data ?? res
+      allPocs = successfulResponse(res) && data.total === expected ? data.list : null
     }
-    
-    if (allPocs.length === 0) {
-      ElMessage.warning(t('poc.noPocToExport'))
+    // The server can cap page size. Never substitute the visible page for a full archive.
+    if (!Array.isArray(allPocs) || allPocs.length !== expected || visible !== customPocs.value) {
+      feedback.error(t('poc.exportIncomplete'))
       return
     }
     
     // 创建ZIP文件
     const zip = new JSZip()
+    const names = new Set()
     
     // 统计导出情况
     let exportedCount = 0
@@ -2633,7 +2499,6 @@ async function handleExportPocs() {
       // 跳过没有内容的POC
       if (!poc.content || poc.content.trim() === '') {
         skippedCount++
-        console.warn(`Skipping POC with empty content: ${poc.templateId || poc.name}`)
         continue
       }
       
@@ -2641,13 +2506,19 @@ async function handleExportPocs() {
       const fileName = (poc.templateId || poc.name || 'poc')
         .replace(/[<>:"/\\|?*]/g, '-')
         .replace(/\s+/g, '-')
+      const key = fileName.normalize('NFC').toLowerCase()
+      if (names.has(key)) {
+        feedback.error(t('poc.exportConflict'))
+        return
+      }
+      names.add(key)
       zip.file(`${fileName}.yaml`, poc.content)
       exportedCount++
     }
     
     // 检查是否有有效的POC可导出
     if (exportedCount === 0) {
-      ElMessage.warning(t('poc.noValidPocToExport'))
+      feedback.warning(t('poc.noValidPocToExport'))
       return
     }
     
@@ -2658,13 +2529,13 @@ async function handleExportPocs() {
     
     // 显示导出结果
     if (skippedCount > 0) {
-      ElMessage.warning(t('poc.exportedPocsWithSkipped', { exported: exportedCount, skipped: skippedCount }))
+      feedback.warning(t('poc.exportedPocsWithSkipped', { exported: exportedCount, skipped: skippedCount }))
     } else {
-      ElMessage.success(t('poc.exportedPocs', { count: exportedCount }))
+      feedback.success(t('poc.exportedPocs', { count: exportedCount }))
     }
   } catch (e) {
     console.error('Export error:', e)
-    ElMessage.error(t('poc.exportError'))
+    feedback.error(t('poc.exportError'))
   } finally {
     exportPocLoading.value = false
   }
@@ -2673,7 +2544,7 @@ async function handleExportPocs() {
 // 清空自定义POC（按当前筛选条件）
 async function handleClearAllPocs() {
   if (customPocs.value.length === 0 && pocPagination.total === 0) {
-    ElMessage.warning(t('poc.noPocToClear'))
+    feedback.warning(t('poc.noPocToClear'))
     return
   }
 
@@ -2682,7 +2553,7 @@ async function handleClearAllPocs() {
     customPocFilter.products.length || customPocFilter.hasCve !== null || customPocFilter.tag || customPocFilter.enabled !== null
 
   // 构建提示信息
-  let confirmMsg = ''
+  let confirmMsg
   if (hasFilter) {
     const filterDesc = []
     if (customPocFilter.keyword) filterDesc.push(t('poc.filterNameContains', { name: customPocFilter.keyword }))
@@ -2716,15 +2587,15 @@ async function handleClearAllPocs() {
     // 传递筛选条件（与列表筛选保持一致）
     const res = await clearAllCustomPoc(buildCustomPocFilterPayload())
     if (res.code === 0) {
-      ElMessage.success(t('poc.clearedPocs', { count: res.deleted || pocPagination.total }))
+      feedback.success(t('poc.clearedPocs', { count: res.deleted || pocPagination.total }))
       handlePocSearch()
     } else {
-      ElMessage.error(res.msg || t('poc.clearFailed'))
+      feedback.error(res.msg || t('poc.clearFailed'))
     }
   } catch (e) {
     if (e !== 'cancel') {
       console.error('Clear error:', e)
-      ElMessage.error(t('poc.clearFailed'))
+      feedback.error(t('poc.clearFailed'))
     }
   } finally {
     clearPocLoading.value = false
@@ -2736,19 +2607,14 @@ async function handleClearAllPocs() {
 // 显示导入对话框
 function showImportPocDialog() {
   importPocEnabled.value = true
-  uploadedFileCount.value = 0
-  importPocZipFile.value = null
-  importPocProgress.value = 0
-  importPocStatus.value = ''
-  importPocError.value = ''
-  importPocLoading.value = false
+  resetImportPocDialog()
   importPocDialogVisible.value = true
 }
 
 // 处理ZIP文件选择
 function handleImportPocZipChange(file) {
   if (file.raw.type !== 'application/zip' && !file.name.endsWith('.zip')) {
-    ElMessage.error(t('poc.onlyZipAllowed'))
+    feedback.error(t('poc.onlyZipAllowed'))
     importPocZipUploadRef.value?.clearFiles()
     importPocZipFile.value = null
     return
@@ -2757,11 +2623,12 @@ function handleImportPocZipChange(file) {
 }
 
 function handleImportPocZipExceed() {
-  ElMessage.warning(t('poc.onlyOneFile'))
+  feedback.warning(t('poc.onlyOneFile'))
 }
 
 // 重置导入对话框
 function resetImportPocDialog() {
+  importPocResult.value = null
   importPocZipFile.value = null
   importPocProgress.value = 0
   importPocStatus.value = ''
@@ -2776,7 +2643,6 @@ function resetImportPocDialog() {
 // 导入完成
 function handleImportPocComplete() {
   importPocDialogVisible.value = false
-  handlePocSearch()
 }
 
 // 上传ZIP包并解析导入
@@ -2792,22 +2658,17 @@ async function handleImportPocZip() {
     importPocProgress.value = 30
 
     // 查找所有yaml文件
-    const yamlFiles = []
     const filePromises = []
 
     zip.forEach((relativePath, zipEntry) => {
       if (!zipEntry.dir && (relativePath.endsWith('.yaml') || relativePath.endsWith('.yml'))) {
         // 跳过隐藏文件和特殊目录
         if (relativePath.includes('/.') || relativePath.startsWith('.')) return
-        filePromises.push(
-          zipEntry.async('string').then(content => {
-            yamlFiles.push({ path: relativePath, content })
-          })
-        )
+        filePromises.push(zipEntry.async('string'))
       }
     })
 
-    await Promise.all(filePromises)
+    const yamlFiles = await Promise.all(filePromises)
     importPocProgress.value = 50
     uploadedFileCount.value = yamlFiles.length
 
@@ -2820,88 +2681,43 @@ async function handleImportPocZip() {
 
     // 解析并去重
     const pocsToImport = []
+    const rejected = []
     const seenTemplateIds = new Set()
     const seenContents = new Set()
 
-    for (const file of yamlFiles) {
+    for (const [offset, content] of yamlFiles.entries()) {
+      const index = offset + 1
       try {
-        if (!file.content || file.content.trim().length === 0) continue
-
-        const parsed = parseYamlToPreview(file.content)
-        if (parsed) {
-          const contentHash = parsed.content.trim()
-          if (!seenTemplateIds.has(parsed.templateId) && !seenContents.has(contentHash)) {
-            seenTemplateIds.add(parsed.templateId)
-            seenContents.add(contentHash)
-            pocsToImport.push({
-              name: parsed.name,
-              templateId: parsed.templateId,
-              severity: parsed.severity,
-              tags: parsed.tags,
-              author: parsed.author,
-              description: parsed.description,
-              content: parsed.content,
-              enabled: importPocEnabled.value
-            })
-          }
+        const parsed = parseYamlToPreview(content)
+        if (!parsed) {
+          rejected.push({ index, key: 'documentNameMissing' })
+          continue
         }
-      } catch (e) {
-        console.error('解析文件失败:', file.path, e)
+        const text = parsed.content.trim()
+        if (seenTemplateIds.has(parsed.templateId) || seenContents.has(text)) {
+          rejected.push({ index, key: 'duplicateDocument' })
+          continue
+        }
+        seenTemplateIds.add(parsed.templateId)
+        seenContents.add(text)
+        pocsToImport.push({ index, doc: { ...parsed, enabled: importPocEnabled.value } })
+      } catch {
+        rejected.push({ index, key: 'invalidDocument' })
       }
     }
 
-    if (pocsToImport.length === 0) {
-      importPocStatus.value = 'failed'
-      importPocError.value = t('poc.noPocsInZip')
-      importPocLoading.value = false
-      return
-    }
-
-    // 分批导入
     importPocStatus.value = 'importing'
     importPocProgress.value = 60
-
-    const batchSize = 200
-    let successCount = 0
-    let failCount = 0
-
-    for (let i = 0; i < pocsToImport.length; i += batchSize) {
-      const batch = pocsToImport.slice(i, i + batchSize)
-      try {
-        const res = await batchImportCustomPoc({ pocs: batch })
-        if (res.code === 0) {
-          successCount += res.imported || batch.length
-          failCount += res.failed || 0
-        } else {
-          failCount += batch.length
-        }
-      } catch (e) {
-        failCount += batch.length
-        console.error('批量导入失败:', e)
-      }
-      importPocProgress.value = 60 + Math.floor(((i + batch.length) / pocsToImport.length) * 35)
-    }
-
-    importPocProgress.value = 100
-    uploadedFileCount.value = successCount
-
-    if (successCount > 0) {
-      importPocStatus.value = 'completed'
-      importPocLoading.value = false
-      // 导入成功后自动关闭对话框并刷新列表
-      importPocDialogVisible.value = false
-      handlePocSearch()
-      ElMessage.success(t('poc.importComplete', { success: successCount, failed: failCount }))
-    } else {
-      importPocStatus.value = 'failed'
-      importPocError.value = t('poc.importFailed')
-      importPocLoading.value = false
-    }
-
-  } catch (error) {
-    console.error('解析ZIP失败:', error)
+    const result = await importCustomBatches(pocsToImport, rejected, batchImportCustomPoc, processed => {
+      importPocProgress.value = 60 + Math.floor(processed / pocsToImport.length * 40)
+    })
+    importPocResult.value = result
+    importPocStatus.value = result.status
+    if (result.successCount || result.unknownCount) handlePocSearch()
+  } catch {
     importPocStatus.value = 'failed'
-    importPocError.value = t('poc.zipParseFailed') + ': ' + (error.message || '')
+    importPocError.value = t('poc.zipParseFailed')
+  } finally {
     importPocLoading.value = false
   }
 }
@@ -3106,6 +2922,7 @@ function showScanAssetsDialog(row) {
   scanAssetsProgress.total = 0
   scanAssetsProgress.completed = 0
   scanAssetsProgress.vulnCount = 0
+  scanAssetsProgress.status = ''
   scanAssetsDialogVisible.value = true
 }
 
@@ -3152,10 +2969,12 @@ function restartScanAssetsLogs() {
 }
 
 async function fetchScanAssetsLogs() {
-  if (scanAssetsTaskIds.length === 0) return
+  const ids = scanAssetsTaskIds
+  if (ids.length === 0) return
   try {
     // Fetch logs for the first task (batch task)
     const res = await getTaskLogs({ taskId: scanAssetsTaskIds[0], limit: 500, includeDebug: scanAssetsIncludeDebug.value })
+    if (ids !== scanAssetsTaskIds) return
     if (res.code === 0 && res.list) {
       const newLogs = res.list.slice(scanAssetsLogLastCount)
       scanAssetsLogLastCount = res.list.length
@@ -3173,93 +2992,58 @@ async function fetchScanAssetsLogs() {
             message: displayMsg,
             timestamp: log.timestamp || new Date().toLocaleTimeString()
           })
-          // Check for vulnerability markers
-          if (displayMsg.includes('✓') || displayMsg.includes('Vulnerability found') || displayMsg.includes('发现漏洞')) {
-            scanAssetsProgress.vulnCount++
-          }
-          const vulMatch = displayMsg.match(/vuls[:=]\s*(\d+)|(\d+)\s*vuls found/i)
-          if (vulMatch) {
-            const count = vulMatch[1] || vulMatch[2]
-            if (count) scanAssetsProgress.vulnCount = parseInt(count)
-          }
           if (scanAssetsLogs.value.length > 200) {
             scanAssetsLogs.value.shift()
           }
-          scrollScanAssetsLogsToBottom()
         }
       }
     }
   } catch (e) { /* ignore */ }
 }
 
-// 滚动扫描日志到底部
-function scrollScanAssetsLogsToBottom() {
-  if (scanAssetsLogsRef.value) {
-    scanAssetsLogsRef.value.scrollTop = scanAssetsLogsRef.value.scrollHeight
-  }
+function pollValidationRecord(query, isCurrent, receive, expected, limit = 120, onPending) {
+  let reading = false
+  let ticks = 0
+  const timer = setInterval(async () => {
+    if (!isCurrent(timer)) return
+    const timeout = ++ticks > limit
+    if (reading && !timeout) return
+    reading = true
+    const reply = timeout ? { code: 0, status: 'TIMEOUT' }
+      : await getPocValidationResult(query).catch(() => null)
+    if (!isCurrent(timer)) return
+    reading = false
+    const receipt = validationReceipt(reply, expected)
+    if (receipt) receive(receipt, reply)
+    else onPending?.(reply)
+  }, 2000)
+  return timer
 }
 
-// 轮询扫描任务状态
+function finishScanAssets(receipt) {
+  cleanupScanAssets()
+  scanAssetsLoading.value = false
+  scanAssetsProgress.vulnCount = receipt.rows.filter(row => row.matched).length
+  scanAssetsProgress.completed = receipt.rows.length
+  reportValidationProgress(scanAssetsProgress, scanAssetsLogs.value, receipt.reason, scanAssetsProgress.vulnCount)
+}
+
 function startScanAssetsPoll() {
-  if (scanAssetsPollTimer) {
-    clearInterval(scanAssetsPollTimer)
+  if (scanAssetsPollTimer) clearInterval(scanAssetsPollTimer)
+  const [taskId] = scanAssetsTaskIds
+  if (!scanAssetsTaskIds.length && scanAssetsProgress.total === 0) {
+    return finishScanAssets({ reason: 'asset.noValidTargets', rows: [] })
   }
-  
-  scanAssetsPollTimer = setInterval(async () => {
-    if (scanAssetsTaskIds.length === 0) {
-      clearInterval(scanAssetsPollTimer)
-      scanAssetsPollTimer = null
-      return
-    }
-    
-    // 只有一个批量任务，检查它的状态
-    const taskId = scanAssetsTaskIds[0]
-    
-    try {
-      const res = await getPocValidationResult({ taskId })
-      if (res.code === 0 && (res.status === 'SUCCESS' || res.status === 'FAILURE')) {
-        clearInterval(scanAssetsPollTimer)
-        scanAssetsPollTimer = null
-        scanAssetsLoading.value = false
-        
-        // 从结果中获取漏洞数
-        let vulnCount = 0
-        if (res.results && res.results.length > 0) {
-          vulnCount = res.results.filter(r => r.matched).length
-        }
-        
-        // 如果结果中没有（可能是异步保存延迟），尝试使用进度中的计数（从日志解析的）
-        if (vulnCount === 0 && scanAssetsProgress.vulnCount > 0) {
-          vulnCount = scanAssetsProgress.vulnCount
-        } else {
-          scanAssetsProgress.vulnCount = vulnCount
-        }
-        
-        scanAssetsProgress.completed = scanAssetsProgress.total
-        
-        scanAssetsLogs.value.push({
-          level: 'INFO',
-          message: `扫描完成，共扫描 ${scanAssetsProgress.total} 个资产，发现 ${vulnCount} 个漏洞`,
-          timestamp: new Date().toLocaleTimeString()
-        })
-        scrollScanAssetsLogsToBottom()
-        
-        if (vulnCount > 0) {
-          ElMessage.warning(`扫描完成，发现 ${vulnCount} 个漏洞`)
-        } else {
-          ElMessage.success('扫描完成，未发现漏洞')
-        }
-      }
-    } catch (e) {
-      // 忽略查询错误
-    }
-  }, 2000)
+  if (!taskId || scanAssetsTaskIds.length !== 1) return finishScanAssets(validationReceipt(null))
+  scanAssetsPollTimer = pollValidationRecord({ taskId }, timer => timer === scanAssetsPollTimer,
+    finishScanAssets, scanAssetsProgress.total)
 }
 
 // 执行扫描现有资产
 async function handleScanAssets() {
   // 清理之前的资源
   cleanupScanAssets()
+  const session = scanAssetsTaskIds
   
   scanAssetsLoading.value = true
   scanAssetsStarted.value = true
@@ -3267,6 +3051,7 @@ async function handleScanAssets() {
   scanAssetsProgress.total = 0
   scanAssetsProgress.completed = 0
   scanAssetsProgress.vulnCount = 0
+  scanAssetsProgress.status = ''
 
   // 添加初始日志
   scanAssetsLogs.value.push({
@@ -3280,7 +3065,11 @@ async function handleScanAssets() {
       pocId: scanAssetsPoc.value.id
     })
 
-    if (res.code === 0) {
+    if (session !== scanAssetsTaskIds) return
+    if (res.code === 0 && res.data === undefined && res.totalScanned === 0 &&
+        Array.isArray(res.taskIds) && !res.taskIds.length) {
+      startScanAssetsPoll()
+    } else if (res.code === 0 && res.data === undefined && Number.isSafeInteger(res.totalScanned) && res.totalScanned > 0) {
       scanAssetsProgress.total = res.totalScanned
       
       scanAssetsLogs.value.push({
@@ -3289,36 +3078,19 @@ async function handleScanAssets() {
         timestamp: new Date().toLocaleTimeString()
       })
       
-      if (res.taskIds && res.taskIds.length > 0) {
+      if (Array.isArray(res.taskIds) && res.taskIds.length === 1 && typeof res.taskIds[0] === 'string' && res.taskIds[0].trim()) {
         // 开始监听日志流
         startScanAssetsLogStream(res.taskIds)
         // 开始轮询任务状态
         startScanAssetsPoll()
       } else {
-        scanAssetsLoading.value = false
-        scanAssetsLogs.value.push({
-          level: 'INFO',
-          message: res.msg || '扫描任务已提交',
-          timestamp: new Date().toLocaleTimeString()
-        })
+        finishScanAssets(validationReceipt(null))
       }
     } else {
-      scanAssetsLoading.value = false
-      scanAssetsLogs.value.push({
-        level: 'ERROR',
-        message: res.msg || '扫描失败',
-        timestamp: new Date().toLocaleTimeString()
-      })
-      ElMessage.error(res.msg || '扫描失败')
+      finishScanAssets(validationReceipt(null))
     }
-  } catch (e) {
-    scanAssetsLoading.value = false
-    scanAssetsLogs.value.push({
-      level: 'ERROR',
-      message: '扫描请求失败: ' + e.message,
-      timestamp: new Date().toLocaleTimeString()
-    })
-    ElMessage.error('扫描请求失败: ' + e.message)
+  } catch {
+    if (session === scanAssetsTaskIds) finishScanAssets(validationReceipt(null))
   }
 }
 
@@ -3400,24 +3172,14 @@ async function fetchValidationLogs(taskId) {
       if (pocValidateLogs.value.length > 50) {
         pocValidateLogs.value = pocValidateLogs.value.slice(-50)
       }
-      scrollLogsToBottom()
     }
   } catch (e) { /* ignore */ }
-}
-
-// 滚动日志到底部
-function scrollLogsToBottom() {
-  setTimeout(() => {
-    if (logsContainerRef.value) {
-      logsContainerRef.value.scrollTop = logsContainerRef.value.scrollHeight
-    }
-  }, 50)
 }
 
 // 执行POC验证
 async function handleValidatePoc() {
   if (!pocValidateUrl.value) {
-    ElMessage.warning('请输入目标URL')
+    feedback.warning(t('poc.pleaseEnterTargetUrl'))
     return
   }
 
@@ -3460,7 +3222,7 @@ async function handleValidatePoc() {
         message: res.msg || '验证失败',
         timestamp: new Date().toLocaleTimeString()
       })
-      ElMessage.error(res.msg || '验证失败')
+      feedback.error(t('poc.validateFailed'))
       pocValidateLoading.value = false
     }
   } catch (e) {
@@ -3469,98 +3231,38 @@ async function handleValidatePoc() {
       message: '验证请求失败: ' + e.message,
       timestamp: new Date().toLocaleTimeString()
     })
-    ElMessage.error('验证请求失败: ' + e.message)
+    feedback.error(t('feedback.validationRequest'))
     pocValidateLoading.value = false
   }
 }
 
 // 开始轮询查询结果
 function startPollingResult(taskId) {
-  let pollCount = 0
-  const maxPollCount = 60 // 最多轮询60次（约2分钟）
-
-  pollTimer = setInterval(async () => {
-    pollCount++
-    
-    if (pollCount > maxPollCount) {
-      clearInterval(pollTimer)
-      pollTimer = null
-      if (logPollTimer) {
-        clearInterval(logPollTimer)
-        logPollTimer = null
-      }
-      pocValidateLoading.value = false
-      pocValidateLogs.value.push({
-        level: 'ERROR',
-        message: '验证超时，请检查Worker状态',
-        timestamp: new Date().toLocaleTimeString()
-      })
-      pocValidateResult.value = {
-        matched: false,
-        severity: validatePoc.value.severity,
-        details: '验证超时，请稍后重试或检查Worker状态',
-        status: 'TIMEOUT'
-      }
+  if (pollTimer) clearInterval(pollTimer)
+  pollTimer = pollValidationRecord({ taskId }, timer => timer === pollTimer, receipt => {
+    cleanupValidation()
+    pocValidateLoading.value = false
+    const timestamp = new Date().toLocaleTimeString()
+    if (receipt.reason) {
+      const message = t(receipt.reason)
+      pocValidateResult.value = receipt
+      pocValidateLogs.value.push({ level: 'ERROR', message, timestamp })
+      if (receipt.status === 'PARTIAL') feedback.warning(message)
+      else feedback.error(message)
       return
     }
-
-    try {
-      const res = await getPocValidationResult({ taskId })
-      
-      if (res.code === 0) {
-        // 更新状态显示
-        if (res.status === 'SUCCESS' || res.status === 'FAILURE') {
-          // 任务完成
-          clearInterval(pollTimer)
-          pollTimer = null
-          if (logPollTimer) {
-            clearInterval(logPollTimer)
-            logPollTimer = null
-          }
-          pocValidateLoading.value = false
-
-          if (res.results && res.results.length > 0) {
-            const result = res.results[0]
-            
-            pocValidateLogs.value.push({
-              level: result.matched ? 'INFO' : 'INFO',
-              message: result.matched ? `发现漏洞！目标: ${result.matchedUrl}` : '验证完成，未发现漏洞',
-              timestamp: new Date().toLocaleTimeString()
-            })
-            
-            pocValidateResult.value = {
-              matched: result.matched,
-              severity: result.severity || validatePoc.value.severity,
-              details: result.matched 
-                ? `目标: ${result.matchedUrl}\n详情: ${result.details || '匹配成功'}${result.output ? '\n\n输出:\n' + result.output : ''}`
-                : `目标: ${result.matchedUrl}\n${result.details || '未发现漏洞'}`,
-              status: res.status
-            }
-            
-            if (result.matched) {
-              ElMessage.success('发现漏洞！')
-            } else {
-              ElMessage.info('验证完成，未发现漏洞')
-            }
-          } else {
-            pocValidateLogs.value.push({
-              level: 'INFO',
-              message: res.status === 'FAILURE' ? '验证失败' : '验证完成',
-              timestamp: new Date().toLocaleTimeString()
-            })
-            pocValidateResult.value = {
-              matched: false,
-              severity: validatePoc.value.severity,
-              details: res.status === 'FAILURE' ? '验证失败' : '验证完成，未发现漏洞',
-              status: res.status
-            }
-          }
-        }
-      }
-    } catch (e) {
-      console.error('Poll result error:', e)
+    const [result] = receipt.rows
+    const message = result.matched ? t('poc.vulnFoundAt', { url: result.matchedUrl }) : t('poc.validateCompleteNoVuln')
+    pocValidateLogs.value.push({ level: 'INFO', message, timestamp })
+    pocValidateResult.value = {
+      matched: result.matched,
+      severity: result.severity || validatePoc.value.severity,
+      details: [result.matchedUrl, result.details, result.matched && result.output].filter(Boolean).join('\n'),
+      status: receipt.status
     }
-  }, 2000) // 每2秒轮询一次
+    if (result.matched) feedback.warning(message)
+    else feedback.info(message)
+  }, 1, 60)
 }
 
 // 默认模板选择变化
@@ -3587,7 +3289,7 @@ function showTemplateValidateDialog(row) {
 // 显示默认模板批量验证对话框
 function showTemplateBatchValidateDialog() {
   if (selectedTemplates.value.length === 0) {
-    ElMessage.warning('请先选择要验证的模板')
+    feedback.warning(t('poc.pleaseSelectTemplates'))
     return
   }
   templateBatchValidateUrls.value = ''
@@ -3596,6 +3298,7 @@ function showTemplateBatchValidateDialog() {
   templateBatchValidateResults.value = []
   templateBatchValidateProgress.total = 0
   templateBatchValidateProgress.completed = 0
+  templateBatchValidateProgress.status = ''
   currentBatchId = null
   templateBatchValidateDialogVisible.value = true
 }
@@ -3623,7 +3326,7 @@ function handleExportResults(command) {
   }
   
   if (dataToExport.length === 0) {
-    ElMessage.warning('没有可导出的数据')
+    feedback.warning(t('poc.noDataToExport'))
     return
   }
   
@@ -3654,7 +3357,7 @@ function handleExportResults(command) {
     downloadFile(blob, `poc_validation_results_${timestamp}.json`)
   }
   
-  ElMessage.success('导出成功')
+  feedback.success(t('poc.exportSuccess'))
 }
 
 // 下载文件
@@ -3711,11 +3414,13 @@ function restartBatchLogs() {
 }
 
 async function fetchBatchLogs() {
-  if (currentBatchTaskIds.value.length === 0) return
+  const ids = currentBatchTaskIds.value
+  if (ids.length === 0) return
   try {
     // Fetch logs for each task in the batch
-    for (const taskId of currentBatchTaskIds.value) {
+    for (const taskId of ids) {
       const res = await getTaskLogs({ taskId, limit: 500, includeDebug: batchValidateIncludeDebug.value })
+      if (ids !== currentBatchTaskIds.value) return
       if (res.code === 0 && res.list) {
         const newLogs = res.list.slice(batchLogLastCount)
         batchLogLastCount = res.list.length
@@ -3733,11 +3438,6 @@ async function fetchBatchLogs() {
           if (templateBatchValidateLogs.value.length > 100) {
             templateBatchValidateLogs.value.shift()
           }
-          setTimeout(() => {
-            if (batchLogsContainerRef.value) {
-              batchLogsContainerRef.value.scrollTop = batchLogsContainerRef.value.scrollHeight
-            }
-          }, 50)
         }
       }
     }
@@ -3748,12 +3448,12 @@ async function fetchBatchLogs() {
 async function handleTemplateBatchValidate() {
   const urls = batchTargetUrls.value
   if (urls.length === 0) {
-    ElMessage.warning('请输入有效的目标URL')
+    feedback.warning(t('feedback.validUrl'))
     return
   }
   
   if (selectedTemplates.value.length === 0) {
-    ElMessage.warning('请先选择要验证的模板')
+    feedback.warning(t('poc.pleaseSelectTemplates'))
     return
   }
 
@@ -3765,6 +3465,7 @@ async function handleTemplateBatchValidate() {
   const totalTasks = selectedTemplates.value.length * urls.length
   templateBatchValidateProgress.total = totalTasks
   templateBatchValidateProgress.completed = 0
+  templateBatchValidateProgress.status = ''
   
   cleanupBatchValidation()
 
@@ -3794,20 +3495,21 @@ async function handleTemplateBatchValidate() {
         } else {
           templateBatchValidateLogs.value.push({
             level: 'ERROR',
-            message: `${tpl.name || tpl.id} -> ${url} 下发失败: ${res.msg}`,
+            message: t('poc.validateFailed'),
             timestamp: new Date().toLocaleTimeString()
           })
         }
       } catch (e) {
         templateBatchValidateLogs.value.push({
           level: 'ERROR',
-          message: `${tpl.name || tpl.id} -> ${url} 下发失败: ${e.message}`,
+          message: t('poc.validationUnknown'),
           timestamp: new Date().toLocaleTimeString()
         })
       }
     }
   }
 
+  if (batchId !== currentBatchId) return
   if (taskIds.length > 0) {
     // 保存任务ID列表并启动日志流
     currentBatchTaskIds.value = taskIds
@@ -3820,170 +3522,147 @@ async function handleTemplateBatchValidate() {
     })
     startBatchPolling(batchId, taskIds)
   } else {
-    templateBatchValidateLoading.value = false
-    templateBatchValidateLogs.value.push({
-      level: 'ERROR',
-      message: '所有任务下发失败',
-      timestamp: new Date().toLocaleTimeString()
-    })
+    finishTemplateBatch('poc.validateFailed')
   }
+}
+
+function validationPercentage({ total, completed, status }) {
+  if (status === 'success') return 100
+  return total > 0 ? Math.min(99, Math.floor(completed / total * 100)) : 0
+}
+
+function reportValidationProgress(progress, logs, reason, matches) {
+  const partial = reason && (progress.completed > 0 || reason === 'task.partial')
+  progress.status = reason ? (partial ? 'warning' : 'exception') : 'success'
+  const message = reason
+    ? (partial && reason !== 'task.partial' ? t('task.partial') + ' · ' : '') + t(reason)
+    : matches ? t('poc.foundVulns') + ' ' + matches : t('poc.validateCompleteNoVuln')
+  logs.push({ level: reason ? 'ERROR' : 'INFO', message, timestamp: new Date().toLocaleTimeString() })
+  if (partial || (!reason && matches)) feedback.warning(message)
+  else if (reason) feedback.error(message)
+  else feedback.info(message)
+}
+
+function finishTemplateBatch(reason) {
+  cleanupBatchValidation()
+  templateBatchValidateLoading.value = false
+  const rows = templateBatchValidateResults.value
+  reportValidationProgress(templateBatchValidateProgress, templateBatchValidateLogs.value,
+    reason, rows.filter(row => row.matched).length)
 }
 
 // 批量验证轮询
 function startBatchPolling(batchId, taskIds) {
+  if (batchPollTimer) clearInterval(batchPollTimer)
+  currentBatchId = batchId
   let pollCount = 0
-  const maxPollCount = 120 // 最多轮询120次（约4分钟）
-  const completedTasks = new Set()
-
-  batchPollTimer = setInterval(async () => {
-    pollCount++
-    
-    if (pollCount > maxPollCount) {
-      cleanupBatchValidation()
-      templateBatchValidateLoading.value = false
-      templateBatchValidateLogs.value.push({
-        level: 'ERROR',
-        message: '批量验证超时',
-        timestamp: new Date().toLocaleTimeString()
-      })
-      return
+  let reading = false
+  const pending = new Set(taskIds.filter(id => typeof id === 'string' && id.trim()))
+  const progress = templateBatchValidateProgress
+  let reason = pending.size === progress.total && taskIds.length === pending.size ? '' : 'poc.validationUnknown'
+  const timer = setInterval(async () => {
+    if (++pollCount > 120) return finishTemplateBatch('poc.validateTimeout')
+    if (reading) return
+    reading = true
+    for (const taskId of pending) {
+      const reply = await getPocValidationResult({ taskId }).catch(() => null)
+      if (batchPollTimer !== timer || currentBatchId !== batchId) return
+      const receipt = validationReceipt(reply, 1)
+      if (!receipt) continue
+      pending.delete(taskId)
+      if (!receipt.reason) progress.completed++
+      else reason ||= receipt.reason
+      for (const row of receipt.rows) templateBatchValidateResults.value.push(row)
     }
-
-    // 轮询每个任务的结果
-    for (const taskId of taskIds) {
-      if (completedTasks.has(taskId)) continue
-      
-      try {
-        const res = await getPocValidationResult({ taskId })
-        
-        if (res.code === 0 && (res.status === 'SUCCESS' || res.status === 'FAILURE')) {
-          completedTasks.add(taskId)
-          templateBatchValidateProgress.completed = completedTasks.size
-          
-          if (res.results && res.results.length > 0) {
-            for (const result of res.results) {
-              templateBatchValidateResults.value.push(result)
-            }
-          }
-        }
-      } catch (e) {
-        console.error('Poll batch result error:', e)
-      }
-    }
-
-    // 检查是否全部完成
-    if (completedTasks.size >= taskIds.length) {
-      cleanupBatchValidation()
-      templateBatchValidateLoading.value = false
-      
-      const matchedCount = templateBatchValidateResults.value.filter(r => r.matched).length
-      templateBatchValidateLogs.value.push({
-        level: 'INFO',
-        message: `批量验证完成，发现 ${matchedCount} 个漏洞`,
-        timestamp: new Date().toLocaleTimeString()
-      })
-      
-      if (matchedCount > 0) {
-        ElMessage.success(`批量验证完成，发现 ${matchedCount} 个漏洞`)
-      } else {
-        ElMessage.info('批量验证完成，未发现漏洞')
-      }
-    }
+    reading = false
+    if (!pending.size) finishTemplateBatch(reason)
   }, 2000)
+  batchPollTimer = timer
 }
 
 // ==================== 全局批量验证（Tab右侧按钮） ====================
 
 function showGlobalBatchValidateDialog() {
   if (persistentTask.value && persistentTask.value.status === 'running') {
-    ElMessage.warning('已有POC批量验证任务正在运行，请等待完成')
+    feedback.warning(t('feedback.batchRunning'))
     return
   }
   globalBatchScope.value = 'all'
   globalBatchValidateUrls.value = ''
   globalBatchTargetInputType.value = 'text'
-  globalBatchValidateResults.value = []
-  globalBatchValidateProgress.total = 0
-  globalBatchValidateProgress.completed = 0
-  globalCurrentBatchId = null
   globalBatchValidateLoading.value = false
   globalBatchValidateDialogVisible.value = true
 }
 
 function saveGlobalBatchTaskToStorage() {
-  if (!globalCurrentBatchId) return
-  const data = {
-    batchId: globalCurrentBatchId,
-    scope: globalBatchScope.value,
-    urls: globalBatchValidateUrls.value,
-    status: globalBatchValidateLoading.value ? 'running' : 'completed',
-    total: globalBatchValidateProgress.total,
-    completed: globalBatchValidateProgress.completed,
-    matched: globalBatchValidateResults.value.filter(r => r.matched).length,
-    results: !globalBatchValidateLoading.value ? globalBatchValidateResults.value : null,
-    savedAt: Date.now()
+  if (!persistentTask.value) return
+  batchCache.set(JSON.stringify({ ...persistentTask.value, savedAt: Date.now() }))
+}
+
+function applyGlobalReceipt(receipt, total) {
+  const task = persistentTask.value
+  const { rows } = receipt
+  // 一个目标允许多条结果。记录数少于目标数时无法确认完整性。
+  if (!receipt.reason && (!task.urlCount || rows.length < task.urlCount)) {
+    receipt = { ...receipt, status: 'PARTIAL', reason: 'task.partial' }
   }
-  localStorage.setItem(POC_GLOBAL_BATCH_STORAGE_KEY, JSON.stringify(data))
+  Object.assign(task, {
+    status: !receipt.reason ? 'completed' : receipt.status === 'PARTIAL' ? 'partial' : 'failed',
+    receiptStatus: receipt.status,
+    reason: receipt.reason,
+    total: Math.max(task.urlCount, rows.length, Number.isSafeInteger(total) ? total : 0),
+    completed: rows.length,
+    matched: rows.filter(row => row.matched).length,
+    results: rows
+  })
 }
 
 // 恢复常驻任务
 function restorePersistentTask() {
-  const saved = localStorage.getItem(POC_GLOBAL_BATCH_STORAGE_KEY)
+  const saved = batchCache.get()
   if (!saved) return
   try {
     const info = JSON.parse(saved)
-    if (info.batchId && Date.now() - info.savedAt < 2 * 60 * 60 * 1000) {
-      globalCurrentBatchId = info.batchId
-      globalBatchScope.value = info.scope || 'all'
-      globalBatchValidateUrls.value = info.urls || ''
-      globalBatchValidateProgress.total = info.total || 0
-      globalBatchValidateProgress.completed = info.completed || 0
-      globalBatchValidateResults.value = info.results || []
-      globalBatchValidateLoading.value = info.status === 'running'
-
-      const urlCount = (info.urls || '').split('\n').filter(u => u.trim()).length
-
+    const age = Date.now() - info.savedAt
+    if (typeof info.batchId === 'string' && info.batchId.trim() && age >= 0 && age < 2 * 60 * 60 * 1000) {
+      const urlCount = Number.isSafeInteger(info.urlCount) && info.urlCount > 0 ? info.urlCount
+        : new Set((info.urls || '').split('\n').map(u => u.trim()).filter(Boolean)).size
       persistentTask.value = {
         batchId: info.batchId,
         scope: info.scope,
-        status: info.status || 'running',
-        total: info.total,
-        completed: info.completed,
-        matched: info.matched || 0,
+        status: 'running',
+        total: urlCount,
+        completed: 0,
         urlCount
       }
 
-      if (info.status === 'running') {
+      if (info.status === 'running' && !info.receiptStatus) {
+        globalBatchValidateLoading.value = true
         startGlobalBatchPolling(info.batchId)
+      } else {
+        // 旧缓存将所有终态存成 completed，只保留可核实的行。
+        const status = info.receiptStatus === 'SUCCESS' && info.status !== 'completed'
+          ? 'PARTIAL' : info.receiptStatus || 'PARTIAL'
+        const receipt = validationReceipt({ code: 0, status, results: info.results,
+          totalCount: info.total, completedCount: info.completed })
+        applyGlobalReceipt(receipt || validationReceipt(null), info.total)
       }
     } else {
-      localStorage.removeItem(POC_GLOBAL_BATCH_STORAGE_KEY)
+      batchCache.remove()
     }
   } catch (e) {
-    localStorage.removeItem(POC_GLOBAL_BATCH_STORAGE_KEY)
-  }
-}
-
-function updatePersistentTask(status) {
-  if (!persistentTask.value) return
-  const matched = globalBatchValidateResults.value.filter(r => r.matched).length
-  persistentTask.value = {
-    ...persistentTask.value,
-    status,
-    total: globalBatchValidateProgress.total,
-    completed: globalBatchValidateProgress.completed,
-    matched
+    batchCache.remove()
   }
 }
 
 function dismissPersistentTask() {
   persistentTask.value = null
-  localStorage.removeItem(POC_GLOBAL_BATCH_STORAGE_KEY)
+  globalBatchResultDialogVisible.value = false
+  batchCache.remove()
   if (globalBatchPollTimer) {
     clearInterval(globalBatchPollTimer)
     globalBatchPollTimer = null
   }
-  globalCurrentBatchId = null
   globalBatchValidateLoading.value = false
 }
 
@@ -4006,10 +3685,6 @@ function getPocScopeLabel(scope) {
   }
 }
 
-function handleGlobalBatchValidateDialogClose() {
-  // 弹窗关闭不影响后台任务
-}
-
 function handleGlobalBatchUrlFileChange(file) {
   const reader = new FileReader()
   reader.onload = (e) => {
@@ -4025,14 +3700,11 @@ function handleGlobalBatchUrlFileRemove() {
 async function handleGlobalBatchValidate() {
   const urls = globalBatchTargetUrls.value
   if (urls.length === 0) {
-    ElMessage.warning('请输入有效的目标URL')
+    feedback.warning(t('feedback.validUrl'))
     return
   }
 
   globalBatchValidateLoading.value = true
-  globalBatchValidateResults.value = []
-  globalBatchValidateProgress.total = urls.length
-  globalBatchValidateProgress.completed = 0
 
   const scope = globalBatchScope.value
   const useTemplate = scope === 'all' || scope === 'template'
@@ -4048,8 +3720,6 @@ async function handleGlobalBatchValidate() {
     })
 
     if (res.code === 0 && res.batchId) {
-      globalCurrentBatchId = res.batchId
-
       // 初始化常驻任务
       persistentTask.value = {
         batchId: res.batchId,
@@ -4066,59 +3736,46 @@ async function handleGlobalBatchValidate() {
 
       // 关闭弹窗
       globalBatchValidateDialogVisible.value = false
-      ElMessage.success('POC批量验证任务已提交，可在页面顶部查看进度')
+      feedback.success(t('feedback.batchSent'))
     } else {
       globalBatchValidateLoading.value = false
-      ElMessage.error(res.msg || '下发失败')
+      feedback.error(t('poc.taskSubmitFailed'))
     }
   } catch (e) {
     globalBatchValidateLoading.value = false
-    ElMessage.error('验证请求失败: ' + e.message)
+    feedback.error(t('feedback.validationRequest'))
   }
 }
 
 function startGlobalBatchPolling(batchId) {
-  globalBatchPollTimer = setInterval(async () => {
-    try {
-      const res = await getPocValidationResult({ batchId })
-      if (res.code === 0) {
-        globalBatchValidateProgress.completed = res.completedCount || 0
-        globalBatchValidateProgress.total = res.totalCount || globalBatchValidateProgress.total
-
-        if (res.results && res.results.length > 0) {
-          globalBatchValidateResults.value = res.results
-        }
-
-        if (res.status === 'SUCCESS' || res.status === 'FAILURE') {
-          clearInterval(globalBatchPollTimer)
-          globalBatchPollTimer = null
-          globalBatchValidateLoading.value = false
-          globalBatchValidateResults.value = res.results || []
-
-          const matchedCount = (res.results || []).filter(r => r.matched).length
-
-          if (res.status === 'SUCCESS') {
-            updatePersistentTask('completed')
-            saveGlobalBatchTaskToStorage()
-            if (matchedCount > 0) {
-              ElMessage.success(`批量验证完成，发现 ${matchedCount} 个漏洞`)
-            } else {
-              ElMessage.info('批量验证完成，未发现漏洞')
-            }
-          } else {
-            updatePersistentTask('failed')
-            saveGlobalBatchTaskToStorage()
-            ElMessage.error('批量验证失败')
-          }
-        } else {
-          updatePersistentTask('running')
-          saveGlobalBatchTaskToStorage()
-        }
-      }
-    } catch (e) {
-      console.error('Global batch poll error:', e)
+  if (globalBatchPollTimer) clearInterval(globalBatchPollTimer)
+  const current = timer => {
+    if (timer !== globalBatchPollTimer) return false
+    if (!batchCache.isCurrent() || persistentTask.value?.batchId !== batchId) {
+      clearInterval(timer)
+      globalBatchPollTimer = null
+      return false
     }
-  }, 2000)
+    return true
+  }
+  globalBatchPollTimer = pollValidationRecord({ batchId }, current, (receipt, reply) => {
+    clearInterval(globalBatchPollTimer)
+    globalBatchPollTimer = null
+    globalBatchValidateLoading.value = false
+    applyGlobalReceipt(receipt, reply?.totalCount)
+    saveGlobalBatchTaskToStorage()
+    const { status, reason, matched } = persistentTask.value
+    if (status === 'partial') feedback.warning(t(reason))
+    else if (reason) feedback.error(t(reason))
+    else if (matched) feedback.warning(t('poc.foundVulns') + ' ' + matched)
+    else feedback.info(t('poc.validateCompleteNoVuln'))
+  }, undefined, 120, ({ totalCount, completedCount }) => {
+    if (Number.isSafeInteger(totalCount) && totalCount > 0 && Number.isSafeInteger(completedCount) &&
+        completedCount >= 0 && completedCount <= totalCount) {
+      persistentTask.value.total = totalCount
+      persistentTask.value.completed = completedCount
+    }
+  })
 }
 
 function handleGlobalExportResults(command) {
@@ -4127,7 +3784,7 @@ function handleGlobalExportResults(command) {
     dataToExport = dataToExport.filter(r => r.matched)
   }
   if (dataToExport.length === 0) {
-    ElMessage.warning('没有可导出的数据')
+    feedback.warning(t('poc.noDataToExport'))
     return
   }
 
@@ -4153,7 +3810,7 @@ function handleGlobalExportResults(command) {
     const blob = new Blob([jsonContent], { type: 'application/json' })
     downloadFile(blob, `poc_validation_results_${timestamp}.json`)
   }
-  ElMessage.success('导出成功')
+  feedback.success(t('poc.exportSuccess'))
 }
 
 // 显示AI辅助对话框
@@ -4167,19 +3824,24 @@ function showAiAssistDialog() {
 
 // 使用AI生成POC
 async function generatePocWithAi() {
+  if (aiGenerating.value || !aiAssistDialogVisible.value || !customPocDialogVisible.value || !batchCache.isCurrent()) return
   if (!aiAssistForm.description && !aiAssistForm.cveId) {
-    ElMessage.warning('请输入漏洞描述或CVE编号')
+    feedback.warning(t('poc.pleaseEnterVulnDesc'))
     return
   }
 
   if (!aiConfig.value.baseUrl) {
-    ElMessage.warning('请先在 系统管理 > AI配置 中配置AI服务地址')
+    feedback.warning(t('aiConfig.pleaseConfigBaseUrl'))
     return
   }
 
+  const revision = ++editorRevision
+  const current = () => revision === editorRevision && batchCache.isCurrent()
   aiGenerating.value = true
   try {
-    const content = extractYamlBlock(await chat({ config: aiConfig.value, prompt: buildPocPrompt() }))
+    const reply = await chat({ config: aiConfig.value, prompt: buildPocPrompt() })
+    if (!current()) return
+    const content = extractYamlBlock(reply)
 
     if (!content || !content.includes('id:')) {
       throw new Error('AI返回的内容不是有效的Nuclei POC格式')
@@ -4192,16 +3854,17 @@ async function generatePocWithAi() {
     // 自动解析YAML
     parseYamlContent()
     aiAssistDialogVisible.value = false
-    ElMessage.success('POC生成成功，请检查并修改后保存')
+    feedback.success(t('poc.pocGenerateSuccess'))
   } catch (e) {
+    if (!current()) return
     console.error('AI生成POC失败:', e)
     if (e.code === 'NETWORK') {
-      ElMessage.error('无法连接到AI服务，请确保服务已启动')
+      feedback.error(t('aiConfig.connectionFailed'))
     } else {
-      ElMessage.error('AI生成POC失败: ' + (e.message || '未知错误'))
+      feedback.error(t('poc.aiGenerateFailed'))
     }
   } finally {
-    aiGenerating.value = false
+    if (revision === editorRevision) aiGenerating.value = false
   }
 }
 
@@ -4255,22 +3918,11 @@ function buildPocPrompt() {
 // ==================== 目录扫描字典相关方法 ====================
 
 // 加载目录扫描字典列表
-async function loadDirscanDicts() {
-  dirscanDictLoading.value = true
-  try {
-    const res = await getDirScanDictList({
-      page: dirscanDictPagination.page,
-      pageSize: dirscanDictPagination.pageSize
-    })
-    if (res.code === 0) {
-      dirscanDicts.value = res.list || []
-      dirscanDictPagination.total = res.total || 0
-    }
-  } catch (e) {
-    console.error('加载目录扫描字典失败:', e)
-  } finally {
-    dirscanDictLoading.value = false
-  }
+function loadDirscanDicts() {
+  return dirscanDictRead(() => getDirScanDictList({
+    page: dirscanDictPagination.page,
+    pageSize: dirscanDictPagination.pageSize
+  }))
 }
 
 // 显示字典编辑表单
@@ -4295,47 +3947,58 @@ function showDirscanDictForm(row = null) {
   dirscanDictDialogVisible.value = true
 }
 
-// 保存目录扫描字典
-async function handleSaveDirscanDict() {
-  try {
-    await dirscanDictFormRef.value.validate()
-  } catch (e) {
+// Lock before asynchronous validation. Keep the submitted draft separate from later edits.
+const pendingDictionaries = reactive(new Set())
+async function saveDictionary(form, validator, dialog, save, refresh) {
+  if (pendingDictionaries.has(form)) return
+  const record = { ...form, id: form.id || undefined }
+  if (!record.name?.trim() || !record.content?.trim()) {
+    feedback.warning(t(!record.name?.trim() ? 'poc.dictNamePlaceholder' : 'poc.dictContentRequired'), 'dictionary-save')
     return
   }
-
+  pendingDictionaries.add(form)
   try {
-    const res = await saveDirScanDict({
-      id: dirscanDictForm.id || undefined,
-      name: dirscanDictForm.name,
-      description: dirscanDictForm.description,
-      content: dirscanDictForm.content,
-      enabled: dirscanDictForm.enabled
-    })
-    if (res.code === 0) {
-      ElMessage.success(dirscanDictForm.id ? '更新成功' : '创建成功')
-      dirscanDictDialogVisible.value = false
-      loadDirscanDicts()
-    } else {
-      ElMessage.error(res.msg || '保存失败')
+    try {
+      if (!await validator.value.validate()) return
+    } catch {
+      return
     }
-  } catch (e) {
-    console.error('保存字典失败:', e)
-    ElMessage.error('保存失败')
+    const unchanged = () => Object.keys(record).every(key =>
+      record[key] === (key === 'id' ? form.id || undefined : form[key]))
+    if (!unchanged()) return
+    const res = await save(record)
+    if (!successfulResponse(res)) {
+      feedback.error(t('poc.saveFailed'), 'dictionary-save')
+      return
+    }
+    feedback.success(record.id ? t('common.updateSuccess') : t('common.createSuccess'), 'dictionary-save')
+    if (unchanged()) dialog.value = false
+    refresh()
+  } catch {
+    feedback.error(t('poc.saveFailed'), 'dictionary-save')
+  } finally {
+    pendingDictionaries.delete(form)
   }
+}
+
+function handleSaveDirscanDict() {
+  return saveDictionary(dirscanDictForm, dirscanDictFormRef, dirscanDictDialogVisible, saveDirScanDict, loadDirscanDicts)
 }
 
 // 删除目录扫描字典
 async function handleDeleteDirscanDict(row) {
+  if (row.isBuiltin !== false) return
   try {
     await ElMessageBox.confirm(`确定要删除字典 "${row.name}" 吗？`, '确认删除', {
       type: 'warning'
     })
+    if (row.isBuiltin !== false || !dirscanDicts.value.includes(row)) return
     const res = await deleteDirScanDict({ id: row.id })
     if (res.code === 0) {
-      ElMessage.success('删除成功')
+      feedback.success(t('poc.deleteSuccess'))
       loadDirscanDicts()
     } else {
-      ElMessage.error(res.msg || '删除失败')
+      feedback.error(t('poc.deleteFailed'))
     }
   } catch (e) {
     if (e !== 'cancel') {
@@ -4353,10 +4016,10 @@ async function handleClearDirscanDict() {
     clearDictLoading.value = true
     const res = await clearDirScanDict()
     if (res.code === 0) {
-      ElMessage.success(`已清空 ${res.deleted} 个自定义字典`)
+      feedback.success(t('poc.clearedDicts', { count: res.deleted }))
       loadDirscanDicts()
     } else {
-      ElMessage.error(res.msg || '清空失败')
+      feedback.error(t('poc.clearFailed'))
     }
   } catch (e) {
     if (e !== 'cancel') {
@@ -4384,22 +4047,11 @@ function countDictPaths(content) {
 // ==================== 子域名字典相关方法 ====================
 
 // 加载子域名字典列表
-async function loadSubdomainDicts() {
-  subdomainDictLoading.value = true
-  try {
-    const res = await getSubdomainDictList({
-      page: subdomainDictPagination.page,
-      pageSize: subdomainDictPagination.pageSize
-    })
-    if (res.code === 0) {
-      subdomainDicts.value = res.list || []
-      subdomainDictPagination.total = res.total || 0
-    }
-  } catch (e) {
-    console.error('加载子域名字典失败:', e)
-  } finally {
-    subdomainDictLoading.value = false
-  }
+function loadSubdomainDicts() {
+  return subdomainDictRead(() => getSubdomainDictList({
+    page: subdomainDictPagination.page,
+    pageSize: subdomainDictPagination.pageSize
+  }))
 }
 
 // 显示子域名字典编辑表单
@@ -4425,46 +4077,24 @@ function showSubdomainDictForm(row = null) {
 }
 
 // 保存子域名字典
-async function handleSaveSubdomainDict() {
-  try {
-    await subdomainDictFormRef.value.validate()
-  } catch (e) {
-    return
-  }
-
-  try {
-    const res = await saveSubdomainDict({
-      id: subdomainDictForm.id || undefined,
-      name: subdomainDictForm.name,
-      description: subdomainDictForm.description,
-      content: subdomainDictForm.content,
-      enabled: subdomainDictForm.enabled
-    })
-    if (res.code === 0) {
-      ElMessage.success(subdomainDictForm.id ? '更新成功' : '创建成功')
-      subdomainDictDialogVisible.value = false
-      loadSubdomainDicts()
-    } else {
-      ElMessage.error(res.msg || '保存失败')
-    }
-  } catch (e) {
-    console.error('保存子域名字典失败:', e)
-    ElMessage.error('保存失败')
-  }
+function handleSaveSubdomainDict() {
+  return saveDictionary(subdomainDictForm, subdomainDictFormRef, subdomainDictDialogVisible, saveSubdomainDict, loadSubdomainDicts)
 }
 
 // 删除子域名字典
 async function handleDeleteSubdomainDict(row) {
+  if (row.isBuiltin !== false) return
   try {
     await ElMessageBox.confirm(`确定要删除字典 "${row.name}" 吗？`, '确认删除', {
       type: 'warning'
     })
+    if (row.isBuiltin !== false || !subdomainDicts.value.includes(row)) return
     const res = await deleteSubdomainDict({ id: row.id })
     if (res.code === 0) {
-      ElMessage.success('删除成功')
+      feedback.success(t('poc.deleteSuccess'))
       loadSubdomainDicts()
     } else {
-      ElMessage.error(res.msg || '删除失败')
+      feedback.error(t('poc.deleteFailed'))
     }
   } catch (e) {
     if (e !== 'cancel') {
@@ -4482,10 +4112,10 @@ async function handleClearSubdomainDict() {
     clearSubdomainDictLoading.value = true
     const res = await clearSubdomainDict()
     if (res.code === 0) {
-      ElMessage.success(`已清空 ${res.deleted} 个自定义字典`)
+      feedback.success(t('poc.clearedDicts', { count: res.deleted }))
       loadSubdomainDicts()
     } else {
-      ElMessage.error(res.msg || '清空失败')
+      feedback.error(t('poc.clearFailed'))
     }
   } catch (e) {
     if (e !== 'cancel') {
@@ -4513,22 +4143,11 @@ function countSubdomainWords(content) {
 // ==================== 弱口令字典相关方法 ====================
 
 // 加载弱口令字典列表
-async function loadWeakpassDicts() {
-  weakpassDictLoading.value = true
-  try {
-    const res = await getWeakpassDictList({
-      page: weakpassDictPagination.page,
-      pageSize: weakpassDictPagination.pageSize
-    })
-    if (res.code === 0) {
-      weakpassDicts.value = res.list || []
-      weakpassDictPagination.total = res.total || 0
-    }
-  } catch (e) {
-    console.error('加载弱口令字典失败:', e)
-  } finally {
-    weakpassDictLoading.value = false
-  }
+function loadWeakpassDicts() {
+  return weakpassDictRead(() => getWeakpassDictList({
+    page: weakpassDictPagination.page,
+    pageSize: weakpassDictPagination.pageSize
+  }))
 }
 
 // 显示弱口令字典编辑表单
@@ -4556,33 +4175,8 @@ function showWeakpassDictForm(row = null) {
 }
 
 // 保存弱口令字典
-async function handleSaveWeakpassDict() {
-  try {
-    await weakpassDictFormRef.value.validate()
-  } catch (e) {
-    return
-  }
-
-  try {
-    const res = await saveWeakpassDict({
-      id: weakpassDictForm.id || undefined,
-      name: weakpassDictForm.name,
-      description: weakpassDictForm.description,
-      service: weakpassDictForm.service,
-      content: weakpassDictForm.content,
-      enabled: weakpassDictForm.enabled
-    })
-    if (res.code === 0) {
-      ElMessage.success(weakpassDictForm.id ? '更新成功' : '创建成功')
-      weakpassDictDialogVisible.value = false
-      loadWeakpassDicts()
-    } else {
-      ElMessage.error(res.msg || '保存失败')
-    }
-  } catch (e) {
-    console.error('保存弱口令字典失败:', e)
-    ElMessage.error('保存失败')
-  }
+function handleSaveWeakpassDict() {
+  return saveDictionary(weakpassDictForm, weakpassDictFormRef, weakpassDictDialogVisible, saveWeakpassDict, loadWeakpassDicts)
 }
 
 // 删除弱口令字典
@@ -4593,10 +4187,10 @@ async function handleDeleteWeakpassDict(row) {
     })
     const res = await deleteWeakpassDict({ id: row.id })
     if (res.code === 0) {
-      ElMessage.success('删除成功')
+      feedback.success(t('poc.deleteSuccess'))
       loadWeakpassDicts()
     } else {
-      ElMessage.error(res.msg || '删除失败')
+      feedback.error(t('poc.deleteFailed'))
     }
   } catch (e) {
     if (e !== 'cancel') {
@@ -4614,10 +4208,10 @@ async function handleClearWeakpassDict() {
     clearWeakpassDictLoading.value = true
     const res = await clearWeakpassDict()
     if (res.code === 0) {
-      ElMessage.success(`已清空 ${res.deleted} 个自定义字典`)
+      feedback.success(t('poc.clearedDicts', { count: res.deleted }))
       loadWeakpassDicts()
     } else {
-      ElMessage.error(res.msg || '清空失败')
+      feedback.error(t('poc.clearFailed'))
     }
   } catch (e) {
     if (e !== 'cancel') {
@@ -4649,6 +4243,10 @@ function getServiceLabel(service) {
 }
 
 // ==================== JSFinder 配置 ====================
+const resetError = ref(false)
+const { status: listStatus, confirm: listsSaved, reset: resetListStatus, error: listError } =
+  useSaveStatus(listDrafts, computed(() => jsfinderSaveLoading.value || jsfinderResetLoading.value))
+
 function applyJSFinderData(data) {
   jsfinderConfig.highRiskRoutes = Array.isArray(data?.highRiskRoutes) ? [...data.highRiskRoutes] : []
   jsfinderConfig.authRequiredKeywords = Array.isArray(data?.authRequiredKeywords) ? [...data.authRequiredKeywords] : []
@@ -4656,11 +4254,9 @@ function applyJSFinderData(data) {
   jsfinderConfig.domainBlacklist = Array.isArray(data?.domainBlacklist) ? [...data.domainBlacklist] : []
 }
 
-function jsfinderText(key) {
-  return (jsfinderConfig[key] || []).join('\n')
-}
-
 function jsfinderUpdateText(key, val) {
+  // 编辑时保留空格和换行，提交的数据仍沿用原有逐行清理规则。
+  listDrafts[key] = val
   jsfinderConfig[key] = val.split('\n').map(s => s.trim()).filter(Boolean)
 }
 
@@ -4668,58 +4264,26 @@ function escapeRegex(str) {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
-function escapeHtml(str) {
-  return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
-}
-
-function jsfinderMatchCount(key) {
-  if (!jsfinderSearchQuery.value) return 0
-  const text = jsfinderText(key).toLowerCase()
-  const q = jsfinderSearchQuery.value.toLowerCase()
-  let count = 0
-  let idx = 0
-  while ((idx = text.indexOf(q, idx)) !== -1) {
-    count++
-    idx += q.length
-  }
-  return count
-}
-
-function getMatchedLines(key) {
-  if (!jsfinderSearchQuery.value) return []
-  const items = jsfinderConfig[key] || []
-  const q = jsfinderSearchQuery.value.toLowerCase()
-  return items.filter(item => item.toLowerCase().includes(q))
-}
-
 function highlightLine(line, query) {
-  const escaped = escapeHtml(line)
-  if (!query) return escaped
-  const q = escapeHtml(query)
-  const regex = new RegExp(`(${escapeRegex(q)})`, 'gi')
-  return DOMPurify.sanitize(escaped.replace(regex, '<mark class="jsfinder-highlight">$1</mark>'))
+  return line.split(new RegExp(`(${escapeRegex(query)})`, 'gi'))
 }
 
-async function loadJSFinderConfigData() {
-  jsfinderLoading.value = true
-  try {
-    const res = await getJSFinderConfig()
-    if (res.code === 0) {
-      applyJSFinderData(res.data)
-      jsfinderLoaded.value = true
-    } else {
-      ElMessage.error(res.msg || t('poc.loadFailed'))
+function loadJSFinderConfigData() {
+  return jsfinderRead(getJSFinderConfig, res => {
+    const data = readConfig(res.data)
+    for (const key of Object.keys(jsfinderConfig)) {
+      if (!Object.hasOwn(data, key) || (data[key] !== null && !Array.isArray(data[key]))) throw new TypeError('Invalid settings')
     }
-  } catch (e) {
-    console.error('加载JSFinder配置失败:', e)
-    ElMessage.error(t('poc.loadFailed'))
-  } finally {
-    jsfinderLoading.value = false
-  }
+    applyJSFinderData(data)
+    for (const [key, items] of Object.entries(jsfinderConfig)) listDrafts[key] = items.join('\n')
+    resetListStatus()
+  })
 }
-
 
 async function handleSaveJSFinderConfig() {
+  if (!jsfinderReady.value || jsfinderSaveLoading.value || jsfinderResetLoading.value) return
+  listError.value = ''
+  resetError.value = false
   jsfinderSaveLoading.value = true
   try {
     const res = await saveJSFinderConfig({
@@ -4728,38 +4292,45 @@ async function handleSaveJSFinderConfig() {
       sensitiveKeywords: jsfinderConfig.sensitiveKeywords,
       domainBlacklist: jsfinderConfig.domainBlacklist
     })
-    if (res.code === 0) {
-      ElMessage.success(t('poc.jsfinderSaveSuccess'))
-      if (res.data) applyJSFinderData(res.data)
-    } else {
-      ElMessage.error(res.msg || t('poc.saveFailed'))
+    if (!jsfinderReady.value) return
+    if (!successfulResponse(res)) {
+      listError.value = t('feedback.failed')
+      return
     }
-  } catch (e) {
-    console.error('保存JSFinder配置失败:', e)
-    ElMessage.error(t('poc.saveFailed'))
+    if (await loadJSFinderConfigData()) listsSaved()
+  } catch (error) {
+    if (jsfinderReady.value && !error?.sessionExpiredHandled && error?.code !== 401) {
+      listError.value = t('feedback.connectionFailed')
+    }
   } finally {
     jsfinderSaveLoading.value = false
   }
 }
 
 async function handleResetJSFinderConfig() {
+  if (!jsfinderReady.value || jsfinderSaveLoading.value || jsfinderResetLoading.value) return
   try {
     await ElMessageBox.confirm(t('poc.jsfinderResetConfirm'), t('common.confirm'), { type: 'warning' })
   } catch (e) {
     return
   }
+  if (!jsfinderReady.value || jsfinderSaveLoading.value || jsfinderResetLoading.value) return
+  listError.value = ''
   jsfinderResetLoading.value = true
   try {
     const res = await resetJSFinderConfig()
-    if (res.code === 0) {
-      ElMessage.success(t('poc.jsfinderResetSuccess'))
-      if (res.data) applyJSFinderData(res.data)
-    } else {
-      ElMessage.error(res.msg || t('poc.saveFailed'))
+    if (!jsfinderReady.value) return
+    if (!successfulResponse(res)) {
+      resetError.value = true
+      listError.value = t('feedback.resetFailed')
+      return
     }
-  } catch (e) {
-    console.error('重置JSFinder配置失败:', e)
-    ElMessage.error(t('poc.saveFailed'))
+    if (await loadJSFinderConfigData()) listsSaved()
+  } catch (error) {
+    if (jsfinderReady.value && !error?.sessionExpiredHandled && error?.code !== 401) {
+      resetError.value = true
+      listError.value = t('feedback.resetFailed')
+    }
   } finally {
     jsfinderResetLoading.value = false
   }
@@ -4767,108 +4338,61 @@ async function handleResetJSFinderConfig() {
 </script>
 
 <style lang="scss" scoped>
+@use "./settings/lists";
+
 // 对话框内容会被 teleport 到 body，样式需置于顶层而非嵌套在 .poc-page 下
 .ai-config-link {
   color: var(--el-color-primary);
   font-weight: 500;
 }
 
+.validate-logs,
+.batch-validate-progress {
+  margin-top: 15px;
+  border: 1px solid var(--el-border-color);
+  border-radius: var(--el-border-radius-base);
+  overflow: hidden;
+}
+
+.logs-header,
+.progress-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+
+  .el-tag {
+    max-width: 100%;
+    height: auto;
+    min-height: 20px;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+}
+
+.logs-header,
+.batch-validate-progress .progress-header {
+  padding: 8px 12px;
+  background: var(--el-fill-color-light);
+  border-bottom: 1px solid var(--el-border-color);
+}
+
+.logs-header > span:first-child {
+  margin-right: auto;
+  font-weight: 600;
+}
+
+.progress-header .el-progress {
+  flex: 0 1 200px;
+  min-width: 0;
+}
+
+.logs-content {
+  max-height: clamp(160px, 32vh, 300px);
+}
+
 .poc-page {
-  .persistent-task-bar {
-    margin-bottom: 12px;
-  }
-  .persistent-task-card {
-    border-radius: 8px;
-    border-left: 4px solid var(--el-color-danger);
-    :deep(.el-card__body) {
-      padding: 12px 16px;
-    }
-  }
-  .persistent-task-content {
-    display: flex;
-    align-items: center;
-    gap: 16px;
-    flex-wrap: wrap;
-  }
-  .persistent-task-info {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex: 1;
-    min-width: 0;
-  }
-  .persistent-task-title {
-    font-weight: 600;
-    font-size: 14px;
-    white-space: nowrap;
-  }
-  .persistent-task-url {
-    color: var(--el-text-color-secondary);
-    font-size: 13px;
-    white-space: nowrap;
-  }
-  .persistent-task-progress {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-  }
-  .persistent-task-stat {
-    font-size: 13px;
-    color: var(--el-text-color-secondary);
-    white-space: nowrap;
-    min-width: 60px;
-  }
-  .persistent-task-result {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-  }
-  .persistent-task-actions {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    flex-shrink: 0;
-  }
-  .rotating {
-    animation: rotating 1.5s linear infinite;
-  }
-  @keyframes rotating {
-    from { transform: rotate(0deg); }
-    to { transform: rotate(360deg); }
-  }
-
-  .tabs-with-action {
-    display: flex;
-    align-items: flex-start;
-    gap: 12px;
-  }
-  .flex-grow-tabs {
-    flex: 1;
-    min-width: 0;
-  }
-  .tabs-action-buttons {
-    padding-top: 4px;
-    flex-shrink: 0;
-    display: flex;
-    gap: 8px;
-  }
-
-  .card-header {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-  }
-
-  .tip-text {
-    color: var(--el-text-color-secondary);
-    font-size: 13px;
-    margin-bottom: 15px;
-    padding: 10px 12px;
-    background: var(--el-fill-color-light);
-    border-radius: 4px;
-    border-left: 3px solid var(--el-color-primary-light-5);
-    line-height: 1.6;
-  }
+  @include lists.library;
 
   .jsfinder-list-card {
     border: 1px solid var(--el-border-color-lighter);
@@ -4940,10 +4464,6 @@ async function handleResetJSFinderConfig() {
     border-radius: 2px;
   }
 
-  .filter-form {
-    margin-bottom: 15px;
-  }
-
   // 模板库筛选面板（仿官方模板库：筛选项 + 数量统计）
   .template-filters {
     margin-bottom: 15px;
@@ -4975,6 +4495,19 @@ async function handleResetJSFinderConfig() {
       align-items: center;
       flex-wrap: wrap;
       gap: 8px;
+      min-width: 0;
+      max-width: 100%;
+      .el-input, .el-select { max-width: 100%; }
+      .el-button + .el-button { margin-left: 0; }
+    }
+
+    @media (max-width: 720px) {
+      .filter-row-controls, .facet-group { width: 100%; }
+      .filter-row-controls {
+        .el-input { flex: 1 0 100%; }
+        .el-select { flex: 1 0 calc(50% - 4px); min-width: 0; }
+        .el-button { flex: 1; }
+      }
     }
 
     .facet-group {
@@ -5049,19 +4582,6 @@ async function handleResetJSFinderConfig() {
     }
   }
 
-  .stats-bar {
-    margin-bottom: 15px;
-    display: flex;
-    gap: 10px;
-    align-items: center;
-    flex-wrap: wrap;
-  }
-
-  .pagination {
-    margin-top: 20px;
-    justify-content: flex-end;
-  }
-
   .download-progress {
     padding: 20px 0;
     
@@ -5085,6 +4605,12 @@ async function handleResetJSFinderConfig() {
   }
 
   .upload-section {
+    .confirm-template-sync {
+      height: auto;
+      margin-block-start: var(--ui-gap);
+      white-space: normal;
+      line-height: 1.6;
+    }
     .selected-file {
       margin-top: 15px;
       text-align: center;
@@ -5106,65 +4632,6 @@ async function handleResetJSFinderConfig() {
       border: 1px solid var(--code-border);
       font-family: 'Consolas', 'Monaco', monospace;
       font-size: 13px;
-    }
-  }
-
-  .validate-logs {
-    margin-top: 15px;
-    border: 1px solid var(--el-border-color);
-    border-radius: 4px;
-    overflow: hidden;
-
-    .logs-header {
-      padding: 8px 15px;
-      background: var(--el-fill-color-light);
-      border-bottom: 1px solid var(--el-border-color);
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      gap: 10px;
-      font-weight: 500;
-    }
-
-    .logs-content {
-      background: var(--code-bg);
-      color: var(--code-text);
-      font-family: 'Consolas', 'Monaco', monospace;
-      font-size: 12px;
-      padding: 10px;
-      max-height: 200px;
-      overflow-y: auto;
-
-      .log-line {
-        padding: 2px 0;
-        line-height: 1.5;
-
-        .log-time {
-          color: #6a9955;
-          margin-right: 8px;
-        }
-
-        .log-level {
-          margin-right: 8px;
-          font-weight: bold;
-        }
-
-        &.log-info .log-level {
-          color: #4fc3f7;
-        }
-
-        &.log-error .log-level {
-          color: #f44336;
-        }
-
-        &.log-warn .log-level {
-          color: #ff9800;
-        }
-
-        .log-msg {
-          color: #d4d4d4;
-        }
-      }
     }
   }
 
@@ -5198,57 +4665,6 @@ async function handleResetJSFinderConfig() {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-  }
-
-  .batch-validate-progress {
-    margin-top: 15px;
-    border: 1px solid var(--el-border-color);
-    border-radius: 4px;
-    overflow: hidden;
-
-    .progress-header {
-      padding: 10px 15px;
-      background: var(--el-fill-color-light);
-      border-bottom: 1px solid var(--el-border-color);
-      display: flex;
-      align-items: center;
-    }
-
-    .logs-content {
-      background: var(--code-bg);
-      color: var(--code-text);
-      font-family: 'Consolas', 'Monaco', monospace;
-      font-size: 12px;
-      padding: 10px;
-      overflow-y: auto;
-
-      .log-line {
-        padding: 2px 0;
-        line-height: 1.5;
-
-        .log-time {
-          color: #6a9955;
-          margin-right: 8px;
-        }
-
-        .log-level {
-          margin-right: 8px;
-          font-weight: bold;
-        }
-
-        &.log-info .log-level {
-          color: #4fc3f7;
-        }
-
-        &.log-error .log-level {
-          color: #f44336;
-        }
-
-        .log-msg {
-          color: #d4d4d4;
-        }
-      }
-    }
   }
 
   .batch-validate-results {

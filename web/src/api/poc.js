@@ -24,12 +24,12 @@ export function getCustomPocCategories(data = {}) {
 }
 
 export function saveCustomPoc(data) {
-  return request.post('/poc/custom/save', data)
+  return request.post('/poc/custom/save', data, { silentError: true })
 }
 
 // 批量导入自定义POC
 export function batchImportCustomPoc(data) {
-  return request.post('/poc/custom/batchImport', data, { timeout: 600000 })
+  return request.post('/poc/custom/batchImport', data, { timeout: 600000, silentError: true })
 }
 
 export function deleteCustomPoc(data) {
@@ -89,5 +89,5 @@ export function scanAssetsWithPoc(data) {
 
 // 验证POC语法
 export function validatePocSyntax(data) {
-  return request.post('/poc/custom/validateSyntax', data)
+  return request.post('/poc/custom/validateSyntax', data, { silentError: true })
 }

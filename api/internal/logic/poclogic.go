@@ -11,13 +11,14 @@ import (
 	"cscan/api/internal/svc"
 	"cscan/api/internal/types"
 	"cscan/internal/model"
-	"cscan/internal/scanner"
 	"cscan/internal/scheduler"
 	"cscan/pkg/template"
 
 	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
 	"github.com/zeromicro/go-zero/core/logx"
 	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/mongo"
 	"gopkg.in/yaml.v3"
 )
 
@@ -86,6 +87,9 @@ func (l *TagMappingSaveLogic) TagMappingSave(req *types.TagMappingSaveReq) (resp
 
 	if req.Id != "" {
 		err = l.svcCtx.TagMappingModel.Update(l.ctx, req.Id, doc)
+		if err == mongo.ErrNoDocuments {
+			return &types.BaseResp{Code: 404, Msg: "记录不存在"}, nil
+		}
 		if err != nil {
 			return &types.BaseResp{Code: 500, Msg: "更新失败"}, nil
 		}
@@ -115,6 +119,9 @@ func NewTagMappingDeleteLogic(ctx context.Context, svcCtx *svc.ServiceContext) *
 
 func (l *TagMappingDeleteLogic) TagMappingDelete(req *types.TagMappingDeleteReq) (resp *types.BaseResp, err error) {
 	err = l.svcCtx.TagMappingModel.Delete(l.ctx, req.Id)
+	if err == mongo.ErrNoDocuments {
+		return &types.BaseResp{Code: 404, Msg: "记录不存在"}, nil
+	}
 	if err != nil {
 		return &types.BaseResp{Code: 500, Msg: "删除失败"}, nil
 	}
@@ -376,11 +383,8 @@ func NewCustomPocSaveLogic(ctx context.Context, svcCtx *svc.ServiceContext) *Cus
 }
 
 func (l *CustomPocSaveLogic) CustomPocSave(req *types.CustomPocSaveReq) (resp *types.BaseResp, err error) {
-	// 验证POC模板是否有效
-	if req.Content != "" {
-		if err := scanner.ValidatePocTemplate(req.Content); err != nil {
-			return &types.BaseResp{Code: 400, Msg: "POC验证失败: " + err.Error()}, nil
-		}
+	if issue := templateValidationFailure(l.ctx, req.Content); issue != nil {
+		return issue, nil
 	}
 
 	// 检查是否与默认模板重复（仅新建时检查，通过templateId匹配）
@@ -480,20 +484,21 @@ func (l *CustomPocBatchImportLogic) CustomPocBatchImport(req *types.CustomPocBat
 	}
 
 	imported := 0
-	failed := 0
+	storageFailed := false
 	duplicateCount := 0
-	errors := make([]string, 0)
+	issues := make([]string, 0)
 
 	for i, poc := range req.Pocs {
-		// 验证必填字段
-		if poc.Name == "" {
-			failed++
-			errors = append(errors, fmt.Sprintf("第%d个POC: 名称不能为空", i+1))
+		reject := func(reason string) {
+			issues = append(issues, fmt.Sprintf("第%d条：%s", i+1, reason))
+		}
+		if strings.TrimSpace(poc.Name) == "" {
+			reject("名称不能为空")
 			continue
 		}
-		if poc.Content == "" {
-			failed++
-			errors = append(errors, poc.Name+": 内容不能为空")
+		// 批量入口只做离线文档检查，不能触发模板执行。
+		if issue := templateDocumentFailure(poc.Content); issue != nil {
+			reject(issue.Msg)
 			continue
 		}
 
@@ -501,11 +506,12 @@ func (l *CustomPocBatchImportLogic) CustomPocBatchImport(req *types.CustomPocBat
 		isDuplicate := false
 		if poc.TemplateId != "" {
 			existingTemplate, err := l.svcCtx.NucleiTemplateModel.FindByTemplateId(l.ctx, poc.TemplateId)
-			if err == nil && existingTemplate != nil {
-				// 存在重复的默认模板
-				isDuplicate = true
-				duplicateCount++
+			if err != nil {
+				storageFailed = true
+				reject("无法核对已有记录")
+				continue
 			}
+			isDuplicate = existingTemplate != nil
 		}
 
 		// 如果重复，修改名称并禁用
@@ -531,29 +537,36 @@ func (l *CustomPocBatchImportLogic) CustomPocBatchImport(req *types.CustomPocBat
 		// 从内容解析 协议/厂商/产品/知识库 字段
 		enrichCustomPoc(doc)
 
-		err := l.svcCtx.CustomPocModel.Insert(l.ctx, doc)
-		if err != nil {
-			failed++
-			errors = append(errors, poc.Name+": "+err.Error())
+		if err := l.svcCtx.CustomPocModel.Insert(l.ctx, doc); err != nil {
+			storageFailed = true
+			reject("写入失败")
 			continue
+		}
+		if isDuplicate {
+			duplicateCount++
 		}
 		imported++
 	}
 
-	msg := "导入完成"
-	if failed > 0 {
-		msg = "部分导入成功"
+	code, msg := 0, "导入完成"
+	switch {
+	case imported == 0 && storageFailed:
+		code, msg = 500, "导入失败"
+	case imported == 0:
+		code, msg = 400, "导入失败"
+	case len(issues) > 0:
+		code, msg = 206, "部分导入成功"
 	}
 	if duplicateCount > 0 {
 		msg = fmt.Sprintf("%s，%d个POC与默认模板重复已标记并禁用", msg, duplicateCount)
 	}
 
 	return &types.CustomPocBatchImportResp{
-		Code:     0,
+		Code:     code,
 		Msg:      msg,
 		Imported: imported,
-		Failed:   failed,
-		Errors:   errors,
+		Failed:   len(issues),
+		Errors:   issues,
 	}, nil
 }
 
@@ -671,13 +684,13 @@ func (l *NucleiTemplateListLogic) NucleiTemplateList(req *types.NucleiTemplateLi
 	// 查询总数
 	total, err := l.svcCtx.NucleiTemplateModel.Count(l.ctx, filter)
 	if err != nil {
-		return &types.NucleiTemplateListResp{Code: 500, Msg: "查询失败: " + err.Error()}, nil
+		return &types.NucleiTemplateListResp{Code: 500, Msg: "查询失败"}, nil
 	}
 
 	// 查询列表
 	docs, err := l.svcCtx.NucleiTemplateModel.Find(l.ctx, filter, req.Page, req.PageSize)
 	if err != nil {
-		return &types.NucleiTemplateListResp{Code: 500, Msg: "查询失败: " + err.Error()}, nil
+		return &types.NucleiTemplateListResp{Code: 500, Msg: "查询失败"}, nil
 	}
 
 	// 转换为响应类型
@@ -696,12 +709,13 @@ func (l *NucleiTemplateListLogic) NucleiTemplateList(req *types.NucleiTemplateLi
 			Product:     doc.Product,
 			FilePath:    doc.FilePath,
 			// 新增字段 - 漏洞知识库
-			CvssScore:   doc.CvssScore,
-			CvssMetrics: doc.CvssMetrics,
-			CveIds:      doc.CveIds,
-			CweIds:      doc.CweIds,
-			References:  doc.References,
-			Remediation: doc.Remediation,
+			CvssScore:      doc.CvssScore,
+			CvssMetrics:    doc.CvssMetrics,
+			CveIds:         doc.CveIds,
+			CweIds:         doc.CweIds,
+			References:     doc.References,
+			Remediation:    doc.Remediation,
+			DisabledReason: doc.DisabledReason,
 		})
 	}
 
@@ -859,7 +873,7 @@ func (l *NucleiTemplateUpdateEnabledLogic) UpdateEnabled(req *types.NucleiTempla
 
 	err = l.svcCtx.NucleiTemplateModel.BatchUpdateEnabled(l.ctx, req.TemplateIds, req.Enabled)
 	if err != nil {
-		return &types.BaseResp{Code: 500, Msg: "更新失败: " + err.Error()}, nil
+		return &types.BaseResp{Code: 500, Msg: "更新失败"}, nil
 	}
 
 	action := "启用"
@@ -978,7 +992,7 @@ func (l *PocValidateLogic) PocValidate(req *types.PocValidateReq) (resp *types.P
 
 	// 检查在线 Worker
 	if err := checkOnlineWorkers(l.ctx, l.svcCtx); err != nil {
-		return &types.PocValidateResp{Code: 500, Msg: err.Error()}, nil
+		return &types.PocValidateResp{Code: 500, Msg: "当前无可用的扫描节点，请检查节点服务状态"}, nil
 	}
 
 	// 直接入队
@@ -1042,7 +1056,7 @@ func (l *PocBatchValidateLogic) PocBatchValidate(req *types.PocBatchValidateReq)
 
 	// 检查在线 Worker
 	if err := checkOnlineWorkers(l.ctx, l.svcCtx); err != nil {
-		return &types.PocBatchValidateResp{Code: 500, Msg: err.Error()}, nil
+		return &types.PocBatchValidateResp{Code: 500, Msg: "当前无可用的扫描节点，请检查节点服务状态"}, nil
 	}
 
 	if req.PocType == "" {
@@ -1127,7 +1141,11 @@ func (l *PocValidationResultQueryLogic) PocValidationResultQuery(req *types.PocV
 	statusKey := "cscan:task:status:" + taskId
 	val, err := l.svcCtx.RedisClient.Get(l.ctx, statusKey).Result()
 	if err != nil {
-		// 检查任务是否还在执行中
+		// 只有状态尚未写入时，才可以根据任务信息提示仍在执行。
+		unavailable := &types.PocValidationResultQueryResp{Code: 500, Msg: "无法读取验证状态", Status: "ERROR"}
+		if err != redis.Nil {
+			return unavailable, nil
+		}
 		taskInfoKey := "cscan:task:info:" + taskId
 		if _, infoErr := l.svcCtx.RedisClient.Get(l.ctx, taskInfoKey).Result(); infoErr == nil {
 			return &types.PocValidationResultQueryResp{
@@ -1135,82 +1153,83 @@ func (l *PocValidationResultQueryLogic) PocValidationResultQuery(req *types.PocV
 				Msg:    "任务执行中",
 				Status: "RUNNING",
 			}, nil
+		} else if infoErr != redis.Nil {
+			return unavailable, nil
 		}
 		return &types.PocValidationResultQueryResp{Code: 500, Msg: "未找到验证结果", Status: "NOT_FOUND"}, nil
 	}
 
-	var statusInfo map[string]interface{}
-	if err := json.Unmarshal([]byte(val), &statusInfo); err != nil {
-		return &types.PocValidationResultQueryResp{Code: 500, Msg: "解析状态失败", Status: "ERROR"}, nil
-	}
+	return validationReceipt(val), nil
+}
 
-	state, _ := statusInfo["state"].(string)
-	if state == "" {
-		state = "RUNNING"
+// 查询只报告可核实的结果。外层失败不能被结果正文中的成功覆盖。
+func validationReceipt(raw string) *types.PocValidationResultQueryResp {
+	unknown := &types.PocValidationResultQueryResp{Code: 500, Msg: "无法确认验证结果", Status: "ERROR"}
+	var envelope struct {
+		State  string
+		Result string
 	}
-	status := state
-	if state == "COMPLETED" {
-		status = "SUCCESS"
+	if json.Unmarshal([]byte(raw), &envelope) != nil {
+		return unknown
 	}
-
-	var results []types.PocValidationResult
-	resultStr, _ := statusInfo["result"].(string)
-	if resultStr != "" {
-		var resultData map[string]interface{}
-		if json.Unmarshal([]byte(resultStr), &resultData) == nil {
-			if resultStatus, ok := resultData["status"].(string); ok && resultStatus != "" {
-				status = resultStatus
-			}
-			if resultsArr, ok := resultData["results"].([]interface{}); ok {
-				for _, r := range resultsArr {
-					if rMap, ok := r.(map[string]interface{}); ok {
-						pr := types.PocValidationResult{
-							PocId:      getString(rMap, "pocId"),
-							PocName:    getString(rMap, "pocName"),
-							TemplateId: getString(rMap, "templateId"),
-							Severity:   getString(rMap, "severity"),
-							Matched:    getBool(rMap, "matched"),
-							MatchedUrl: getString(rMap, "matchedUrl"),
-							Details:    getString(rMap, "details"),
-							Output:     getString(rMap, "output"),
-							PocType:    getString(rMap, "pocType"),
-						}
-						if tags, ok := rMap["tags"].([]interface{}); ok {
-							for _, t := range tags {
-								if s, ok := t.(string); ok {
-									pr.Tags = append(pr.Tags, s)
-								}
-							}
-						}
-						results = append(results, pr)
-					}
-				}
-			}
+	resp := &types.PocValidationResultQueryResp{Status: envelope.State, Msg: "查询成功"}
+	switch envelope.State {
+	case "PENDING", "RUNNING", "STARTED", "PAUSED", "FAILURE", "TIMEOUT", "CANCELED", "STOPPED", "REVOKED":
+		return resp
+	case "COMPLETED", "SUCCESS":
+		resp.Status = "SUCCESS"
+	case "PARTIAL":
+	default:
+		return unknown
+	}
+	var body struct {
+		Status         string
+		Error          string
+		Results        []json.RawMessage
+		TotalCount     *int
+		CompletedCount *int
+	}
+	if json.Unmarshal([]byte(envelope.Result), &body) != nil {
+		return unknown
+	}
+	switch body.Status {
+	case "FAILURE", "TIMEOUT", "CANCELED", "STOPPED", "REVOKED":
+		resp.Status = body.Status
+		return resp
+	case "PARTIAL":
+		resp.Status = "PARTIAL"
+	case "", "SUCCESS", "COMPLETED":
+	default:
+		return unknown
+	}
+	for _, rawRow := range body.Results {
+		var row struct {
+			types.PocValidationResult
+			Matched *bool `json:"matched"`
+			Error   string
 		}
+		if json.Unmarshal(rawRow, &row) != nil || row.Matched == nil || row.Error != "" {
+			continue
+		}
+		row.PocValidationResult.Matched = *row.Matched
+		resp.Results = append(resp.Results, row.PocValidationResult)
 	}
-
-	return &types.PocValidationResultQueryResp{
-		Code:           0,
-		Msg:            "查询成功",
-		Status:         status,
-		CompletedCount: len(results),
-		TotalCount:     len(results),
-		Results:        results,
-	}, nil
-}
-
-func getString(m map[string]interface{}, key string) string {
-	if v, ok := m[key].(string); ok {
-		return v
+	resp.CompletedCount = len(resp.Results)
+	if resp.CompletedCount == 0 {
+		return unknown
 	}
-	return ""
-}
-
-func getBool(m map[string]interface{}, key string) bool {
-	if v, ok := m[key].(bool); ok {
-		return v
+	resp.TotalCount = len(body.Results)
+	if body.TotalCount != nil {
+		if *body.TotalCount < resp.TotalCount {
+			resp.Status = "PARTIAL"
+		}
+		resp.TotalCount = max(resp.TotalCount, *body.TotalCount)
 	}
-	return false
+	if body.Error != "" || resp.CompletedCount != resp.TotalCount ||
+		(body.CompletedCount != nil && *body.CompletedCount != resp.CompletedCount) {
+		resp.Status = "PARTIAL"
+	}
+	return resp
 }
 
 // ==================== 清空所有自定义POC ====================
@@ -1243,7 +1262,7 @@ func (l *CustomPocClearAllLogic) CustomPocClearAll(req *types.CustomPocClearAllR
 	// 按条件删除自定义POC
 	deleted, err := l.svcCtx.CustomPocModel.DeleteWithFilter(l.ctx, filter)
 	if err != nil {
-		return &types.CustomPocClearAllResp{Code: 500, Msg: "清空失败: " + err.Error()}, nil
+		return &types.CustomPocClearAllResp{Code: 500, Msg: "清空失败"}, nil
 	}
 
 	if deleted == 0 {
@@ -1357,7 +1376,7 @@ func (l *CustomPocScanAssetsLogic) CustomPocScanAssets(req *types.CustomPocScanA
 
 	// 检查在线 Worker
 	if err := checkOnlineWorkers(l.ctx, l.svcCtx); err != nil {
-		return &types.CustomPocScanAssetsResp{Code: 500, Msg: err.Error()}, nil
+		return &types.CustomPocScanAssetsResp{Code: 500, Msg: "当前无可用的扫描节点，请检查节点服务状态"}, nil
 	}
 
 	// 创建批量扫描任务
@@ -1384,7 +1403,7 @@ func (l *CustomPocScanAssetsLogic) CustomPocScanAssets(req *types.CustomPocScanA
 
 	if err := l.svcCtx.Scheduler.PushTask(l.ctx, task); err != nil {
 		l.Logger.Errorf("CustomPocScanAssets: push task failed, taskId=%s, error=%v", taskId, err)
-		return &types.CustomPocScanAssetsResp{Code: 500, Msg: "创建扫描任务失败: " + err.Error()}, nil
+		return &types.CustomPocScanAssetsResp{Code: 500, Msg: "创建扫描任务失败"}, nil
 	}
 
 	persistTaskInfo(l.ctx, l.svcCtx, taskId, taskConfig)
@@ -1477,28 +1496,19 @@ func (l *NucleiTemplateSyncLogic) SyncFromUpload(req *types.NucleiTemplateSyncRe
 		return &types.NucleiTemplateSyncResp{Code: 400, Msg: "没有模板数据"}, nil
 	}
 
-	successCount := 0
-	errorCount := 0
-
+	resp = &types.NucleiTemplateSyncResp{}
 	for _, item := range req.Templates {
-		if item.Content == "" {
-			errorCount++
+		// 同一次解析中校验顶层编号和名称，不能用嵌套字段覆盖同名记录。
+		var metadata struct {
+			ID   string              `yaml:"id"`
+			Info templateInfoWrapper `yaml:"info"`
+		}
+		if err := yaml.Unmarshal([]byte(item.Content), &metadata); err != nil ||
+			strings.TrimSpace(metadata.ID) == "" || strings.TrimSpace(metadata.Info.Name) == "" {
+			resp.InvalidCount++
 			continue
 		}
-
-		// 解析模板ID
-		templateId := parseTemplateId(item.Content)
-		if templateId == "" {
-			errorCount++
-			continue
-		}
-
-		// 解析模板信息
-		templateInfo, err := parseTemplateContent(item.Content)
-		if err != nil {
-			errorCount++
-			continue
-		}
+		templateInfo := metadata.Info
 
 		// 从路径提取分类
 		category := extractCategoryFromPath(item.Path)
@@ -1506,19 +1516,23 @@ func (l *NucleiTemplateSyncLogic) SyncFromUpload(req *types.NucleiTemplateSyncRe
 		// 处理Author字段（可能是string或[]interface{}）
 		author := parseAuthor(templateInfo.Author)
 
-	// 构建模板文档
+		// 构建模板文档。高风险类别（code 协议、dos/fuzz 标签）默认停用，由管理员按需显式启用
+		tags := parseTemplateTags(templateInfo.Tags)
+		protocol := template.ParseProtocol(item.Content)
+		disabledReason := template.UnsafeClass(protocol, tags)
 		doc := &model.NucleiTemplate{
-			TemplateId:  templateId,
-			Name:        templateInfo.Name,
-			Author:      author,
-			Severity:    template.NormalizeSeverity(templateInfo.Severity),
-			Description: templateInfo.Description,
-			Tags:        parseTemplateTags(templateInfo.Tags),
-			Category:    category,
-			Protocol:    template.ParseProtocol(item.Content),
-			FilePath:    item.Path,
-			Content:     item.Content,
-			Enabled:     true,
+			TemplateId:     strings.TrimSpace(metadata.ID),
+			Name:           templateInfo.Name,
+			Author:         author,
+			Severity:       template.NormalizeSeverity(templateInfo.Severity),
+			Description:    templateInfo.Description,
+			Tags:           tags,
+			Category:       category,
+			Protocol:       protocol,
+			FilePath:       item.Path,
+			Content:        item.Content,
+			Enabled:        disabledReason == "",
+			DisabledReason: disabledReason,
 		}
 
 		// 提取厂商/产品（metadata.vendor / metadata.product）
@@ -1549,18 +1563,26 @@ func (l *NucleiTemplateSyncLogic) SyncFromUpload(req *types.NucleiTemplateSyncRe
 		// 保存到数据库（使用upsert）
 		err = l.svcCtx.NucleiTemplateModel.Upsert(l.ctx, doc)
 		if err != nil {
-			errorCount++
+			resp.WriteErrorCount++
 			continue
 		}
-		successCount++
+		resp.SuccessCount++
 	}
 
-	return &types.NucleiTemplateSyncResp{
-		Code:         0,
-		Msg:          fmt.Sprintf("导入完成，成功: %d, 失败: %d", successCount, errorCount),
-		SuccessCount: successCount,
-		ErrorCount:   errorCount,
-	}, nil
+	resp.ErrorCount = resp.InvalidCount + resp.WriteErrorCount
+	switch {
+	case resp.ErrorCount == 0:
+		resp.Msg = fmt.Sprintf("已导入 %d 条模板", resp.SuccessCount)
+		return resp, nil
+	case resp.SuccessCount > 0:
+		resp.Code, resp.Msg = 206, "部分导入"
+	case resp.WriteErrorCount > 0:
+		resp.Code, resp.Msg = 500, "导入失败"
+	default:
+		resp.Code, resp.Msg = 400, "导入失败"
+	}
+	resp.Msg += fmt.Sprintf("，成功 %d 条，格式无效 %d 条，写入失败 %d 条", resp.SuccessCount, resp.InvalidCount, resp.WriteErrorCount)
+	return resp, nil
 }
 
 // extractCategoryFromPath 从路径提取分类
@@ -1585,32 +1607,6 @@ func extractCategoryFromPath(path string) string {
 		return parts[startIdx]
 	}
 	return parts[0]
-}
-
-// parseTemplateId 从模板内容解析ID
-func parseTemplateId(content string) string {
-	for _, line := range strings.Split(content, "\n") {
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "id:") {
-			return strings.TrimSpace(strings.TrimPrefix(line, "id:"))
-		}
-	}
-	return ""
-}
-
-// parseTemplateContent 解析模板内容
-func parseTemplateContent(content string) (*templateInfoWrapper, error) {
-	var wrapper struct {
-		Id   string               `yaml:"id"`
-		Info *templateInfoWrapper `yaml:"info"`
-	}
-	if err := yaml.Unmarshal([]byte(content), &wrapper); err != nil {
-		return nil, err
-	}
-	if wrapper.Info == nil {
-		return &templateInfoWrapper{}, nil
-	}
-	return wrapper.Info, nil
 }
 
 // templateInfoWrapper 模板信息包装

@@ -280,12 +280,7 @@ func (s *NucleiScanner) Scan(ctx context.Context, config *ScanConfig) (*ScanResu
 	if concurrency <= 0 {
 		concurrency = 1
 	}
-	if concurrency > 5 {
-		concurrency = 5
-	}
-	if concurrency > len(targets) {
-		concurrency = len(targets)
-	}
+	concurrency = min(concurrency, toolSlots.capacity(ToolConfigs["nuclei"].MemoryLimitMB), len(targets))
 
 	type targetResult struct {
 		vuls      []*Vulnerability
@@ -499,6 +494,7 @@ func (s *NucleiScanner) ScanBatch(ctx context.Context, targets []string, opts *N
 		"-concurrency", fmt.Sprintf("%d", opts.Concurrency),
 		"-bulk-size", "25",
 		"-disable-update-check",
+		"-response-size-save", strconv.Itoa(MaxResponseSize), // 只影响保存的响应，不影响匹配
 		"-t", templateDir,
 	}
 	for _, header := range opts.CustomHeaders {
@@ -599,6 +595,7 @@ func (s *NucleiScanner) scanSingleTargetCLI(ctx context.Context, target string, 
 		"-concurrency", fmt.Sprintf("%d", opts.Concurrency),
 		"-bulk-size", "25",
 		"-disable-update-check",
+		"-response-size-save", strconv.Itoa(MaxResponseSize),
 	}
 	if templateDir != "" {
 		args = append(args, "-t", templateDir)
@@ -610,15 +607,12 @@ func (s *NucleiScanner) scanSingleTargetCLI(ctx context.Context, target string, 
 		args = append(args, "-header", header)
 	}
 
-	// TargetTimeout 是单目标完整扫描的硬边界；从进入执行器前开始计时，
-	// 因此等待全局进程槽的时间也计入预算。CLI -timeout 只控制单次请求。
-	targetTimeout := time.Duration(opts.TargetTimeout) * time.Second
-	targetCtx, targetCancel := context.WithTimeout(ctx, targetTimeout)
-	defer targetCancel()
+	// TargetTimeout 是单目标完整扫描的硬边界，由执行器从进程启动时开始计时，不含排队等待。
+	// CLI -timeout 只控制单次请求。
 	taskLogger("INFO", "系统执行命令：%s", s.executor.CommandLine(args))
 
-	res, execErr := s.executor.Execute(targetCtx, args, ExecuteOpts{
-		Timeout: targetTimeout,
+	res, execErr := s.executor.Execute(ctx, args, ExecuteOpts{
+		Timeout: time.Duration(opts.TargetTimeout) * time.Second,
 		LogFn:   logFn,
 	})
 
@@ -628,9 +622,6 @@ func (s *NucleiScanner) scanSingleTargetCLI(ctx context.Context, target string, 
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		if targetCtx.Err() != nil {
-			return nil, targetCtx.Err()
-		}
 		if execErr == nil {
 			execErr = fmt.Errorf("nuclei executor returned nil result")
 		}
@@ -638,28 +629,14 @@ func (s *NucleiScanner) scanSingleTargetCLI(ctx context.Context, target string, 
 		return nil, execErr
 	}
 
-	var executionErr error
-	if execErr != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		if errors.Is(targetCtx.Err(), context.DeadlineExceeded) {
-			executionErr = context.DeadlineExceeded
-		} else {
-			executionErr = execErr
-		}
-	}
-	if res.ExitCode != 0 && executionErr == nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		if errors.Is(targetCtx.Err(), context.DeadlineExceeded) {
-			executionErr = context.DeadlineExceeded
-		} else {
-			executionErr = fmt.Errorf("nuclei exited with code %d", res.ExitCode)
-		}
+	executionErr := execErr
+	if executionErr == nil && res.ExitCode != 0 {
+		executionErr = fmt.Errorf("nuclei exited with code %d", res.ExitCode)
 	}
 	if executionErr != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		if errors.Is(executionErr, context.DeadlineExceeded) || strings.Contains(strings.ToLower(executionErr.Error()), "timeout") {
 			executionErr = context.DeadlineExceeded
 			taskLogger("WARN", "Nuclei CLI：目标=%s 执行超时", safeTarget)
@@ -875,8 +852,18 @@ func cleanupTemplatePaths(paths []string) {
 	os.RemoveAll(filepath.Dir(paths[0]))
 }
 
+// validatePocTimeout 一次结构校验的总上限（含等待全局进程槽位的时间）
+const validatePocTimeout = 30 * time.Second
+
 // ValidatePocTemplate 验证POC模板（CLI 模式）
-func ValidatePocTemplate(content string) (err error) {
+func ValidatePocTemplate(content string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), validatePocTimeout)
+	defer cancel()
+	return ValidatePocTemplateContext(ctx, content)
+}
+
+// ValidatePocTemplateContext 验证POC模板；等待进程槽位与子进程均受 ctx 约束，调用方取消即返回
+func ValidatePocTemplateContext(ctx context.Context, content string) (err error) {
 	if content == "" {
 		return fmt.Errorf("POC内容不能为空")
 	}
@@ -887,6 +874,9 @@ func ValidatePocTemplate(content string) (err error) {
 			logx.Errorf("[Nuclei] ValidatePocTemplate panic recovered: %v, stack: %s", r, string(debug.Stack()))
 		}
 	}()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	tmpDir, err := os.MkdirTemp("", "nuclei-validate-*")
 	if err != nil {
@@ -899,16 +889,23 @@ func ValidatePocTemplate(content string) (err error) {
 		return fmt.Errorf("写入临时文件失败: %v", err)
 	}
 
-	executor := NewCmdExecutor("nuclei", 256, 30*time.Second)
+	executor := NewCmdExecutor("nuclei", 256, validatePocTimeout)
+	// 使用 nuclei 的 -validate 做结构校验：它覆盖 http/headless/code/dast/workflow/file
+	// 等全部协议类型，且不发起对外请求。扫描模式（-target）缺少 -headless/-code/-dast
+	// 会把这些有效模板当作"无模板"而误判失败；-validate 没有该问题，结构非法
+	// （path 为字符串、severity 非法、缺少请求体等）时进程以非零码退出。
 	args := []string{
-		"-target", "http://example.com",
+		"-validate",
 		"-t", tmpDir,
-		"-silent",
-		"-timeout", "10",
 		"-disable-update-check",
 	}
-	_, execErr := executor.Execute(context.Background(), args, ExecuteOpts{Timeout: 30 * time.Second})
+	execCtx, cancel := context.WithTimeout(ctx, validatePocTimeout)
+	defer cancel()
+	_, execErr := executor.Execute(execCtx, args, ExecuteOpts{Timeout: validatePocTimeout})
 	if execErr != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		return fmt.Errorf("POC验证失败: %w", execErr)
 	}
 	return nil

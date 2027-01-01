@@ -29,7 +29,7 @@ func TagMappingSaveHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.TagMappingSaveReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -48,7 +48,7 @@ func TagMappingDeleteHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.TagMappingDeleteReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -67,7 +67,7 @@ func CustomPocListHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.CustomPocListReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -105,7 +105,7 @@ func CustomPocSaveHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.CustomPocSaveReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -124,7 +124,7 @@ func CustomPocDeleteHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.CustomPocDeleteReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -143,7 +143,7 @@ func CustomPocBatchImportHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.CustomPocBatchImportReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -162,7 +162,7 @@ func CustomPocClearAllHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.CustomPocClearAllReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -181,7 +181,7 @@ func CustomPocScanAssetsHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.CustomPocScanAssetsReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -200,7 +200,7 @@ func NucleiTemplateListHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.NucleiTemplateListReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -238,17 +238,21 @@ func NucleiTemplateSyncHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.NucleiTemplateSyncReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
-		// 如果是强制导入，先清空
+		// 旧客户端可能在第一批请求清空整库。拒绝该请求，避免解析前丢失数据。
 		if req.Force {
-			svcCtx.NucleiTemplateModel.DeleteAll(r.Context())
+			httpx.OkJson(w, &types.NucleiTemplateSyncResp{
+				Code: 400, Msg: "同步不支持清空模板库，请刷新页面后重新选择文件",
+				ErrorCount: len(req.Templates),
+			})
+			return
 		}
 
 		// 如果有上传的模板，直接处理
-		if len(req.Templates) > 0 {
+		if req.Templates != nil {
 			l := logic.NewNucleiTemplateSyncLogic(r.Context(), svcCtx)
 			resp, err := l.SyncFromUpload(&req)
 			if err != nil {
@@ -261,7 +265,7 @@ func NucleiTemplateSyncHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 
 		// 兼容旧的从服务器本地同步
 		go svcCtx.SyncNucleiTemplates()
-		httpx.OkJson(w, &types.BaseResp{Code: 0, Msg: "模板同步已开始，请稍后刷新查看"})
+		httpx.OkJson(w, &types.BaseResp{Code: 0, Msg: "已收到同步请求，尚未确认是否有更新。"})
 	}
 }
 
@@ -270,7 +274,7 @@ func NucleiTemplateClearHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		err := svcCtx.NucleiTemplateModel.DeleteAll(r.Context())
 		if err != nil {
-			httpx.OkJson(w, &types.BaseResp{Code: 500, Msg: "清空失败: " + err.Error()})
+			httpx.OkJson(w, &types.BaseResp{Code: 500, Msg: "清空失败"})
 			return
 		}
 		httpx.OkJson(w, &types.BaseResp{Code: 0, Msg: "清空成功"})
@@ -282,7 +286,7 @@ func NucleiTemplateUpdateEnabledHandler(svcCtx *svc.ServiceContext) http.Handler
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.NucleiTemplateUpdateEnabledReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -301,7 +305,7 @@ func NucleiTemplateDetailHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.NucleiTemplateDetailReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -320,7 +324,7 @@ func PocValidateHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.PocValidateReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -329,6 +333,9 @@ func PocValidateHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 		if err != nil {
 			response.Error(w, err)
 			return
+		}
+		if resp != nil && resp.Code == 0 {
+			resp.MCPBound = logic.BindMCPJob(r.Context(), svcCtx, logic.ValidationTask, resp.TaskId)
 		}
 		httpx.OkJson(w, resp)
 	}
@@ -339,7 +346,7 @@ func PocBatchValidateHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.PocBatchValidateReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -348,6 +355,9 @@ func PocBatchValidateHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 		if err != nil {
 			response.Error(w, err)
 			return
+		}
+		if resp != nil && resp.Code == 0 {
+			resp.MCPBound = logic.BindMCPJob(r.Context(), svcCtx, logic.ValidationBatch, resp.BatchId)
 		}
 		httpx.OkJson(w, resp)
 	}
@@ -358,7 +368,7 @@ func PocValidationResultQueryHandler(svcCtx *svc.ServiceContext) http.HandlerFun
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.PocValidationResultQueryReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 
@@ -377,7 +387,7 @@ func ValidatePocSyntaxHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.ValidatePocSyntaxReq
 		if err := httpx.Parse(r, &req); err != nil {
-			response.ParamError(w, err.Error())
+			response.ParamError(w, "请求参数格式错误")
 			return
 		}
 

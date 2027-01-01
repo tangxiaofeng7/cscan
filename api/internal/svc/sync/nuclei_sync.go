@@ -31,8 +31,7 @@ func NewNucleiSyncService(model *model.NucleiTemplateModel) *NucleiSyncService {
 	}
 }
 
-// SyncTemplates 同步Nuclei模板到数据库
-func (s *NucleiSyncService) SyncTemplates(ctx context.Context) {
+func (s *NucleiSyncService) syncTemplates(ctx context.Context, seedOnly bool) {
 	templatesDir := getNucleiTemplatesDir()
 	if templatesDir == "" {
 		logx.Info("[NucleiSync] Nuclei templates directory not found, skipping sync")
@@ -45,10 +44,31 @@ func (s *NucleiSyncService) SyncTemplates(ctx context.Context) {
 	var templates []*model.NucleiTemplate
 	batchSize := 500
 	totalCount := 0
-	errorCount := 0
+	flush := func() error {
+		if len(templates) == 0 {
+			return nil
+		}
+		if seedOnly {
+			inserted, err := s.model.SeedBuiltins(ctx, templates)
+			if err != nil {
+				return err
+			}
+			totalCount += inserted
+		} else {
+			if err := s.model.BulkUpsert(ctx, templates); err != nil {
+				return err
+			}
+			totalCount += len(templates)
+		}
+		templates = templates[:0]
+		return nil
+	}
 
 	err := filepath.Walk(templatesDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil || info.IsDir() {
+		if err != nil {
+			return err
+		}
+		if info.IsDir() {
 			return nil
 		}
 		if !strings.HasSuffix(path, ".yaml") && !strings.HasSuffix(path, ".yml") {
@@ -61,30 +81,22 @@ func (s *NucleiSyncService) SyncTemplates(ctx context.Context) {
 		}
 
 		templates = append(templates, template)
-		totalCount++
 
 		if len(templates) >= batchSize {
-			if err := s.model.BulkUpsert(ctx, templates); err != nil {
-				errorCount++
-			}
-			templates = templates[:0]
+			return flush()
 		}
 
 		return nil
 	})
 
+	if err == nil {
+		err = flush()
+	}
 	if err != nil {
-		logx.Errorf("[NucleiSync] Walk error: %v", err)
+		logx.Errorf("[NucleiSync] Sync failed after %d confirmed writes: %v", totalCount, err)
+	} else {
+		logx.Infof("[NucleiSync] Completed: %d templates written in %v", totalCount, time.Since(startTime))
 	}
-
-	if len(templates) > 0 {
-		if err := s.model.BulkUpsert(ctx, templates); err != nil {
-			errorCount++
-		}
-	}
-
-	duration := time.Since(startTime)
-	logx.Infof("[NucleiSync] Completed: %d templates synced in %v (%d batch errors)", totalCount, duration, errorCount)
 
 	s.RefreshCache(ctx)
 }
@@ -233,6 +245,8 @@ func parseNucleiTemplateFile(filePath, baseDir string) *model.NucleiTemplate {
 	if protocol == "" {
 		protocol = category
 	}
+	// 高风险类别默认停用，由管理员按需显式启用
+	disabledReason := template.UnsafeClass(protocol, tags)
 
 	return &model.NucleiTemplate{
 		TemplateId:  info.Id,
@@ -247,13 +261,14 @@ func parseNucleiTemplateFile(filePath, baseDir string) *model.NucleiTemplate {
 		Product:     product,
 		FilePath:    relPath,
 		Content:     content,
-		Enabled:     true,
+		Enabled:     disabledReason == "",
 		// New fields - vulnerability knowledge base
-		CvssScore:   cvssScore,
-		CvssMetrics: cvssMetrics,
-		CveIds:      cveIds,
-		CweIds:      cweIds,
-		References:  references,
-		Remediation: remediation,
+		CvssScore:      cvssScore,
+		CvssMetrics:    cvssMetrics,
+		CveIds:         cveIds,
+		CweIds:         cweIds,
+		References:     references,
+		Remediation:    remediation,
+		DisabledReason: disabledReason,
 	}
 }
