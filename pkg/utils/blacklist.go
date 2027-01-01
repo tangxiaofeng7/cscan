@@ -1,6 +1,8 @@
 package utils
 
 import (
+	"bytes"
+	"errors"
 	"net"
 	"strings"
 )
@@ -63,6 +65,15 @@ func (m *BlacklistMatcher) IsBlacklisted(target string) bool {
 	target = strings.TrimSpace(target)
 	targetLower := strings.ToLower(target)
 
+	// A CIDR or range target is in scope only if none of its addresses is blacklisted,
+	// so check for overlap with every blacklisted network instead of the base address.
+	if _, ipNet, err := net.ParseCIDR(target); err == nil && m.networkOverlaps(ipNet) {
+		return true
+	}
+	if start, end, ok := parseIPv4Range(target); ok && m.rangeOverlaps(start, end) {
+		return true
+	}
+
 	// 提取主机名（处理URL格式）
 	host := extractHost(target)
 	hostLower := strings.ToLower(host)
@@ -120,6 +131,72 @@ func (m *BlacklistMatcher) matchIP(ip net.IP) bool {
 	}
 
 	return false
+}
+
+// networkOverlaps reports whether target intersects any blacklisted network or address.
+func (m *BlacklistMatcher) networkOverlaps(target *net.IPNet) bool {
+	for _, ipNet := range m.ipNetworks {
+		if ipNet.Contains(target.IP) || target.Contains(ipNet.IP) {
+			return true
+		}
+	}
+	for _, ip := range m.ipAddresses {
+		if target.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// rangeOverlaps reports whether the IPv4 range [start, end] intersects any blacklisted rule.
+func (m *BlacklistMatcher) rangeOverlaps(start, end net.IP) bool {
+	for _, ipNet := range m.ipNetworks {
+		if ipNet.Contains(start) || ipNet.Contains(end) {
+			return true
+		}
+		if first, ok := ipv4NetworkFirst(ipNet); ok && ipRangeContains(start, end, first) {
+			return true
+		}
+	}
+	for _, ip := range m.ipAddresses {
+		if ipRangeContains(start, end, ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// parseIPv4Range parses the "a.b.c.d-e.f.g.h" target form into its inclusive bounds.
+func parseIPv4Range(target string) (start, end net.IP, ok bool) {
+	startText, endText, found := strings.Cut(target, "-")
+	if !found {
+		return nil, nil, false
+	}
+	start, end = net.ParseIP(strings.TrimSpace(startText)), net.ParseIP(strings.TrimSpace(endText))
+	if start == nil || end == nil || start.To4() == nil || end.To4() == nil {
+		return nil, nil, false
+	}
+	return start, end, true
+}
+
+// ipv4NetworkFirst returns the first address of an IPv4 network. A network is contiguous,
+// so it overlaps a range when either range endpoint is inside it or its first address is
+// inside the range.
+func ipv4NetworkFirst(ipNet *net.IPNet) (net.IP, bool) {
+	first := ipNet.IP.To4()
+	if first == nil || len(ipNet.Mask) != net.IPv4len {
+		return nil, false
+	}
+	return first, true
+}
+
+// ipRangeContains reports whether ip is an IPv4 address inside [start, end].
+func ipRangeContains(start, end, ip net.IP) bool {
+	ip4 := ip.To4()
+	if ip4 == nil {
+		return false
+	}
+	return bytes.Compare(ip4, start.To4()) >= 0 && bytes.Compare(ip4, end.To4()) <= 0
 }
 
 // matchDomain 匹配域名
@@ -250,23 +327,18 @@ func (m *BlacklistMatcher) RuleCount() int {
 
 // NewExcludeHostsMatcher 从逗号分隔的排除目标字符串创建匹配器
 // 支持 IP 地址和 CIDR 格式，如 "192.168.1.1,10.0.0.0/8"
-func NewExcludeHostsMatcher(excludeHosts string) *BlacklistMatcher {
+func NewExcludeHostsMatcher(excludeHosts string) (*BlacklistMatcher, error) {
 	if excludeHosts == "" {
-		return nil
+		return nil, nil
 	}
 
-	var rules []string
-	parts := strings.Split(excludeHosts, ",")
-	for _, part := range parts {
-		part = strings.TrimSpace(part)
-		if part != "" {
-			rules = append(rules, part)
+	rules := strings.Split(excludeHosts, ",")
+	for i, part := range rules {
+		rule := strings.TrimSpace(part)
+		if !validBlacklistRule(rule) || strings.Contains(rule, "*") {
+			return nil, errors.New("invalid excluded host")
 		}
+		rules[i] = rule
 	}
-
-	if len(rules) == 0 {
-		return nil
-	}
-
-	return NewBlacklistMatcher(rules)
+	return NewBlacklistMatcher(rules), nil
 }
