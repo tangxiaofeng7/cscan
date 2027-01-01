@@ -1,0 +1,34 @@
+name: Go formatting
+
+on:
+  pull_request:
+  workflow_call:
+  merge_group:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  gofmt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Check tracked Go files and offline replay fixtures
+        shell: bash
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/gofmt-files.txt"
+          git ls-files -z -- '*.go' 'tools/testdata/replay-go/*.go.txt' | xargs -0 -r -n 100 gofmt -l -- > "$report"
+          if [[ -s "$report" ]]; then
+            while IFS= read -r file; do
+              printf 'Run gofmt on %q\n' "$file"
+            done < "$report"
+            exit 1
+          fi

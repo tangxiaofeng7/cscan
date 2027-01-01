@@ -10,27 +10,43 @@ on:
       - 'LICENSE'
       - '.gitignore'
 
+permissions:
+  contents: read
+
 env:
   REGISTRY: registry.cn-hangzhou.aliyuncs.com/txf7
 
 jobs:
-  # 先读取版本号，供后续 jobs 使用
+  # The checks run against this push's SHA and receive no registry secrets.
+  regressions:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/regressions.yml
+
+  format:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/go-format.yml
+
   prepare:
+    needs: [regressions, format]
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Read version
         id: version
         run: |
           if [ -f VERSION ]; then
-            VERSION=$(cat VERSION | tr -d '\n\r ')
-            echo "version=$VERSION" >> $GITHUB_OUTPUT
+            VERSION=$(tr -d '\n\r ' < VERSION)
+            echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           else
-            echo "version=latest" >> $GITHUB_OUTPUT
+            echo "version=latest" >> "$GITHUB_OUTPUT"
           fi
 
   # [1/3] API Service
@@ -39,6 +55,8 @@ jobs:
     needs: prepare
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: docker/setup-buildx-action@v3
       - name: Login to Registry
         uses: docker/login-action@v3
@@ -66,6 +84,8 @@ jobs:
     needs: prepare
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: docker/setup-buildx-action@v3
       - name: Login to Registry
         uses: docker/login-action@v3
@@ -95,6 +115,8 @@ jobs:
     needs: prepare
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: docker/setup-buildx-action@v3
       - name: Login to Registry
         uses: docker/login-action@v3

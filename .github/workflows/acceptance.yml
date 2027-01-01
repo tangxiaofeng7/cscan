@@ -1,0 +1,30 @@
+name: Acceptance regression gate
+
+on:
+  workflow_call:
+    inputs:
+      report:
+        type: string
+        required: true
+  workflow_dispatch:
+    inputs:
+      report:
+        description: 'Sanitized JSON from check_acceptance.py --ci-summary for this commit'
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  acceptance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify revision and every historical case
+        env:
+          ACCEPTANCE_REPORT: ${{ inputs.report }}
+        run: python3 tools/acceptance_gate.py

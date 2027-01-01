@@ -1,0 +1,214 @@
+name: Regression checks
+
+on:
+  pull_request:
+  workflow_call:
+  merge_group:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: regressions-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  TZ: Asia/Shanghai
+  GOFLAGS: -mod=readonly
+  NPM_CONFIG_REGISTRY: https://registry.npmjs.org
+  NPM_CONFIG_REPLACE_REGISTRY_HOST: always
+
+jobs:
+  acceptance:
+    # An independent acceptance run can supply one sanitized report per SHA.
+    # Once enabled, absent and stale reports must fail rather than skip.
+    # The opt-in flag sorts before summaries under GitHub's total variable size limit.
+    if: vars.CSCAN_REQUIRE_ACCEPTANCE == 'true' || vars[format('CSCAN_RUN_{0}', github.sha)] != ''
+    uses: ./.github/workflows/acceptance.yml
+    with:
+      report: ${{ vars[format('CSCAN_RUN_{0}', github.sha)] }}
+
+  contracts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      CI_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check repair coverage and reject restored pre-fix code
+        run: python3 ci/check.py history >> "$GITHUB_STEP_SUMMARY"
+      - name: Check historical build, development network and documentation failures
+        run: python3 -m unittest ci.history_contracts.HistoricalContracts.test_markdown_column_loss ci.history_contracts.HistoricalContracts.test_native_build_dependencies ci.history_contracts.HistoricalContracts.test_development_port_exposure
+      - name: Keep previously protected incidents covered
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group' || github.event_name == 'push'
+        run: python3 tools/check_regressions.py compare
+      - name: Show historical mappings and remaining gaps by source
+        env:
+          CSCAN_REQUIRE_ACCEPTANCE: ${{ vars.CSCAN_REQUIRE_ACCEPTANCE }}
+          CSCAN_HAS_ACCEPTANCE: ${{ vars[format('CSCAN_RUN_{0}', github.sha)] != '' }}
+        run: python3 tools/check_regressions.py summary >> "$GITHUB_STEP_SUMMARY"
+      - run: python3 tools/check_docs.py
+      - run: python3 -m unittest discover -s tools -p 'test_*.py'
+      - run: python3 -m unittest discover -s ci -p 'test_*.py'
+      - name: Lint every tracked shell script
+        shell: bash
+        run: git ls-files -z -- '*.sh' '*.bash' | xargs -0 shellcheck --norc --severity=warning --
+      - name: Verify secret persistence in an isolated API entrypoint
+        run: bash tools/test_entrypoint.sh
+      - name: Check console and development ports, persistent storage, database limits and log rotation
+        run: python3 tools/check_compose.py all
+      - name: Check required deployment settings and Redis health probes without starting services
+        run: node --test --test-name-pattern=Compose docker/deployment.test.mjs
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Parse all tracked PowerShell scripts without executing them
+        run: |
+          git ls-files -- '*.ps1' | ForEach-Object {
+            $errors = $null
+            $file = (Resolve-Path -LiteralPath $_).Path
+            [void][System.Management.Automation.Language.Parser]::ParseFile($file, [ref]$null, [ref]$errors)
+            if ($errors) { throw "Invalid PowerShell in $file at line $($errors[0].Extent.StartLineNumber)" }
+          }
+      - name: Check the development launcher with simulated processes and Vite output
+        run: pwsh -NoProfile -NonInteractive -File tools/test_dev_launcher.ps1
+      - name: Check Windows console Node and npm selection
+        run: pwsh -NoProfile -NonInteractive -File tools/test_console_node.ps1
+
+  web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+      - name: Check workflow requirements independently of the lint script
+        run: node --test scripts/workflows.test.mjs
+      - name: Check current rules against historical frontend and release files
+        run: node --test scripts/history.test.mjs
+      - run: npm run lint
+      - run: npm run test -- list --maxWorkers=2 --json="$RUNNER_TEMP/vitest-list.json"
+      - name: Run Vitest with the production coverage provider
+        run: npm run test:coverage -- --run --maxWorkers=2 --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/vitest.json" --coverage.reportsDirectory="$RUNNER_TEMP/v8"
+      - run: python3 ../tools/check_regressions.py web "$RUNNER_TEMP/vitest.json" --discovered "$RUNNER_TEMP/vitest-list.json" --coverage "$RUNNER_TEMP/v8/coverage-final.json"
+      - run: python3 ../ci/check.py web "$RUNNER_TEMP/vitest.json"
+
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+      - run: npx --no-install playwright install --with-deps chromium
+      - run: PLAYWRIGHT_JSON_OUTPUT_FILE="$RUNNER_TEMP/playwright-list.json" npm run test:e2e -- --list --reporter=json --retries=0
+      - name: Run against a fresh production build on loopback
+        run: PLAYWRIGHT_JSON_OUTPUT_FILE="$RUNNER_TEMP/browser.json" npm run test:e2e -- --reporter=list,json --retries=0
+      - run: python3 ../tools/check_regressions.py e2e "$RUNNER_TEMP/browser.json" --discovered "$RUNNER_TEMP/playwright-list.json"
+      - run: python3 ../ci/check.py browser "$RUNNER_TEMP/browser.json"
+
+  go:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      mongo:
+        image: mongo:6
+        ports:
+          - 127.0.0.1::27017
+        options: >-
+          --tmpfs /data/db --tmpfs /data/configdb
+          --health-cmd "mongosh --quiet --eval 'db.adminCommand({ping:1})'"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Check current Go rules against historical source files
+        run: go test -tags regressionhistory -count=1 -json -run '^TestHistorical' ./ci/historytest ./ci/privacy ./tools/guardrails > "$RUNNER_TEMP/go-history.jsonl"
+      - name: Verify every historical Go comparison ran
+        run: python3 ci/check.py go-history "$RUNNER_TEMP/go-history.jsonl"
+      - name: Type check and vet application and tools
+        run: go vet ./api/... ./internal/... ./pkg/... ./worker/... ./tools/... ./ci/...
+      - name: Vet Windows-only files on the Linux runner
+        run: GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go vet ./api/... ./internal/... ./pkg/... ./worker/... ./tools/... ./ci/...
+      - name: Type check and vet the local console and historical checks
+        run: go vet -tags localconsole,regressionhistory ./api/cmd/localconsole ./ci/... ./tools/guardrails
+      - name: Check workflow syntax and expressions
+        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.9
+      - name: Check standard library usage, concurrency, tests and runtime errors
+        shell: bash
+        run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 -tags localconsole,regressionhistory -checks 'SA*' -fail 'all,-SA1019,-SA4006,-SA5008,-SA6005,-SA9003' -f json ./api/... ./internal/... ./pkg/... ./worker/... ./tools/... ./ci/... | python3 ci/staticcheck.py
+      - name: Reject ignored notification and response errors
+        run: go run github.com/kisielk/errcheck@v1.30.0 -blank -ignoretests -exclude ci/errcheck.txt ./pkg/notify/... ./pkg/response/...
+      - name: Check concurrent cache, log filtering and notification code
+        shell: bash
+        run: go test -race -count=1 -json ./pkg/cache ./internal/logprivacy ./pkg/notify | python3 ci/check.py race-core
+      - name: Check cleanup after concurrent connection replacement
+        shell: bash
+        run: go test -race -count=1 -json -run '^TestWorkerConnection' ./api/internal/handler/worker | python3 ci/check.py race-api
+      - name: Check concurrent connection shutdown and local queue integrity
+        shell: bash
+        run: go test -race -count=1 -json -run '^Test(WS|ResultQueue|IdleQueue|WorkerPeriodic|WorkerPullTaskSlot|AsyncWriterDeadline|WorkerClosesDatabasePools|OwnedControlCancellation|TaskLoggerLifetime)' ./worker/internal/worker | python3 ci/check.py race-worker
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Build the browser fixtures used by the Go integration tests
+        working-directory: web
+        run: |
+          npm ci
+          npx --no-install playwright install --with-deps chromium
+          npm run build -- --outDir "$RUNNER_TEMP/console-ui"
+      - run: go list -tags localconsole ./api/... ./internal/... ./pkg/... ./worker/... ./tools/... ./ci/... > "$RUNNER_TEMP/packages"
+      - run: go test -tags localconsole -count=1 -p 2 -list '^Test' -json ./api/... ./internal/... ./pkg/... ./worker/... ./tools/... ./ci/... > "$RUNNER_TEMP/discovered.jsonl"
+      - name: Run self-contained Go tests
+        env:
+          CSCAN_TEST_MONGO_PORT: ${{ job.services.mongo.ports['27017'] }}
+          CSCAN_TEST_WEB_UI: "1"
+          CSCAN_TEST_WEB_DIST: ${{ runner.temp }}/console-ui
+        run: |
+          export CSCAN_TEST_MONGO_URI="mongodb://127.0.0.1:${CSCAN_TEST_MONGO_PORT:?}/?directConnection=true"
+          # Keep discovery unfiltered. Exclude only the named local integrations at execution.
+          skip="$(python3 tools/check_go_results.py --skip-pattern)"
+          go test -tags localconsole -skip "$skip" -p 2 -timeout 15m -count=1 -json ./api/... ./internal/... ./pkg/... ./worker/... ./tools/... ./ci/... > "$RUNNER_TEMP/go.jsonl" || {
+            # Share only package and top-level test names, even on failure.
+            python3 tools/check_go_results.py "$RUNNER_TEMP/go.jsonl"
+            exit 1
+          }
+      - name: Reject missing, skipped or incomplete results
+        run: python3 tools/check_regressions.py go "$RUNNER_TEMP/go.jsonl" --packages "$RUNNER_TEMP/packages" --discovered "$RUNNER_TEMP/discovered.jsonl"
+      - name: Check API privacy and historical Go regression cases
+        run: python3 ci/check.py go "$RUNNER_TEMP/go.jsonl"
